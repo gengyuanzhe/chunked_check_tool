@@ -103,11 +103,17 @@ type Output struct {
 	wg    sync.WaitGroup
 	files []*os.File // root files only — per-owner files are owned by their goroutines
 
-	// flushCtrls hands FlushAndWait to every writer goroutine (one entry per
+	// flushCtrls hands FlushAndSync to every writer goroutine (one entry per
 	// openAndStart* call). All entries are appended while NewOutput is still
 	// single-threaded, before any goroutine starts — the slice is immutable
 	// once serving and needs no lock.
 	flushCtrls []*flushCtrl
+
+	// syncFile fsyncs one open result file. nil means (*os.File).Sync; tests
+	// install a spy to see which files FlushAndSync syncs. The writer
+	// goroutines read it when they handle a flush request — not when they
+	// start — so a test can set it after NewOutput returns.
+	syncFile func(*os.File) error
 }
 
 // NewOutput builds the Output for list/check modes. fileInput selects the
@@ -306,9 +312,11 @@ func ownerDirName(ownerID string) string {
 // the channel closes at run end — a kill -9 (SIGKILL, OOM) then evaporates
 // them even though they were "written", up to ~64KB per file, tail of the
 // failure files that ARE the resume inputs. Periodic flush bounds the loss
-// window to ≤ this interval. A var (not const) so tests can shrink it;
-// no fsync — write() into the page cache already survives process death,
-// fsync would only guard machine crashes (a different durability class).
+// window to ≤ this interval. A var (not const) so tests can shrink it.
+// The periodic flush guards against the process being killed only: write()
+// into the page cache already survives that. Guarding against a machine
+// crash (power loss) is FlushAndSync's job — it fsyncs the open result files
+// when the journal snapshot is taken; the periodic flush does not fsync.
 var outputFlushInterval = 3 * time.Second
 
 // openAndStartRoot opens <dir>/<name> (append mode) and starts a writer
@@ -323,7 +331,7 @@ func (o *Output) openAndStartRoot(name string, ch chan string) error {
 	}
 	o.files = append(o.files, f)
 	w := bufio.NewWriterSize(f, 64*1024)
-	ctrl := &flushCtrl{req: make(chan chan struct{})}
+	ctrl := &flushCtrl{req: make(chan chan error)}
 	o.flushCtrls = append(o.flushCtrls, ctrl)
 	o.wg.Add(1)
 	go func() {
@@ -343,16 +351,15 @@ func (o *Output) openAndStartRoot(name string, ch chan string) error {
 				w.Flush()
 			case reply := <-ctrl.req:
 				o.drainRoot(ch, w)
-				w.Flush()
-				close(reply)
+				reply <- o.flushAndSync(f, w)
 			}
 		}
 	}()
 	return nil
 }
 
-// drainRoot empties ch's current backlog into w without blocking. FlushAndWait
-// semantics (see FlushAndWait): a line pushed before the flush started is
+// drainRoot empties ch's current backlog into w without blocking. FlushAndSync
+// semantics (see FlushAndSync): a line pushed before the flush started is
 // either already in w's bufio or still queued in ch — draining covers both,
 // and the channel's FIFO order makes that airtight. Lines pushed during the
 // drain are extra (a later flush or the ticker covers them).
@@ -379,10 +386,10 @@ drain:
 // it flushes + closes every opened file. This way we pay one goroutine per
 // result file regardless of how many owners appear, instead of one goroutine
 // per owner. Every outputFlushInterval all opened writers flush, bounding
-// kill -9 tail loss per file to one interval of lines; FlushAndWait drains
-// the channel backlog first and flushes every owner's writer.
+// kill -9 tail loss per file to one interval of lines; FlushAndSync drains
+// the channel backlog first, then flushes and fsyncs every opened file.
 func (o *Output) openAndStartOwner(name string, ch chan ownerLine, render ownerRenderer) error {
-	ctrl := &flushCtrl{req: make(chan chan struct{})}
+	ctrl := &flushCtrl{req: make(chan chan error)}
 	o.flushCtrls = append(o.flushCtrls, ctrl)
 	o.wg.Add(1)
 	go func() {
@@ -442,42 +449,82 @@ func (o *Output) openAndStartOwner(name string, ch chan ownerLine, render ownerR
 						break drain
 					}
 				}
-				for _, w := range writers {
-					w.Flush()
+				// writers and files share one key set — only an owner that
+				// received a line has an open file, and only those are synced.
+				var firstErr error
+				for dirName, w := range writers {
+					if err := o.flushAndSync(files[dirName], w); err != nil && firstErr == nil {
+						firstErr = err
+					}
 				}
-				close(reply)
+				reply <- firstErr
 			}
 		}
 	}()
 	return nil
 }
 
-// flushCtrl is one writer goroutine's flush handoff: FlushAndWait sends a
+// flushCtrl is one writer goroutine's flush handoff: FlushAndSync sends a
 // reply channel on req, the writer drains its data channel's backlog,
-// flushes its bufio, then closes the reply.
+// flushes its bufio, fsyncs its open files, then sends the first error
+// (nil when they all succeeded) on the reply.
 type flushCtrl struct {
-	req chan chan struct{}
+	req chan chan error
 }
 
-// FlushAndWait returns when every line pushed into any output data channel
-// BEFORE this call is written into its file. Each writer goroutine drains
-// its channel's current backlog before flushing — the channel's FIFO order
-// guarantees a line pushed before the call is covered whether it was still
-// queued in the channel or already sitting in the bufio buffer. Producers
-// may keep pushing during the flush; those later lines land on the next
-// flush or the periodic ticker. The journal checkpoint relies on exactly
-// this guarantee (snapshot -> FlushAndWait -> write journal). Must not be
+// FlushAndSync returns when every line pushed into any output data channel
+// BEFORE this call is written into its file and every open result file has
+// been fsynced: the rows are on the disk, not just in a bufio buffer or the
+// operating system's page cache, so they also survive a machine crash. Each
+// writer goroutine drains its channel's current backlog before flushing —
+// the channel's FIFO order guarantees a line pushed before the call is
+// covered whether it was still queued in the channel or already sitting in
+// the bufio buffer. Producers may keep pushing during the flush; those
+// later lines land on the next flush or the periodic ticker.
+//
+// The error is the first failed bufio flush or fsync, in writer order,
+// naming the file; nil means every writer succeeded. The journal checkpoint
+// relies on exactly this (snapshot -> FlushAndSync -> write journal): a
+// failed flush means the snapshot must not be published. The .log files are
+// not synced — they are diagnostics, nothing resumes from them. Must not be
 // called concurrently with Close.
-func (o *Output) FlushAndWait() {
-	replies := make([]chan struct{}, len(o.flushCtrls))
+func (o *Output) FlushAndSync() error {
+	replies := make([]chan error, len(o.flushCtrls))
 	for i, ctrl := range o.flushCtrls {
-		reply := make(chan struct{})
+		reply := make(chan error)
 		ctrl.req <- reply
 		replies[i] = reply
 	}
+	// Every reply is consumed before returning, whichever fail: a writer
+	// blocked on an unread reply would never serve its channel again.
+	var firstErr error
 	for _, r := range replies {
-		<-r
+		if err := <-r; err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
+	return firstErr
+}
+
+// flushAndSync makes everything written through w reach the disk: it flushes
+// w's buffered lines into f, then fsyncs f. A failed flush or fsync is
+// returned with the file name; f is not synced when its flush failed.
+func (o *Output) flushAndSync(f *os.File, w *bufio.Writer) error {
+	if err := w.Flush(); err != nil {
+		return fmt.Errorf("flush %s: %w", f.Name(), err)
+	}
+	if err := o.sync(f); err != nil {
+		return fmt.Errorf("fsync %s: %w", f.Name(), err)
+	}
+	return nil
+}
+
+// sync fsyncs f through o.syncFile, or (*os.File).Sync when it is nil.
+func (o *Output) sync(f *os.File) error {
+	if o.syncFile != nil {
+		return o.syncFile(f)
+	}
+	return f.Sync()
 }
 
 // ListLogger exposes the list_failed.log slog logger. The S3Client uses it

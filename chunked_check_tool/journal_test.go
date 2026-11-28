@@ -410,7 +410,7 @@ func TestCheckpointImmediateFirstWrite(t *testing.T) {
 // TestCheckpointOrderAndDurability — the functional form of the ordering
 // invariant: once the journal claims a page complete (cursor line), the
 // result lines for that page's objects are already IN THE FILE, without
-// Close. snapshot -> FlushAndWait -> write is what makes this hold.
+// Close. snapshot -> FlushAndSync -> write is what makes this hold.
 func TestCheckpointOrderAndDurability(t *testing.T) {
 	dir := t.TempDir()
 	tr := NewJournalTracker()

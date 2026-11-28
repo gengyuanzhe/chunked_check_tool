@@ -1,12 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -515,13 +517,13 @@ func TestOutputPeriodicFlushOwner(t *testing.T) {
 	}
 }
 
-// TestOutputFlushAndWaitRoot — FlushAndWait must put every previously
+// TestOutputFlushAndSyncRoot — FlushAndSync must put every previously
 // pushed line into the file WITHOUT Close: the writer drains the channel
 // backlog (up to 1024 lines never touched by the bufio ticker) and only
 // then flushes. Without the drain, lines sitting in the channel buffer
 // would be invisible to the flush and the journal's ordering guarantee
 // (spec §5) would have a hole.
-func TestOutputFlushAndWaitRoot(t *testing.T) {
+func TestOutputFlushAndSyncRoot(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: true}
 	o, err := NewOutput(cfg, "test-bkt", FileInputNone)
@@ -532,7 +534,9 @@ func TestOutputFlushAndWaitRoot(t *testing.T) {
 	for i := 0; i < 1500; i++ { // more than the 1024 channel capacity
 		o.WriteCheckFailed(fmt.Sprintf("obj/k%04d", i))
 	}
-	o.FlushAndWait()
+	if err := o.FlushAndSync(); err != nil {
+		t.Fatalf("FlushAndSync: %v", err)
+	}
 	data, err := os.ReadFile(filepath.Join(dir, "check_failed.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -542,9 +546,9 @@ func TestOutputFlushAndWaitRoot(t *testing.T) {
 	}
 }
 
-// TestOutputFlushAndWaitOwner — the per-owner fan-out goroutine drains and
+// TestOutputFlushAndSyncOwner — the per-owner fan-out goroutine drains and
 // flushes EVERY opened owner's writer, not just the most recent one.
-func TestOutputFlushAndWaitOwner(t *testing.T) {
+func TestOutputFlushAndSyncOwner(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: true}
 	o, err := NewOutput(cfg, "test-bkt", FileInputNone)
@@ -556,7 +560,9 @@ func TestOutputFlushAndWaitOwner(t *testing.T) {
 		o.WriteCorrupted("owner-A", fmt.Sprintf("obj/a%04d", i))
 		o.WriteCorrupted("owner-B", fmt.Sprintf("obj/b%04d", i))
 	}
-	o.FlushAndWait()
+	if err := o.FlushAndSync(); err != nil {
+		t.Fatalf("FlushAndSync: %v", err)
+	}
 	for _, owner := range []string{"owner-A", "owner-B"} {
 		data, err := os.ReadFile(ownerSub(dir, owner, "corrupted_objects.txt"))
 		if err != nil {
@@ -568,10 +574,10 @@ func TestOutputFlushAndWaitOwner(t *testing.T) {
 	}
 }
 
-// TestOutputFlushAndWaitLiveProducer — FlushAndWait while a producer is
+// TestOutputFlushAndSyncLiveProducer — FlushAndSync while a producer is
 // still pushing must not deadlock, and once the producer finishes and one
-// more FlushAndWait runs, every line is durable. Run with -race.
-func TestOutputFlushAndWaitLiveProducer(t *testing.T) {
+// more FlushAndSync runs, every line is durable. Run with -race.
+func TestOutputFlushAndSyncLiveProducer(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: true}
 	o, err := NewOutput(cfg, "test-bkt", FileInputNone)
@@ -586,19 +592,105 @@ func TestOutputFlushAndWaitLiveProducer(t *testing.T) {
 		for i := 0; i < N; i++ {
 			o.WriteCheckFailed(fmt.Sprintf("obj/k%04d", i))
 			if i%100 == 0 {
-				o.FlushAndWait() // concurrent flusher vs producer
+				if err := o.FlushAndSync(); err != nil { // concurrent flusher vs producer
+					t.Errorf("FlushAndSync (concurrent with the producer): %v", err)
+				}
 			}
 		}
 	}()
-	o.FlushAndWait() // races the producer on purpose
+	if err := o.FlushAndSync(); err != nil { // races the producer on purpose
+		t.Errorf("FlushAndSync (racing the producer): %v", err)
+	}
 	<-done
-	o.FlushAndWait()
+	if err := o.FlushAndSync(); err != nil {
+		t.Fatalf("FlushAndSync: %v", err)
+	}
 	data, err := os.ReadFile(filepath.Join(dir, "check_failed.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Count(string(data), "\n"); got != N {
-		t.Errorf("lines on disk after producer done + FlushAndWait = %d, want %d", got, N)
+		t.Errorf("lines on disk after producer done + FlushAndSync = %d, want %d", got, N)
+	}
+}
+
+// TestOutputFlushAndSyncWritesAndSyncsResultFiles — every result file that
+// has been written to is on disk, not just in a bufio buffer or the page
+// cache, by the time FlushAndSync returns. The journal snapshot relies on it.
+func TestOutputFlushAndSyncWritesAndSyncsResultFiles(t *testing.T) {
+	dir := t.TempDir()
+	o, err := NewOutput(&Config{OutputDir: dir, IsCheck: true, IsSuccessLog: true}, "bkt", FileInputNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	var mu sync.Mutex
+	var synced []string
+	o.syncFile = func(f *os.File) error {
+		mu.Lock()
+		defer mu.Unlock()
+		synced = append(synced, f.Name())
+		return nil
+	}
+	o.WriteCheckFailed("k1")
+	o.WriteSuccess("", "k2")
+	if err := o.FlushAndSync(); err != nil {
+		t.Fatalf("FlushAndSync: %v", err)
+	}
+	assertFileContent(t, dir, "check_failed.txt", "bkt\x1fk1\n")
+	assertFileContent(t, dir, filepath.Join("_unknown", "ok_objects.txt"), "bkt\x1fk2\n")
+	for _, want := range []string{"list_failed.txt", "parse_failed.txt", "check_failed.txt", filepath.Join("_unknown", "ok_objects.txt")} {
+		if !containsString(synced, filepath.Join(dir, want)) {
+			t.Errorf("%s was not fsynced; synced = %v", want, synced)
+		}
+	}
+}
+
+// TestOutputFlushAndSyncReturnsSyncError — a failed fsync must reach the
+// caller: the journal treats it as a failed snapshot and keeps the old one.
+func TestOutputFlushAndSyncReturnsSyncError(t *testing.T) {
+	dir := t.TempDir()
+	o, err := NewOutput(&Config{OutputDir: dir, IsCheck: true}, "bkt", FileInputNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	o.syncFile = func(f *os.File) error {
+		if strings.HasSuffix(f.Name(), "check_failed.txt") {
+			return errors.New("disk on fire")
+		}
+		return nil
+	}
+	o.WriteCheckFailed("k1")
+	if err := o.FlushAndSync(); err == nil || !strings.Contains(err.Error(), "disk on fire") {
+		t.Errorf("FlushAndSync error = %v, want one containing %q", err, "disk on fire")
+	}
+}
+
+// TestOutputFlushAndSyncErrorNamesFile — the returned error names the file
+// that failed and wraps its cause, so the journal log says which result
+// file could not be synced and callers can still inspect the cause.
+func TestOutputFlushAndSyncErrorNamesFile(t *testing.T) {
+	dir := t.TempDir()
+	o, err := NewOutput(&Config{OutputDir: dir, IsCheck: true}, "bkt", FileInputNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	cause := errors.New("disk on fire")
+	o.syncFile = func(f *os.File) error {
+		if strings.HasSuffix(f.Name(), "check_failed.txt") {
+			return cause
+		}
+		return nil
+	}
+	o.WriteCheckFailed("k1")
+	err = o.FlushAndSync()
+	if !errors.Is(err, cause) {
+		t.Errorf("FlushAndSync error = %v, want one wrapping the fsync error", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), filepath.Join(dir, "check_failed.txt")) {
+		t.Errorf("FlushAndSync error = %v, want it to name %s", err, filepath.Join(dir, "check_failed.txt"))
 	}
 }
 

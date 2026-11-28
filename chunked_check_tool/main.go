@@ -434,7 +434,7 @@ func run(cfg *Config, bucket, prefix, startAfter, checkFile, backupFile, resumeL
 	}
 
 	// All work is terminal: stop the journal (its final checkpoint runs
-	// FlushAndWait, which needs the writer goroutines still alive) BEFORE
+	// FlushAndSync, which needs the writer goroutines still alive) BEFORE
 	// closing the output.
 	if journalRun != nil {
 		journalRun.Stop()

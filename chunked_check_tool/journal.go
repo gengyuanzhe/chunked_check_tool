@@ -384,16 +384,17 @@ func (t *JournalTracker) trackedPrefixes() int {
 //
 // Each checkpoint is the ordering-invariant sequence from spec §5:
 //
-//	snapshot tracker -> Output.FlushAndWait -> append batch -> Commit
+//	snapshot tracker -> Output.FlushAndSync -> append batch -> Commit
 //
 // Snapshot BEFORE flushing: Terminal is counted after the result line was
 // pushed into an output channel, so everything counted in the snapshot was
 // pushed before the flush started and is guaranteed to be written by
-// FlushAndWait's drain. Write failure skips Commit — the next checkpoint
-// re-sends the delta (replay is last-event-wins, duplicates are harmless).
+// FlushAndSync's drain. A failed flush, a failed journal write — either
+// skips Commit: the next checkpoint re-sends the delta (replay is
+// last-event-wins, duplicates are harmless).
 //
 // Lifecycle: cancel ctx after listing and checking have fully finished and
-// BEFORE out.Close() — FlushAndWait must never meet closed channels.
+// BEFORE out.Close() — FlushAndSync must never meet closed channels.
 //
 // interval is the time between two ticks: journal_checkpoint_interval_sec.
 func runJournalCheckpoints(ctx context.Context, tr *JournalTracker, out *Output, journalPath string, trigger <-chan chan struct{}, interval time.Duration) {
@@ -409,7 +410,10 @@ func runJournalCheckpoints(ctx context.Context, tr *JournalTracker, out *Output,
 	defer ticker.Stop()
 	checkpoint := func() {
 		snap := tr.Snapshot()
-		out.FlushAndWait()
+		if err := out.FlushAndSync(); err != nil {
+			log.Printf("journal: flush results: %v", err)
+			return
+		}
 		if err := appendJournalBatch(f, snap); err != nil {
 			log.Printf("journal: append batch to %s: %v", journalPath, err)
 			return
