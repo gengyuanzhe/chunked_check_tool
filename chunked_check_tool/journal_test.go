@@ -67,13 +67,14 @@ func TestParseJournalLineEmptyPrefix(t *testing.T) {
 	}
 }
 
-// TestParseJournalLineMalformed — unknown verbs, cursor without a token
-// separator, listed without its end token, and lines without any separator
-// are all rejected.
+// TestParseJournalLineMalformed — unknown verbs, a cursor without its token
+// or with a third field, listed without its end token, and lines without any
+// separator are all rejected.
 func TestParseJournalLineMalformed(t *testing.T) {
 	for _, line := range []string{
 		"unknown|x",
 		"cursor\x1fonlytoken",
+		"cursor\x1fp\x1fT\x1fU", // a third field
 		"listed\x1fonlytoken",
 		"listed\x1fa\x1fT",           // no end token
 		"listed\x1fa\x1fT\x1fU\x1fV", // a fourth field
@@ -172,7 +173,7 @@ func findInFlight(snap journalSnapshot, prefix string) *journalInFlight {
 func TestTrackerHoldsOnlyTakenUnfinishedPrefixes(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.StartPrefix("p", "")
-	tr.RegisterPage("p", 1, "")
+	tr.RegisterPage("p", "", 1, "")
 	if n := tr.trackedPrefixes(); n != 1 {
 		t.Fatalf("tracked = %d, want 1", n)
 	}
@@ -195,7 +196,7 @@ func TestTrackerHoldsOnlyTakenUnfinishedPrefixes(t *testing.T) {
 func TestTrackerKeepsPrefixWhoseListingFailed(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.StartPrefix("p", "")
-	tr.RegisterPage("p", 1, "T1")
+	tr.RegisterPage("p", "", 1, "T1")
 	tr.Terminal("p", 0)
 	e := findInFlight(tr.Snapshot(), "p")
 	want := journalInFlight{Prefix: "p", Token: "T1"}
@@ -210,9 +211,9 @@ func TestTrackerKeepsPrefixWhoseListingFailed(t *testing.T) {
 func TestTrackerListedPagesFollowTheCursor(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.StartPrefix("c/", "")
-	tr.RegisterPage("c/", 0, "T1") // page 0 has no objects: complete at once
-	tr.RegisterPage("c/", 1, "T2") // page 1 starts at T1
-	tr.RegisterPage("c/", 1, "T3") // page 2 starts at T2
+	tr.RegisterPage("c/", "", 0, "T1")   // page 0 has no objects: complete at once
+	tr.RegisterPage("c/", "T1", 1, "T2") // page 1 starts at T1
+	tr.RegisterPage("c/", "T2", 1, "T3") // page 2 starts at T2
 	want := journalInFlight{Prefix: "c/", Token: "T1", Listed: []journalListedPage{{Start: "T1", Next: "T2"}, {Start: "T2", Next: "T3"}}}
 	if e := findInFlight(tr.Snapshot(), "c/"); e == nil || !reflect.DeepEqual(*e, want) {
 		t.Errorf("row = %+v, want %+v", e, want)
@@ -229,10 +230,45 @@ func TestTrackerListedPagesFollowTheCursor(t *testing.T) {
 func TestTrackerPageStartsWithTheStartToken(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.StartPrefix("p", "S")
-	tr.RegisterPage("p", 1, "T1")
+	tr.RegisterPage("p", "S", 1, "T1")
 	want := journalInFlight{Prefix: "p", Token: "S", Listed: []journalListedPage{{Start: "S", Next: "T1"}}}
 	if e := findInFlight(tr.Snapshot(), "p"); e == nil || !reflect.DeepEqual(*e, want) {
 		t.Errorf("row = %+v, want %+v", e, want)
+	}
+}
+
+// TestTrackerKeepsTwoListingsOfOnePrefixApart — one prefix can be listed
+// twice in one run: the server's paging bug returns the same common prefix
+// on a later page, or a resume queues the sub-directories of a page whose
+// boundary moved and some of them already have a row of their own. The queue
+// then holds "s\x00U1" and plain "s", two workers list s, and their pages
+// land on one seq line, interleaved. Each page must keep the start token it
+// was requested with: a listed row whose start is derived from the previous
+// page's end would name a page that was never listed, and a later resume
+// could skip sub-directories it never saw.
+func TestTrackerKeepsTwoListingsOfOnePrefixApart(t *testing.T) {
+	tr := NewJournalTracker()
+	tr.StartPrefix("s", "U1")                   // the listing from the cursor
+	seq0 := tr.RegisterPage("s", "U1", 1, "U2") // its page [U1, U2)
+	tr.StartPrefix("s", "")                     // the listing from the top, taken after it
+	tr.RegisterPage("s", "", 1, "E1")           // its page ["", E1)
+	tr.RegisterPage("s", "E1", 1, "E2")         // its page [E1, E2)
+	// Nothing is complete. Each page carries its own start, and the
+	// continuation is the top: that is where the listing taken last starts.
+	want := journalInFlight{Prefix: "s", Token: "", Listed: []journalListedPage{
+		{Start: "U1", Next: "U2"}, {Start: "", Next: "E1"}, {Start: "E1", Next: "E2"},
+	}}
+	if e := findInFlight(tr.Snapshot(), "s"); e == nil || !reflect.DeepEqual(*e, want) {
+		t.Errorf("row = %+v, want %+v", e, want)
+	}
+	// The cursor listing's page completes: the continuation is its end token,
+	// and only the from-the-top pages are still listed.
+	tr.Terminal("s", seq0)
+	want = journalInFlight{Prefix: "s", Token: "U2", Listed: []journalListedPage{
+		{Start: "", Next: "E1"}, {Start: "E1", Next: "E2"},
+	}}
+	if e := findInFlight(tr.Snapshot(), "s"); e == nil || !reflect.DeepEqual(*e, want) {
+		t.Errorf("row after the cursor page completed = %+v, want %+v", e, want)
 	}
 }
 
@@ -242,7 +278,7 @@ func TestTrackerPageStartsWithTheStartToken(t *testing.T) {
 // the cursor has not passed the page.
 func TestTrackerPageCompletesWhenAllTerminals(t *testing.T) {
 	tr := NewJournalTracker()
-	tr.RegisterPage("p", 3, "T1")
+	tr.RegisterPage("p", "", 3, "T1")
 	snap := tr.Snapshot()
 	if c := findInFlight(snap, "p"); c == nil || c.Token != "" {
 		t.Errorf("row before any terminal = %+v, want an empty token", c)
@@ -264,8 +300,8 @@ func TestTrackerPageCompletesWhenAllTerminals(t *testing.T) {
 // across fully completed pages: page 2 half-done pins the cursor at page 1.
 func TestTrackerConsecutivePagesRequired(t *testing.T) {
 	tr := NewJournalTracker()
-	tr.RegisterPage("p", 2, "T1") // page 0
-	tr.RegisterPage("p", 2, "T2") // page 1
+	tr.RegisterPage("p", "", 2, "T1")   // page 0
+	tr.RegisterPage("p", "T1", 2, "T2") // page 1
 	tr.Terminal("p", 0)
 	tr.Terminal("p", 0)
 	tr.Terminal("p", 1) // page 1: 1/2 done
@@ -281,9 +317,9 @@ func TestTrackerConsecutivePagesRequired(t *testing.T) {
 // this hold.
 func TestTrackerFrozenOnPartialPage(t *testing.T) {
 	tr := NewJournalTracker()
-	tr.RegisterPage("p", 1, "T1") // page 0 completes fully
+	tr.RegisterPage("p", "", 1, "T1") // page 0 completes fully
 	tr.Terminal("p", 0)
-	seq := tr.RegisterPage("p", 1000, "T2") // page 1: only 400 of 1000 report
+	seq := tr.RegisterPage("p", "T1", 1000, "T2") // page 1: only 400 of 1000 report
 	for i := 0; i < 400; i++ {
 		tr.Terminal("p", seq)
 	}
@@ -305,7 +341,7 @@ func TestTrackerFrozenOnPartialPage(t *testing.T) {
 func TestTrackerLateTerminalIgnored(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.Terminal("ghost", 0) // must not panic
-	tr.RegisterPage("p", 1, "")
+	tr.RegisterPage("p", "", 1, "")
 	tr.Terminal("p", 0)
 	tr.Terminal("p", 0) // duplicate terminal must not push outstanding negative
 	tr.Terminal("p", 5) // unknown page must not panic
@@ -518,7 +554,7 @@ func TestCheckerJournalTerminalAfterHandle(t *testing.T) {
 	c := NewChecker(&scriptedS3{}, out, NewStats(), cfg)
 	tr := NewJournalTracker()
 	c.SetJournal(tr)
-	tr.RegisterPage("root/", 1, "T1")
+	tr.RegisterPage("root/", "", 1, "T1")
 
 	const normal = "0123456789abcdef0123456789abcdef"
 	c.Handle(VerifyTask{Key: "root/a", ETag: normal, Size: 16, JournalPrefix: "root/", PageSeq: 0})
@@ -638,11 +674,11 @@ func TestJournalEnabledOnlyMode2S3List(t *testing.T) {
 func TestSnapshotEmitsCursorWithPipeOrNewlineToken(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.StartPrefix("p1", "")
-	tr.RegisterPage("p1", 1, "tok|pipe")
+	tr.RegisterPage("p1", "", 1, "tok|pipe")
 	tr.Terminal("p1", 0)
-	tr.RegisterPage("p1", 1, "next\nnl") // listed, not complete
+	tr.RegisterPage("p1", "tok|pipe", 1, "next\nnl") // listed, not complete
 	tr.StartPrefix("p2", "")
-	tr.RegisterPage("p2", 1, "tok\nnl")
+	tr.RegisterPage("p2", "", 1, "tok\nnl")
 	tr.Terminal("p2", 0)
 	want := map[string]journalInFlight{
 		"p1": {Prefix: "p1", Token: "tok|pipe", Listed: []journalListedPage{{Start: "tok|pipe", Next: "next\nnl"}}},

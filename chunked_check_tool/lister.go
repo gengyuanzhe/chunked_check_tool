@@ -230,7 +230,10 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 		}
 		var pageSeq int32 = -1
 		if l.journal != nil {
-			pageSeq = l.journal.RegisterPage(prefix, len(objs), next)
+			// continuationToken is still the token this page was requested
+			// from (it becomes next only at the end of the iteration): the
+			// page's own start, which the listed row carries.
+			pageSeq = l.journal.RegisterPage(prefix, continuationToken, len(objs), next)
 		}
 		for _, o := range objs {
 			if l.cfg.IsCheck {

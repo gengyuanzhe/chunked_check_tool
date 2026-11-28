@@ -69,11 +69,12 @@ type journalEvent struct {
 }
 
 // unescapeJournalField decodes one escaped field of a row. verb and name
-// only say which field an invalid escape is in.
+// only say which field an invalid escape is in. The error does not name the
+// journal: its only caller's error is wrapped as "journal <path> line <n>".
 func unescapeJournalField(verb, name, esc string) (string, error) {
 	s, err := url.QueryUnescape(esc)
 	if err != nil {
-		return "", fmt.Errorf("journal %s %s invalid escape %q: %w", verb, name, esc, err)
+		return "", fmt.Errorf("%s %s invalid escape %q: %w", verb, name, esc, err)
 	}
 	return s, nil
 }
@@ -91,15 +92,17 @@ func parseJournalLine(line string) (journalEvent, error) {
 		}
 		return journalEvent{Kind: journalEventDiscovered, Prefix: prefix}, nil
 	case "cursor":
-		prefixEsc, tokenEsc, hasTok := strings.Cut(rest, rowSep)
-		if !hasTok {
-			return journalEvent{}, fmt.Errorf("%s line has no token separator: %q", verb, line)
+		// Exactly two fields, like a listed row's three: an escaped field
+		// never contains \x1f, so a third one is damage, not a longer token.
+		fields := strings.Split(rest, rowSep)
+		if len(fields) != 2 {
+			return journalEvent{}, fmt.Errorf("%s line wants a prefix and a token: %q", verb, line)
 		}
-		prefix, err := unescapeJournalField(verb, "prefix", prefixEsc)
+		prefix, err := unescapeJournalField(verb, "prefix", fields[0])
 		if err != nil {
 			return journalEvent{}, err
 		}
-		token, err := unescapeJournalField(verb, "token", tokenEsc)
+		token, err := unescapeJournalField(verb, "token", fields[1])
 		if err != nil {
 			return journalEvent{}, err
 		}
@@ -151,13 +154,22 @@ func formatJournalEvent(prefix, token, next string, kind journalEventKind) strin
 // The completion position of a prefix is the highest page seq whose objects
 // have ALL reported terminal (checker Handle returned, result line pushed
 // into an output channel) — consecutive from page 0. The token the journal
-// persists is the one listing resumes from: the next token AT that position
-// (the start of the first page that is not complete), or the token the
-// prefix was started with when no page has completed yet. Because the
-// position never crosses a page with unreported objects, that token always
-// sits before the first page whose results may not be on disk yet, so
-// recovery re-lists from there at worst. That is the load-bearing safety
-// property — see TestTrackerFrozenOnPartialPage.
+// persists is the one listing resumes from: the next token AT that position,
+// or the token the prefix was started with when no page has completed yet.
+// Because the position never crosses a page with unreported objects, that
+// token always sits before the first page whose results may not be on disk
+// yet, so recovery re-lists from there at worst. That is the load-bearing
+// safety property — see TestTrackerFrozenOnPartialPage.
+//
+// A prefix can be taken twice in one run (see RegisterPage). Both listings'
+// pages share the one seq line, each starting where its own request started.
+// The position still yields a safe token: the pages of one listing are
+// registered in order and the position cannot pass a page that is not
+// complete, so every page before the position's page in that same listing is
+// complete. If that page belongs to the listing taken with a cursor, the
+// pages before the cursor were finished by the run that wrote it; if it
+// belongs to the one taken from the top, they were finished in this run.
+// The listed rows keep the two listings apart (see Snapshot).
 //
 // Memory: the table holds only taken, unfinished prefixes. A prefix leaves
 // it the moment it is finished (see isDone), so the table does not grow
@@ -172,12 +184,15 @@ type JournalTracker struct {
 }
 
 type journalPrefixState struct {
+	// baseToken is where the listing taken last starts; it is the
+	// continuation only while no page has completed (see continuation).
 	baseToken      string
 	paginationDone bool
 	maxSeq         int32            // highest registered page seq
 	position       int32            // highest page seq fully terminal, consecutive from 0; -1 = none
 	outstanding    map[int32]int    // pageSeq -> terminals still expected
 	nextTokens     map[int32]string // pageSeq -> the page's returned next token; kept for seq >= position
+	startTokens    map[int32]string // pageSeq -> the token the page's request started from; kept for seq > position
 }
 
 func NewJournalTracker() *JournalTracker {
@@ -192,6 +207,7 @@ func (t *JournalTracker) stateFor(prefix string) *journalPrefixState {
 			position:    -1,
 			outstanding: make(map[int32]int),
 			nextTokens:  make(map[int32]string),
+			startTokens: make(map[int32]string),
 		}
 		t.states[prefix] = st
 	}
@@ -203,25 +219,43 @@ func (t *JournalTracker) stateFor(prefix string) *journalPrefixState {
 // same step that removes the prefix from the queue: the prefix goes from
 // the queue straight into the table, and is never in neither place. A
 // snapshot taken in that gap would lose the prefix and everything under it.
-// token is the start token of the prefix's first page.
+// token is where this listing starts and the continuation while no page of
+// the prefix has completed (see continuation). The prefix can already be in
+// the table, taken a second time (see RegisterPage); token is then replaced,
+// so a prefix with no complete page resumes from the listing taken last:
+// from the top, or from a cursor whose earlier pages the run that wrote it
+// finished. Either repeats at most.
 func (t *JournalTracker) StartPrefix(prefix, token string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.stateFor(prefix).baseToken = token
 }
 
-// RegisterPage records a successfully listed page: objCount objects will
-// report terminal states, nextToken is the page's returned continuation.
-// The count is the FULL page length, registered once: the page is complete
-// only when every one of them has reported.
+// RegisterPage records a successfully listed page: requested from
+// startToken ("" = the top), it returned nextToken, and its objCount objects
+// will report terminal states. The count is the FULL page length, registered
+// once: the page is complete only when every one of them has reported.
 // Returns the page seq tasks must carry for their Terminal reports.
-func (t *JournalTracker) RegisterPage(prefix string, objCount int, nextToken string) int32 {
+//
+// The start token is recorded per page rather than taken as the previous
+// page's end because the prefix can be listed twice in one run: the server's
+// paging bug returns the same common prefix on a later page, and a resume
+// queues the sub-directories of a page whose boundary moved, some of which
+// already have a row of their own. The queue then holds the prefix twice and
+// two workers list it, one from the cursor and one from the top. Their pages
+// share this seq line, interleaved, so the previous page's end token can be
+// the other listing's. A listed row with such a start names a page that was
+// never listed, and a resume whose page boundary moved could match it and
+// skip sub-directories it never saw
+// (TestTrackerKeepsTwoListingsOfOnePrefixApart).
+func (t *JournalTracker) RegisterPage(prefix, startToken string, objCount int, nextToken string) int32 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	st := t.stateFor(prefix)
 	st.maxSeq++
 	seq := st.maxSeq
 	st.outstanding[seq] = objCount
+	st.startTokens[seq] = startToken
 	st.nextTokens[seq] = nextToken
 	st.advance()
 	return seq
@@ -264,19 +298,20 @@ func (t *JournalTracker) MarkPaginationDone(prefix string) {
 
 // advance moves the completion position forward while consecutive pages
 // are fully terminal, discarding the bookkeeping it passes (bounded memory).
-// What it keeps is exactly what Snapshot reads: the next tokens of the
-// pages from position on.
+// What it keeps is exactly what continuation and Snapshot read: the next
+// token of the page at the position, and both tokens of the pages after it.
 func (st *journalPrefixState) advance() {
 	for st.position < st.maxSeq && st.outstanding[st.position+1] == 0 {
 		st.position++
 		delete(st.outstanding, st.position)
 		delete(st.nextTokens, st.position-1)
+		delete(st.startTokens, st.position)
 	}
 }
 
 // continuation returns the token listing should resume from: the next token
-// of the last fully-terminal page, or the start token when no page has
-// completed. "" means "from the top".
+// of the last fully-terminal page, or the token of the listing taken last
+// (StartPrefix) when no page has completed. "" means "from the top".
 func (st *journalPrefixState) continuation() string {
 	if st.position >= 0 {
 		return st.nextTokens[st.position]
@@ -321,10 +356,13 @@ type journalSnapshot struct {
 // was pushed before the flush started and is on disk by the time the file
 // appears.
 //
-// Token is where the prefix's listing resumes. Listed holds every page from
-// there on that was listed already — the pages a resume lists again — each
-// with its start token and the token it returned. Page 0 starts at the token
-// StartPrefix was given, page n at the next token page n-1 returned.
+// Token is where the prefix's listing resumes. Listed holds the pages that
+// were listed and are not complete — the pages a resume lists again — each
+// with the token its own request started from and the token it returned, in
+// the order they were registered. The start is the recorded one, never the
+// previous page's end: when the prefix is listed twice in one run the two
+// listings' pages interleave here, and the previous page's end token belongs
+// to the other listing (see RegisterPage).
 func (t *JournalTracker) Snapshot() journalSnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -332,11 +370,7 @@ func (t *JournalTracker) Snapshot() journalSnapshot {
 	for prefix, st := range t.states {
 		e := journalInFlight{Prefix: prefix, Token: st.continuation()}
 		for seq := st.position + 1; seq <= st.maxSeq; seq++ {
-			tok := st.baseToken
-			if seq > 0 {
-				tok = st.nextTokens[seq-1]
-			}
-			e.Listed = append(e.Listed, journalListedPage{Start: tok, Next: st.nextTokens[seq]})
+			e.Listed = append(e.Listed, journalListedPage{Start: st.startTokens[seq], Next: st.nextTokens[seq]})
 		}
 		snap.InFlight = append(snap.InFlight, e)
 	}

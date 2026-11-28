@@ -108,9 +108,9 @@ func TestWriteJournalSnapshotWritesInFlightRows(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.StartPrefix("a/", "S") // taken, no page complete
 	tr.StartPrefix("c/", "")
-	tr.RegisterPage("c/", 0, "T1")
-	tr.RegisterPage("c/", 1, "T2")
-	tr.RegisterPage("c/", 1, "T3")
+	tr.RegisterPage("c/", "", 0, "T1")
+	tr.RegisterPage("c/", "T1", 1, "T2")
+	tr.RegisterPage("c/", "T2", 1, "T3")
 	if err := writeJournalSnapshot(filepath.Join(dir, "journal.txt"), NewQueue(), tr, noopFlusher{}); err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestWriteJournalSnapshotCopiesTheTrackerBeforeFlushing(t *testing.T) {
 	dir := t.TempDir()
 	tr := NewJournalTracker()
 	tr.StartPrefix("p", "")
-	tr.RegisterPage("p", 1, "T1") // page 0 listed, its object not checked
+	tr.RegisterPage("p", "", 1, "T1") // page 0 listed, its object not checked
 	flusher := terminalMidFlush{tr: tr, prefix: "p", pageSeq: 0}
 	if err := writeJournalSnapshot(filepath.Join(dir, "journal.txt"), NewQueue(), tr, flusher); err != nil {
 		t.Fatal(err)
@@ -376,7 +376,7 @@ func TestCheckpointOrderAndDurability(t *testing.T) {
 	dir := t.TempDir()
 	tr := NewJournalTracker()
 	tr.StartPrefix("p", "")
-	tr.RegisterPage("p", 1, "T1")
+	tr.RegisterPage("p", "", 1, "T1")
 	q := NewQueue()
 	path, o, stop := startJournalLoop(t, dir, q, tr, 10*time.Millisecond)
 	defer stop()

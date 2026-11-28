@@ -49,6 +49,7 @@ func TestSeedFromJournalRejectsUnusableFiles(t *testing.T) {
 		{"torn last line", "discovered\x1fa%2F\ncursor\x1fb%2F\x1fT", "torn"},
 		{"old done row", "discovered\x1fa%2F\ndone\x1fb%2F\n", `line 2: unknown journal verb "done"`},
 		{"listed row without end token", "discovered\x1fa%2F\nlisted\x1fb%2F\x1fT\n", "line 2"},
+		{"cursor token with a bad escape", "cursor\x1fp\x1fT%zz\n", `line 1: cursor token invalid escape`},
 		{"nonsense row", "discovered\x1fa%2F\nnonsense\n", "line 2"},
 	}
 	for _, c := range cases {
@@ -77,9 +78,9 @@ func TestJournalResumeRoundTrip(t *testing.T) {
 	q.Push("root/sub/")
 	tr := NewJournalTracker()
 	tr.StartPrefix("root/", "")
-	tr.RegisterPage("root/", 1, "tok2") // page 0
-	tr.Terminal("root/", 0)             // page 0 complete
-	tr.RegisterPage("root/", 2, "tok3") // page 1: listed, objects not checked
+	tr.RegisterPage("root/", "", 1, "tok2")     // page 0
+	tr.Terminal("root/", 0)                     // page 0 complete
+	tr.RegisterPage("root/", "tok2", 2, "tok3") // page 1: listed, objects not checked
 	path := filepath.Join(t.TempDir(), "journal.txt")
 	if err := writeJournalSnapshot(path, q, tr, noopFlusher{}); err != nil {
 		t.Fatal(err)
