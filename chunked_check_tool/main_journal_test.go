@@ -1,0 +1,170 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// fakeListS3 is an httptest S3 server for Mode 2 runs through run(). A GET on
+// the bucket path is a LIST (V2, delimiter "/"); anything under it is an
+// object GET. The SDK adds a query string to every request, so LIST is told
+// apart by the path, never by the presence of query parameters.
+type fakeListS3 struct {
+	*httptest.Server
+	pages map[string]string // "prefix|token" → ListBucketResult XML
+	objs  map[string]string // key → body
+	mu    sync.Mutex
+	lists []string // "prefix|token" of every LIST request
+	gets  int
+}
+
+func newFakeListS3() *fakeListS3 {
+	f := &fakeListS3{pages: map[string]string{}, objs: map[string]string{}}
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery == "location=" {
+			io.WriteString(w, `<LocationConstraint>us-east-1</LocationConstraint>`)
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if r.URL.Path == "/srcbucket" {
+			q := r.URL.Query()
+			key := q.Get("prefix") + "|" + q.Get("continuation-token")
+			f.lists = append(f.lists, key)
+			w.Header().Set("Content-Type", "application/xml")
+			io.WriteString(w, f.pages[key])
+			return
+		}
+		f.gets++
+		io.WriteString(w, f.objs[strings.TrimPrefix(r.URL.Path, "/srcbucket/")])
+	}))
+	return f
+}
+
+// pageXML renders one complete (not truncated) page.
+func pageXML(objs map[string]string, prefixes ...string) string {
+	var b strings.Builder
+	b.WriteString(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>srcbucket</Name><IsTruncated>false</IsTruncated>`)
+	for _, k := range slices.Sorted(maps.Keys(objs)) {
+		fmt.Fprintf(&b, `<Contents><Key>%s</Key><ETag>&#34;%s&#34;</ETag><Size>%d</Size></Contents>`, k, md5Hex([]byte(objs[k])), len(objs[k]))
+	}
+	for _, p := range prefixes {
+		fmt.Fprintf(&b, `<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes>`, p)
+	}
+	b.WriteString(`</ListBucketResult>`)
+	return b.String()
+}
+
+func host(f *fakeListS3) string { return strings.TrimPrefix(f.URL, "http://") }
+
+func mode2Config(f *fakeListS3, dir string) *Config {
+	return &Config{
+		Endpoints: []string{host(f)}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir,
+		ListType: 2, ListAPIVersion: 2, ListConcurrency: 2, CheckConcurrency: 2, MaxKeys: 1000,
+		IsCheck: true, IsSuccessLog: true, MultipartCheckMode: MultipartCheckModeOff,
+		ProgressInterval: 1000,
+	}
+}
+
+// TestRunMode2CompletedScanLeavesAnEmptyJournal — a scan that finishes has
+// nothing pending: the final snapshot is an empty file and no temp file is
+// left behind.
+func TestRunMode2CompletedScanLeavesAnEmptyJournal(t *testing.T) {
+	f := newFakeListS3()
+	defer f.Close()
+	f.pages["|"] = pageXML(map[string]string{"top": "top body"}, "a/")
+	f.pages["a/|"] = pageXML(map[string]string{"a/x": "x body"})
+	f.objs["top"], f.objs["a/x"] = "top body", "x body"
+	dir := t.TempDir()
+	var buf bytes.Buffer
+	if err := run(mode2Config(f, dir), "srcbucket", "", "", "", "", "", "", &buf); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "journal.txt")); err != nil || len(data) != 0 {
+		t.Errorf("journal after a completed scan = %q (err=%v), want empty", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "journal.txt.tmp")); !os.IsNotExist(err) {
+		t.Errorf("journal.txt.tmp left behind (err=%v)", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "_unknown", "ok_objects.txt")); err != nil || strings.Count(string(data), "\n") != 2 {
+		t.Errorf("ok_objects.txt = %q (err=%v), want 2 rows", data, err)
+	}
+}
+
+// TestRunResumeJournalBadFileScansNothingAndKeepsTheFile — the output dir is
+// the killed run's directory, so the file being resumed is the file this run
+// would overwrite. When it cannot be read the run must scan nothing, leave
+// the file alone and fail: scanning part of it, or overwriting it, loses
+// directories for good.
+func TestRunResumeJournalBadFileScansNothingAndKeepsTheFile(t *testing.T) {
+	f := newFakeListS3()
+	defer f.Close()
+	f.pages["a/|"] = pageXML(map[string]string{"a/x": "x body"})
+	f.objs["a/x"] = "x body"
+	dir := t.TempDir()
+	const bad = "discovered\x1fa%2F\ndone\x1fb%2F\n" // the old append-only format
+	journal := filepath.Join(dir, "journal.txt")
+	if err := os.WriteFile(journal, []byte(bad), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	err := run(mode2Config(f, dir), "srcbucket", "", "", "", "", "", journal, &buf)
+	if err == nil || !strings.Contains(err.Error(), "line 2") {
+		t.Errorf("run error = %v, want one naming line 2", err)
+	}
+	if data, readErr := os.ReadFile(journal); readErr != nil || string(data) != bad {
+		t.Errorf("journal.txt = %q (err=%v), want it untouched", data, readErr)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.lists) != 0 || f.gets != 0 {
+		t.Errorf("the run talked to S3 (%d LIST, %d GET); want no requests", len(f.lists), f.gets)
+	}
+}
+
+// TestRunResumeJournalListsOnlyWhatTheSnapshotSays — directories named in
+// the snapshot are listed, the rest of the bucket is not, and a listed
+// page's sub-prefixes are not listed again.
+func TestRunResumeJournalListsOnlyWhatTheSnapshotSays(t *testing.T) {
+	f := newFakeListS3()
+	defer f.Close()
+	f.pages["a/|"] = pageXML(map[string]string{"a/x": "x body"})
+	f.pages["b/|B1"] = pageXML(map[string]string{"b/y": "y body"}, "b/sub/")
+	f.pages["b/sub/|"] = pageXML(map[string]string{"b/sub/z": "z body"})
+	f.objs["a/x"], f.objs["b/y"], f.objs["b/sub/z"] = "x body", "y body", "z body"
+	dir := t.TempDir()
+	journal := writeJournal(t, "discovered\x1fa%2F\ncursor\x1fb%2F\x1fB1\nlisted\x1fb%2F\x1fB1\x1f\n")
+	var buf bytes.Buffer
+	if err := run(mode2Config(f, dir), "srcbucket", "", "", "", "", "", journal, &buf); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "_unknown", "ok_objects.txt")); err != nil ||
+		!strings.Contains(string(data), "srcbucket\x1fa%2Fx\n") ||
+		!strings.Contains(string(data), "srcbucket\x1fb%2Fy\n") ||
+		strings.Count(string(data), "\n") != 2 {
+		t.Errorf("ok_objects.txt = %q (err=%v), want exactly a/x and b/y", data, err)
+	}
+	f.mu.Lock()
+	got := map[string]int{}
+	for _, k := range f.lists {
+		got[k]++
+	}
+	f.mu.Unlock()
+	if want := map[string]int{"a/|": 1, "b/|B1": 1}; !reflect.DeepEqual(got, want) {
+		t.Errorf("LIST requests = %v, want %v", got, want)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "journal.txt")); err != nil || len(data) != 0 {
+		t.Errorf("journal after the resumed scan finished = %q (err=%v), want empty", data, err)
+	}
+}
