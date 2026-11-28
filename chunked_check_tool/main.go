@@ -244,16 +244,16 @@ func run(cfg *Config, bucket, prefix, startAfter, checkFile, backupFile, resumeL
 	// Journal: kill -9 resumability for every Mode 2 S3-listing run (fresh
 	// scans, -resume-list recovery, -resume-journal recovery alike — a
 	// -resume-list run is just as long and just as killable). File inputs
-	// and Mode 1/3 do not journal. Created before seeding (seeds are
-	// journaled) and before the check workers (they report terminals).
-	// CheckpointNow is fired right after seeding: the seed must be durable
-	// before the first tick (1 hour by default), not at it.
+	// and Mode 1/3 do not journal. Created before seeding (a seed that a
+	// worker takes at once goes from the queue straight into the tracker)
+	// and before the check workers (they report terminals). The checkpoint
+	// loop starts after seeding, see below.
+	journalPath := filepath.Join(cfg.OutputDir, "journal.txt")
 	var journal *JournalTracker
 	var journalRun *JournalRunner
 	if cfg.ListType == 2 && fileInput == FileInputNone {
 		journal = NewJournalTracker()
 		lister.SetJournal(journal)
-		journalRun = StartJournalCheckpoints(journal, out, filepath.Join(cfg.OutputDir, "journal.txt"), journalInterval)
 	}
 	printer.SetQueueSnapshotProvider(func() QueueSnapshot {
 		cor, mpAll, cmp, mpOk, mcf, lf, cf, su, lpf := out.ChannelSnapshot()
@@ -405,10 +405,20 @@ func run(cfg *Config, bucket, prefix, startAfter, checkFile, backupFile, resumeL
 		seeded = true
 	}
 
-	// The seed is durable NOW, not at the first tick: an early kill -9
-	// resumes instead of restarting the whole scan.
-	if journalRun != nil {
-		journalRun.CheckpointNow()
+	// The checkpoint loop starts only now, after the seeding branches, and
+	// only when they succeeded. A -resume-journal run reads its seeds from
+	// the killed run's journal file, which is this run's journal path
+	// whenever the two runs share an output dir (output_dir_timestamp=false):
+	// journal.txt can be the very file that is being read, or that could not
+	// be read. The loop's first snapshot is synchronous and replaces that
+	// file whole — a loop started earlier would overwrite it while it is
+	// still being read, and one started after a failed read would replace
+	// the unreadable file with an empty snapshot, leaving the operator
+	// without the very file the error is about. When the seeding succeeded,
+	// that first synchronous snapshot puts the seeds on disk now, not at the
+	// first tick: an early kill -9 resumes instead of restarting the scan.
+	if journal != nil && seedErr == nil {
+		journalRun = StartJournalCheckpoints(q, journal, out, journalPath, journalInterval)
 	}
 
 	// If nothing was seeded, close the queue so list workers exit instead of

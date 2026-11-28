@@ -8,6 +8,8 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -15,20 +17,30 @@ import (
 
 // journal.go — kill-9 resumable scan progress for Mode 2.
 //
-// The journal is an append-only record of the scan's frontier: which
-// sub-prefixes were discovered, how far each in-flight prefix's pages are
-// confirmed complete, and which prefixes are fully done. A checkpoint
-// goroutine appends batches periodically (see runJournalCheckpoints); on a
-// kill -9, replaying the journal rebuilds the frontier and the scan resumes
-// from it. Every error direction is "recovery redoes work" — never "objects
-// silently skipped" (spec §6).
+// The journal is a full snapshot of what is not finished yet: every
+// directory still in the queue, and every directory a worker has taken but
+// not finished, with the pages that were listed but whose objects are not
+// all checked. Every checkpoint overwrites journal.txt with the state as it
+// is now (see writeJournalSnapshot); on a kill -9, replaying the file
+// rebuilds the queue and the scan resumes from it. Nothing accumulates: a
+// finished directory leaves the progress table at once and is simply absent
+// from the next snapshot. Every error direction is "recovery redoes work" —
+// never "objects silently skipped" (spec §6).
 
 type journalEventKind int
 
 const (
 	journalEventDiscovered journalEventKind = iota
 	journalEventCursor
-	journalEventDone
+	// journalEventListed is a page that was listed but is not complete. Its
+	// row has the same field shape as a cursor row; the token is the page's
+	// start token.
+	//
+	// "done", the verb of the append-only format this replaces, is not a
+	// verb here: a finished directory is absent from a snapshot, never
+	// announced. A file that carries a done row is not a snapshot, and
+	// parsing it fails rather than resuming some unknown part of the bucket.
+	journalEventListed
 )
 
 // journalEvent is one parsed journal line. Prefix and token are the raw
@@ -42,10 +54,11 @@ type journalEvent struct {
 	Token  string
 }
 
-// journalState is the replayed state of one prefix (last event wins).
+// journalState is the replayed state of one prefix: whether it is in the
+// journal at all, and the token its listing resumes from ("" = from the
+// top).
 type journalState struct {
 	Discovered bool
-	Done       bool
 	Token      string
 }
 
@@ -54,34 +67,34 @@ func parseJournalLine(line string) (journalEvent, error) {
 	if !ok {
 		return journalEvent{}, fmt.Errorf("journal line has no verb separator: %q", line)
 	}
+	var kind journalEventKind
 	switch verb {
-	case "discovered", "done":
+	case "discovered":
 		prefix, err := url.QueryUnescape(rest)
 		if err != nil {
 			return journalEvent{}, fmt.Errorf("journal %s prefix invalid escape %q: %w", verb, rest, err)
 		}
-		kind := journalEventDiscovered
-		if verb == "done" {
-			kind = journalEventDone
-		}
-		return journalEvent{Kind: kind, Prefix: prefix}, nil
+		return journalEvent{Kind: journalEventDiscovered, Prefix: prefix}, nil
 	case "cursor":
-		prefixEsc, tokenEsc, hasTok := strings.Cut(rest, rowSep)
-		if !hasTok {
-			return journalEvent{}, fmt.Errorf("cursor line has no token separator: %q", line)
-		}
-		prefix, err := url.QueryUnescape(prefixEsc)
-		if err != nil {
-			return journalEvent{}, fmt.Errorf("cursor prefix invalid escape %q: %w", prefixEsc, err)
-		}
-		token, err := url.QueryUnescape(tokenEsc)
-		if err != nil {
-			return journalEvent{}, fmt.Errorf("cursor token invalid escape %q: %w", tokenEsc, err)
-		}
-		return journalEvent{Kind: journalEventCursor, Prefix: prefix, Token: token}, nil
+		kind = journalEventCursor
+	case "listed":
+		kind = journalEventListed
 	default:
 		return journalEvent{}, fmt.Errorf("unknown journal verb %q", verb)
 	}
+	prefixEsc, tokenEsc, hasTok := strings.Cut(rest, rowSep)
+	if !hasTok {
+		return journalEvent{}, fmt.Errorf("%s line has no token separator: %q", verb, line)
+	}
+	prefix, err := url.QueryUnescape(prefixEsc)
+	if err != nil {
+		return journalEvent{}, fmt.Errorf("%s prefix invalid escape %q: %w", verb, prefixEsc, err)
+	}
+	token, err := url.QueryUnescape(tokenEsc)
+	if err != nil {
+		return journalEvent{}, fmt.Errorf("%s token invalid escape %q: %w", verb, tokenEsc, err)
+	}
+	return journalEvent{Kind: kind, Prefix: prefix, Token: token}, nil
 }
 
 func formatJournalEvent(prefix, token string, kind journalEventKind) string {
@@ -89,61 +102,51 @@ func formatJournalEvent(prefix, token string, kind journalEventKind) string {
 	switch kind {
 	case journalEventDiscovered:
 		return "discovered" + rowSep + esc
-	case journalEventDone:
-		return "done" + rowSep + esc
-	default:
+	case journalEventCursor:
 		return "cursor" + rowSep + esc + rowSep + url.QueryEscape(token)
+	default:
+		return "listed" + rowSep + esc + rowSep + url.QueryEscape(token)
 	}
 }
 
-// ReplayJournal reads a journal file and returns the per-prefix state
-// table (last event per prefix wins). The final line is dropped when the
-// file does not end with a newline — that is a batch the dying process
-// half-wrote, and dropping it makes recovery redo work rather than trust a
-// fragment. A structurally malformed line anywhere else fails loudly: the
-// journal is machine-written, so mid-file corruption means real damage.
+// ReplayJournal reads a journal file into the per-prefix state table. A
+// file that does not end with a newline is not a snapshot this tool wrote —
+// rows are written to a temp file that is fsynced and renamed whole — so
+// something else damaged it, and replay fails: it cannot tell which rows
+// are missing. A structurally malformed line anywhere fails loudly for the
+// same reason: the journal is machine-written, so a bad line means real
+// damage.
 func ReplayJournal(path string) (map[string]journalState, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open journal %q: %w", path, err)
 	}
 	defer f.Close()
-	torn := false
 	if fi, statErr := f.Stat(); statErr == nil && fi.Size() > 0 {
 		b := make([]byte, 1)
 		if _, readErr := f.ReadAt(b, fi.Size()-1); readErr == nil && b[0] != '\n' {
-			torn = true
+			return nil, fmt.Errorf("journal %q ends with a torn line", path)
 		}
 	}
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	states := make(map[string]journalState)
 	lineNum := 0
-	// One-line lookahead so the trailing fragment can be skipped without
-	// buffering the whole (possibly hundreds of MB) journal.
-	var pending string
-	hasPending := false
 	for scanner.Scan() {
 		lineNum++
-		if hasPending {
-			if err := applyJournalEvent(states, pending); err != nil {
-				return nil, fmt.Errorf("journal line %d: %w", lineNum-1, err)
-			}
+		if err := applyJournalEvent(states, scanner.Text()); err != nil {
+			return nil, fmt.Errorf("journal line %d: %w", lineNum, err)
 		}
-		pending = scanner.Text()
-		hasPending = true
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan journal %q: %w", path, err)
 	}
-	if hasPending && !torn {
-		if err := applyJournalEvent(states, pending); err != nil {
-			return nil, fmt.Errorf("journal line %d: %w", lineNum, err)
-		}
-	}
 	return states, nil
 }
 
+// applyJournalEvent folds one journal row into the state table. Only a
+// cursor row carries a token: a listed row says a page was listed, which the
+// resume does not act on — it lists every unfinished page again.
 func applyJournalEvent(states map[string]journalState, line string) error {
 	ev, err := parseJournalLine(line)
 	if err != nil {
@@ -151,44 +154,38 @@ func applyJournalEvent(states map[string]journalState, line string) error {
 	}
 	st := states[ev.Prefix]
 	st.Discovered = true
-	switch ev.Kind {
-	case journalEventCursor:
+	if ev.Kind == journalEventCursor {
 		st.Token = ev.Token
-		st.Done = false
-	case journalEventDone:
-		st.Done = true
 	}
 	states[ev.Prefix] = st
 	return nil
 }
 
-// JournalTracker accumulates scan progress at page granularity. It is a
-// pure accounting side-channel: nothing in the scan pipeline blocks on it.
+// JournalTracker is the progress table: the directories a worker has taken
+// out of the queue and not finished yet. It is a pure accounting
+// side-channel: nothing in the scan pipeline blocks on it.
 //
 // The completion position of a prefix is the highest page seq whose objects
 // have ALL reported terminal (checker Handle returned, result line pushed
-// into an output channel) — consecutive from page 0. The cursor the journal
-// persists is the continuation token AT that position (the next token the
-// page at that position returned), or the seed token when no page has
-// completed yet. Because the position never crosses a page with unreported
-// objects, the cursor always sits before the first page whose results may
-// not be on disk yet, so recovery re-lists from there at worst. That is the
-// load-bearing safety property — see TestTrackerFrozenOnPartialPage.
+// into an output channel) — consecutive from page 0. The token the journal
+// persists is the one listing resumes from: the next token AT that position
+// (the start of the first page that is not complete), or the token the
+// prefix was started with when no page has completed yet. Because the
+// position never crosses a page with unreported objects, that token always
+// sits before the first page whose results may not be on disk yet, so
+// recovery re-lists from there at worst. That is the load-bearing safety
+// property — see TestTrackerFrozenOnPartialPage.
 //
-// Memory is bounded by drop-after-commit: prefixes whose done state has
-// been persisted (Commit) leave the map, and per-page bookkeeping below the
-// completion position is discarded as the position advances. The journal
-// file is the authoritative full state; the map only ever holds one
-// checkpoint interval of delta plus in-flight work.
+// Memory: the table holds only taken, unfinished prefixes. A prefix leaves
+// it the moment it is finished (see isDone), so the table does not grow
+// with the scan — it is as large as the listing concurrency, plus the
+// prefixes whose listing failed. The journal file carries the rest of the
+// unfinished work (the queue).
 type JournalTracker struct {
 	mu sync.Mutex
-	// states holds prefixes in the scan that have not been persisted as
-	// done yet: seeded, taken out of the queue by a worker (StartPrefix),
-	// or with pages registered.
+	// states holds the prefixes a worker has taken out of the queue and
+	// not finished.
 	states map[string]*journalPrefixState
-	// pendingDiscovered holds discovery events not yet persisted by a
-	// checkpoint Commit (the Discovered delta).
-	pendingDiscovered map[string]struct{}
 }
 
 type journalPrefixState struct {
@@ -197,14 +194,11 @@ type journalPrefixState struct {
 	maxSeq         int32            // highest registered page seq
 	position       int32            // highest page seq fully terminal, consecutive from 0; -1 = none
 	outstanding    map[int32]int    // pageSeq -> terminals still expected
-	nextTokens     map[int32]string // pageSeq -> the page's returned next token
+	nextTokens     map[int32]string // pageSeq -> the page's returned next token; kept for seq >= position
 }
 
 func NewJournalTracker() *JournalTracker {
-	return &JournalTracker{
-		states:            make(map[string]*journalPrefixState),
-		pendingDiscovered: make(map[string]struct{}),
-	}
+	return &JournalTracker{states: make(map[string]*journalPrefixState)}
 }
 
 func (t *JournalTracker) stateFor(prefix string) *journalPrefixState {
@@ -221,42 +215,16 @@ func (t *JournalTracker) stateFor(prefix string) *journalPrefixState {
 	return st
 }
 
-// RecordSeed records a prefix entering the scan (root seed or a resume
-// seed). token is the continuation token listing starts from ("" = from the
-// top). The seed line lands in the next checkpoint's Discovered batch; the
-// token survives in cursor snapshots even before the first page completes,
-// so a run killed early does not fall back to re-listing from the top.
-func (t *JournalTracker) RecordSeed(prefix, token string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.pendingDiscovered[prefix] = struct{}{}
-	t.stateFor(prefix).baseToken = token
-}
-
 // StartPrefix records that a worker took prefix out of the queue and lists
 // it from token ("" = from the top). Called under the queue lock, in the
 // same step that removes the prefix from the queue: the prefix goes from
-// the queue straight into the tracker, and is never in neither place. A
+// the queue straight into the table, and is never in neither place. A
 // snapshot taken in that gap would lose the prefix and everything under it.
-// For a seed this stores what RecordSeed already stored; for a sub-prefix
-// found by a page it is what puts it in the tracker before its first LIST
-// returns.
+// token is the start token of the prefix's first page.
 func (t *JournalTracker) StartPrefix(prefix, token string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.stateFor(prefix).baseToken = token
-}
-
-// AddDiscovered records a sub-prefix discovered by a parent page's LIST.
-// Callers MUST call this before pushing that page's objects to objCh: the
-// parent's position may only cross the page once the discovery is visible
-// here (otherwise a checkpoint could persist the parent's progress past the
-// page while the discovered prefix was never recorded — the subtree would
-// vanish from the replayed frontier).
-func (t *JournalTracker) AddDiscovered(prefix string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.pendingDiscovered[prefix] = struct{}{}
 }
 
 // RegisterPage records a successfully listed page: objCount objects will
@@ -278,6 +246,8 @@ func (t *JournalTracker) RegisterPage(prefix string, objCount int, nextToken str
 
 // Terminal reports one object finished processing. Late or duplicate
 // reports are ignored (safe direction: at most they delay the position).
+// The report that completes the prefix's last page removes the prefix from
+// the table.
 func (t *JournalTracker) Terminal(prefix string, seq int32) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -289,19 +259,30 @@ func (t *JournalTracker) Terminal(prefix string, seq int32) {
 		st.outstanding[seq] = n - 1
 	}
 	st.advance()
+	if st.isDone() {
+		delete(t.states, prefix)
+	}
 }
 
 // MarkPaginationDone records that the prefix's listing returned next=="".
+// It removes the prefix from the table when every page is already complete.
+// A prefix whose listing failed never gets here and stays: it is not
+// finished, so every snapshot keeps it and a resume lists it again.
 func (t *JournalTracker) MarkPaginationDone(prefix string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if st, ok := t.states[prefix]; ok {
 		st.paginationDone = true
+		if st.isDone() {
+			delete(t.states, prefix)
+		}
 	}
 }
 
 // advance moves the completion position forward while consecutive pages
 // are fully terminal, discarding the bookkeeping it passes (bounded memory).
+// What it keeps is exactly what Snapshot reads: the next tokens of the
+// pages from position on.
 func (st *journalPrefixState) advance() {
 	for st.position < st.maxSeq && st.outstanding[st.position+1] == 0 {
 		st.position++
@@ -310,8 +291,8 @@ func (st *journalPrefixState) advance() {
 	}
 }
 
-// continuation returns the token listing should resume from: the last
-// fully-terminal page's next token, or the seed token when no page has
+// continuation returns the token listing should resume from: the next token
+// of the last fully-terminal page, or the start token when no page has
 // completed. "" means "from the top".
 func (st *journalPrefixState) continuation() string {
 	if st.position >= 0 {
@@ -320,231 +301,271 @@ func (st *journalPrefixState) continuation() string {
 	return st.baseToken
 }
 
-// isDone reports pagination ended with every page terminal.
+// isDone reports pagination ended with every page terminal. It is what
+// takes a prefix out of the table, so it is checked wherever either of the
+// two conditions can become true last: Terminal and MarkPaginationDone.
 func (st *journalPrefixState) isDone() bool {
 	return st.paginationDone && st.maxSeq >= 0 && st.position == st.maxSeq
 }
 
-type journalCursorEntry struct {
+type journalInFlight struct {
 	Prefix string
-	Token  string
+	Token  string   // where listing resumes; "" = from the top
+	Listed []string // start tokens of the listed pages that are not complete, in page order; nil when none
 }
 
-// journalSnapshot is one checkpoint's delta: new discoveries, the current
-// cursor of every in-flight prefix (re-sent each checkpoint; replay keeps
-// the last), and newly-done prefixes.
+// journalSnapshot is the progress table's part of a journal file: one row
+// per taken, unfinished prefix. The queue is the other part (see
+// writeJournalSnapshot).
 type journalSnapshot struct {
-	Discovered []string
-	Cursors    []journalCursorEntry
-	Dones      []string
+	InFlight []journalInFlight // sorted by Prefix
 }
 
-// Snapshot takes the current delta. Call before flushing outputs, persist
-// after (see runJournalCheckpoints); the snapshot-then-flush order is what
-// guarantees every terminal counted here has its result line flushed.
+// Snapshot takes the progress table as it is now. Call before flushing the
+// result files, write the file after (see writeJournalSnapshot): a terminal
+// is counted after its result line was pushed, so everything counted here
+// was pushed before the flush started and is on disk by the time the file
+// appears.
+//
+// Token is where the prefix's listing resumes. Listed holds the start
+// token of every page from there on that was listed already — the pages a
+// resume lists again. Page 0 starts at the token StartPrefix was given,
+// page n at the next token page n-1 returned.
 func (t *JournalTracker) Snapshot() journalSnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var snap journalSnapshot
-	for p := range t.pendingDiscovered {
-		snap.Discovered = append(snap.Discovered, p)
-	}
 	for prefix, st := range t.states {
-		if st.isDone() {
-			snap.Dones = append(snap.Dones, prefix)
-			continue
+		e := journalInFlight{Prefix: prefix, Token: st.continuation()}
+		for seq := st.position + 1; seq <= st.maxSeq; seq++ {
+			tok := st.baseToken
+			if seq > 0 {
+				tok = st.nextTokens[seq-1]
+			}
+			e.Listed = append(e.Listed, tok)
 		}
-		if tok := st.continuation(); tok != "" {
-			// The \x1f+escape grammar round-trips any token (V1 NextMarker
-			// is a real key and may contain '|' or '\n'; both are
-			// percent-encoded by formatJournalEvent). The old pipe grammar
-			// had to skip such tokens here, costing a full prefix re-list
-			// on resume.
-			snap.Cursors = append(snap.Cursors, journalCursorEntry{Prefix: prefix, Token: tok})
-		}
+		snap.InFlight = append(snap.InFlight, e)
 	}
+	sort.Slice(snap.InFlight, func(i, j int) bool {
+		return snap.InFlight[i].Prefix < snap.InFlight[j].Prefix
+	})
 	return snap
 }
 
-// Commit drops the state the snapshot persisted: the discovered delta
-// entries and prefixes recorded as done. Call only after the journal batch
-// was successfully written; a lost Commit at most re-sends duplicate lines
-// (replay is last-event-wins, so duplicates are harmless).
-func (t *JournalTracker) Commit(snap journalSnapshot) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, p := range snap.Discovered {
-		delete(t.pendingDiscovered, p)
-	}
-	for _, p := range snap.Dones {
-		delete(t.states, p)
-	}
-}
-
-// trackedPrefixes reports the live in-memory prefix count (test hook for
-// the drop-after-commit memory bound).
+// trackedPrefixes reports how many prefixes the table holds (test hook).
 func (t *JournalTracker) trackedPrefixes() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return len(t.states)
 }
 
-// runJournalCheckpoints persists scan progress to journalPath until ctx is
-// cancelled, then once more (final state) and returns. One checkpoint runs
-// IMMEDIATELY at start, before any tick — but production wiring starts this
-// loop BEFORE seeding, so that checkpoint sees an empty tracker. The seed
-// lands via the trigger channel instead: main calls JournalRunner's
-// CheckpointNow right after seeding, making the seed durable long before
-// the first tick (a kill seconds after seeding stays resumable).
+// resultFlusher is what a snapshot needs from the result files: *Output in
+// production, a stand-in in tests of the journal file alone.
+type resultFlusher interface{ FlushAndSync() error }
+
+// journalFileSync fsyncs the temp file that is about to become journal.txt.
+// journalDirSync fsyncs the directory after the rename, so that the new
+// file is what the name points to after a power loss too. Both are vars so
+// tests can observe the calls and fail them (the outputFlushInterval
+// precedent).
 //
-// Each checkpoint is the ordering-invariant sequence from spec §5:
+// Not every filesystem lets a directory be fsynced. That is why
+// journalDirSync failing is only logged: the rename has already put the
+// snapshot in place, and a rename lost to a power loss leaves the previous
+// snapshot, which is whole and behind the result files, never ahead.
+var journalFileSync = func(f *os.File) error { return f.Sync() }
+
+var journalDirSync = func(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		d.Close()
+		return err
+	}
+	return d.Close()
+}
+
+// writeSnapshotLines writes the rows of one snapshot to w: one row per
+// queued item, in queue order, then each in-flight prefix's row followed by
+// its listed rows. A queued item with no token, and an in-flight prefix
+// with nothing to resume from, are discovered rows; otherwise cursor rows.
+// Returns the number of bytes written.
+func writeSnapshotLines(w io.Writer, items []string, snap journalSnapshot) (int64, error) {
+	var n int64
+	writeRow := func(row string) error {
+		written, err := io.WriteString(w, row+"\n")
+		n += int64(written)
+		return err
+	}
+	for _, item := range items {
+		prefix, token := splitQueueItem(item)
+		kind := journalEventDiscovered
+		if token != "" {
+			kind = journalEventCursor
+		}
+		if err := writeRow(formatJournalEvent(prefix, token, kind)); err != nil {
+			return n, err
+		}
+	}
+	for _, e := range snap.InFlight {
+		kind := journalEventDiscovered
+		if e.Token != "" {
+			kind = journalEventCursor
+		}
+		if err := writeRow(formatJournalEvent(e.Prefix, e.Token, kind)); err != nil {
+			return n, err
+		}
+		for _, tok := range e.Listed {
+			if err := writeRow(formatJournalEvent(e.Prefix, tok, journalEventListed)); err != nil {
+				return n, err
+			}
+		}
+	}
+	return n, nil
+}
+
+// writeJournalSnapshot replaces journalPath with a snapshot of the scan as
+// it is now, in this order:
 //
-//	snapshot tracker -> Output.FlushAndSync -> append batch -> Commit
+//  1. Open journalPath+".tmp" (outside the queue lock).
+//  2. Under the queue lock, so that the queue and the progress table
+//     describe one instant (a prefix leaves the queue and enters the table
+//     under that same lock, see JournalTracker.StartPrefix):
+//     take the table's snapshot, flush and fsync the result files, write
+//     the rows to the temp file, fsync it, rename it over journalPath.
+//  3. Close the temp file, then fsync the directory.
 //
-// Snapshot BEFORE flushing: Terminal is counted after the result line was
-// pushed into an output channel, so everything counted in the snapshot was
-// pushed before the flush started and is guaranteed to be written by
-// FlushAndSync's drain. A failed flush, a failed journal write — either
-// skips Commit: the next checkpoint re-sends the delta (replay is
-// last-event-wins, duplicates are harmless).
+// The table is read before the result files are flushed and the file is
+// renamed after: a page the snapshot shows as complete has its results on
+// disk by the time the file appears. The rename is the last step, so the
+// file is always one whole snapshot — a reader, and a resume, never sees a
+// half-written one.
+//
+// Any error before the rename leaves the previous snapshot untouched. The
+// temp file is removed and the error returned with its cause; the caller
+// logs it. journalDirSync failing is not one: the snapshot is in place, so
+// it is logged here and nil is returned. A success is logged here too, with
+// the numbers an operator wants on a 100M-directory bucket.
+func writeJournalSnapshot(journalPath string, q *Queue, tr *JournalTracker, out resultFlusher) error {
+	tmpPath := journalPath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", tmpPath, err)
+	}
+	start := time.Now()
+	var queued, inFlight, written int64
+	err = q.snapshot(func(items []string) error {
+		snap := tr.Snapshot()
+		if err := out.FlushAndSync(); err != nil {
+			return fmt.Errorf("flush results: %w", err)
+		}
+		w := bufio.NewWriterSize(f, 64*1024)
+		n, err := writeSnapshotLines(w, items, snap)
+		if err != nil {
+			return fmt.Errorf("write %s: %w", tmpPath, err)
+		}
+		if err := w.Flush(); err != nil {
+			return fmt.Errorf("write %s: %w", tmpPath, err)
+		}
+		if err := journalFileSync(f); err != nil {
+			return fmt.Errorf("fsync %s: %w", tmpPath, err)
+		}
+		if err := os.Rename(tmpPath, journalPath); err != nil {
+			return fmt.Errorf("rename %s to %s: %w", tmpPath, journalPath, err)
+		}
+		queued, inFlight, written = int64(len(items)), int64(len(snap.InFlight)), n
+		return nil
+	})
+	closeErr := f.Close()
+	if err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if closeErr != nil {
+		// The rename already published the snapshot; the close came after.
+		log.Printf("journal: close %s: %v (the snapshot is in place)", tmpPath, closeErr)
+	}
+	log.Printf("journal: snapshot %s: queued=%d in_flight=%d bytes=%d took=%s",
+		journalPath, queued, inFlight, written, time.Since(start).Round(time.Millisecond))
+	dir := filepath.Dir(journalPath)
+	if err := journalDirSync(dir); err != nil {
+		log.Printf("journal: fsync directory %s: %v (the snapshot is in place)", dir, err)
+	}
+	return nil
+}
+
+// snapshotNow writes one snapshot and logs the outcome. A failed snapshot
+// keeps the previous file, so the scan is exactly as resumable as it was.
+func snapshotNow(journalPath string, q *Queue, tr *JournalTracker, out resultFlusher) {
+	if err := writeJournalSnapshot(journalPath, q, tr, out); err != nil {
+		log.Printf("journal: snapshot %s: %v (the previous snapshot is kept)", journalPath, err)
+	}
+}
+
+// runJournalCheckpoints writes one snapshot at once, then one every
+// interval, and one last one when ctx is cancelled.
 //
 // Lifecycle: cancel ctx after listing and checking have fully finished and
 // BEFORE out.Close() — FlushAndSync must never meet closed channels.
 //
 // interval is the time between two ticks: journal_checkpoint_interval_sec.
-func runJournalCheckpoints(ctx context.Context, tr *JournalTracker, out *Output, journalPath string, trigger <-chan chan struct{}, interval time.Duration) {
-	f, err := os.OpenFile(journalPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		// The scan itself stays correct without a journal; only kill -9
-		// resumability degrades. Log and continue rather than kill the run.
-		log.Printf("journal: open %s: %v (journal disabled, kill -9 will not be resumable)", journalPath, err)
-		return
-	}
-	defer f.Close()
+func runJournalCheckpoints(ctx context.Context, q *Queue, tr *JournalTracker, out resultFlusher, journalPath string, interval time.Duration) {
+	snapshotNow(journalPath, q, tr, out)
+	snapshotLoop(ctx, q, tr, out, journalPath, interval)
+}
+
+// snapshotLoop writes a snapshot every interval until ctx is cancelled,
+// then one last one and returns.
+func snapshotLoop(ctx context.Context, q *Queue, tr *JournalTracker, out resultFlusher, journalPath string, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	checkpoint := func() {
-		snap := tr.Snapshot()
-		if err := out.FlushAndSync(); err != nil {
-			log.Printf("journal: flush results: %v", err)
-			return
-		}
-		if err := appendJournalBatch(f, snap); err != nil {
-			log.Printf("journal: append batch to %s: %v", journalPath, err)
-			return
-		}
-		tr.Commit(snap)
-	}
-	checkpoint()
 	for {
 		select {
 		case <-ctx.Done():
-			checkpoint()
+			snapshotNow(journalPath, q, tr, out)
 			return
-		case reply := <-trigger:
-			checkpoint()
-			close(reply)
 		case <-ticker.C:
-			checkpoint()
+			snapshotNow(journalPath, q, tr, out)
 		}
 	}
 }
 
-// JournalRunner owns the checkpoint loop's lifecycle: the periodic ticker
-// plus on-demand synchronous checkpoints (the post-seed one above).
+// JournalRunner owns the checkpoint loop's lifecycle.
 type JournalRunner struct {
-	cancel  context.CancelFunc
-	trigger chan chan struct{}
-	done    chan struct{}
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
-// StartJournalCheckpoints launches the loop, ticking every interval. Stop
-// cancels it and waits for the final checkpoint; CheckpointNow forces one
-// checkpoint synchronously.
-func StartJournalCheckpoints(tr *JournalTracker, out *Output, journalPath string, interval time.Duration) *JournalRunner {
+// StartJournalCheckpoints writes the first snapshot in the calling
+// goroutine and returns once it is done, so the seeds are on disk before
+// the scan goes on rather than at the first tick. It then runs the loop: a
+// snapshot every interval, and a last one when Stop is called.
+//
+// Call it after seeding. A -resume-journal run reads its seeds from the
+// killed run's journal file, which is this run's journal path whenever both
+// runs share an output dir; the loop's first snapshot must not overwrite
+// that file while it is still being read.
+func StartJournalCheckpoints(q *Queue, tr *JournalTracker, out *Output, journalPath string, interval time.Duration) *JournalRunner {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &JournalRunner{
-		cancel:  cancel,
-		trigger: make(chan chan struct{}),
-		done:    make(chan struct{}),
+		cancel: cancel,
+		done:   make(chan struct{}),
 	}
+	snapshotNow(journalPath, q, tr, out)
 	go func() {
-		runJournalCheckpoints(ctx, tr, out, journalPath, r.trigger, interval)
-		close(r.done)
+		defer close(r.done)
+		snapshotLoop(ctx, q, tr, out, journalPath, interval)
 	}()
 	return r
 }
 
-// CheckpointNow runs one checkpoint synchronously. No-op after the loop has
-// stopped (done guards the send against blocking on a dead select).
-func (r *JournalRunner) CheckpointNow() {
-	reply := make(chan struct{})
-	select {
-	case r.trigger <- reply:
-	case <-r.done:
-		return
-	}
-	select {
-	case <-reply:
-	case <-r.done:
-	}
-}
-
-// Stop cancels the loop and waits for its final checkpoint to finish. Call
+// Stop cancels the loop and waits for its final snapshot to finish. Call
 // after listing/checking are fully done and BEFORE out.Close().
 func (r *JournalRunner) Stop() {
 	r.cancel()
 	<-r.done
-}
-
-// journalAppendFile is the file surface appendJournalBatch needs; an
-// interface lets tests inject short-write/rollback behavior.
-type journalAppendFile interface {
-	io.Writer
-	io.Seeker
-	Truncate(size int64) error
-}
-
-// appendJournalBatch writes one checkpoint batch: all discovered lines
-// first, then cursors, then dones. The within-batch order matters for the
-// torn mid-batch kill: "child discovered, parent not done" is recoverable
-// (re-list the parent), while the reverse would drop the subtree from the
-// replayed frontier entirely.
-//
-// A short write (ENOSPC, EIO) would leave a mid-line fragment that the
-// NEXT batch appends onto; replay would merge the two half-lines and
-// silently eat a discovered line — a subtree vanishing from the frontier.
-// So on a short write the file is truncated back to the pre-batch offset
-// and the error is returned: the next checkpoint re-sends the whole batch.
-func appendJournalBatch(f journalAppendFile, snap journalSnapshot) error {
-	var b []byte
-	for _, p := range snap.Discovered {
-		b = append(b, formatJournalEvent(p, "", journalEventDiscovered)...)
-		b = append(b, '\n')
-	}
-	for _, c := range snap.Cursors {
-		b = append(b, formatJournalEvent(c.Prefix, c.Token, journalEventCursor)...)
-		b = append(b, '\n')
-	}
-	for _, p := range snap.Dones {
-		b = append(b, formatJournalEvent(p, "", journalEventDone)...)
-		b = append(b, '\n')
-	}
-	if len(b) == 0 {
-		return nil
-	}
-	off, err := f.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return err
-	}
-	n, err := f.Write(b)
-	if n != len(b) || err != nil {
-		if terr := f.Truncate(off); terr != nil {
-			return fmt.Errorf("write: %v (rollback truncate: %v)", err, terr)
-		}
-		return err
-	}
-	return nil
 }
 
 // loadJournalForResume reads and sanity-checks a journal for resuming. An
@@ -564,30 +585,26 @@ func loadJournalForResume(path string) (map[string]journalState, error) {
 	return states, nil
 }
 
-// seedFromJournal seeds the BFS from a replayed journal state table: done
-// prefixes are skipped, cursor entries continue from their token, anything
-// else lists from the top. Returns whether anything was seeded (drives the
-// empty-queue close, same as the other seed paths).
+// seedFromJournal seeds the BFS from a replayed journal state table: cursor
+// entries continue from their token, anything else lists from the top.
+// Returns whether anything was seeded (drives the empty-queue close, same
+// as the other seed paths).
 //
 // The table stays with the lister for the rest of the round (Lister.resumed).
 // It is the replay table itself, which this function already needs in
-// memory; nothing is built for it. A sub-prefix the table covers is seeded
-// here or skipped as done, so the lister leaves it alone when a resumed
-// prefix re-lists the page its cursor points at.
+// memory; nothing is built for it. Every prefix of the table was seeded
+// here, so the lister leaves it alone when a resumed prefix re-lists the
+// page its cursor points at.
 func seedFromJournal(states map[string]journalState, lister *Lister) bool {
 	lister.SetResumed(states)
 	seeded := false
 	for prefix, st := range states {
-		switch {
-		case st.Done:
-			// fully covered by the killed run — skip
-		case st.Token != "":
+		if st.Token != "" {
 			lister.SeedWithToken(prefix, st.Token)
-			seeded = true
-		default:
+		} else {
 			lister.Seed(prefix)
-			seeded = true
 		}
+		seeded = true
 	}
 	return seeded
 }

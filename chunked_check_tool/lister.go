@@ -66,9 +66,6 @@ func (l *Lister) SetResumed(states map[string]journalState) {
 // not observe inflight==0 (and spuriously close the queue) before the
 // prefix has been processed.
 func (l *Lister) Seed(prefix string) {
-	if l.journal != nil {
-		l.journal.RecordSeed(prefix, "")
-	}
 	l.inflight.Add(1)
 	l.queue.Push(prefix)
 }
@@ -82,9 +79,6 @@ func (l *Lister) Seed(prefix string) {
 // NUL (S3 keys are arbitrary UTF-8 bytes but not NUL). Run splits the queue
 // value back into prefix+token (splitQueueItem).
 func (l *Lister) SeedWithToken(prefix, token string) {
-	if l.journal != nil {
-		l.journal.RecordSeed(prefix, token)
-	}
 	l.inflight.Add(1)
 	l.queue.Push(prefix + "\x00" + token)
 }
@@ -198,20 +192,16 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 		//     with no objects is complete the moment it is registered, so
 		//     queueing them after the objects was not enough: a snapshot
 		//     taken in between would record the page as listed while its
-		//     sub-prefixes were in neither the queue nor the tracker, and
+		//     sub-prefixes were in neither the queue nor the table, and
 		//     resume would skip the subtree. Queueing first makes it an
-		//     ordering of the code: whenever the tracker shows the page, the
+		//     ordering of the code: whenever the table shows the page, the
 		//     queue holds its sub-prefixes. Each Add happens before its Push
 		//     so a racing worker cannot observe inflight==0 between the two.
-		//  2. The page is registered with its FULL object count, and its
-		//     discoveries recorded, BEFORE any object of the page can reach
-		//     a terminal state (the first objCh send):
-		//       - full count: the page counts as complete only once all of
-		//         its objects have reported, so the journal cursor never
-		//         crosses a page whose results may not be on disk yet;
-		//       - discoveries first: the parent's cursor may only cross
-		//         this page once the sub-prefixes it revealed are visible
-		//         to the tracker, or a checkpoint could drop a subtree.
+		//  2. The page is registered with its FULL object count, BEFORE any
+		//     object of the page can reach a terminal state (the first objCh
+		//     send): the page counts as complete only once all of its objects
+		//     have reported, so the resume token never crosses a page whose
+		//     results may not be on disk yet.
 		//  3. Only then are the objects pushed.
 		if l.cfg.ListType == 2 {
 			for _, p := range newPrefixes {
@@ -222,9 +212,6 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 		var pageSeq int32 = -1
 		if l.journal != nil {
 			pageSeq = l.journal.RegisterPage(prefix, len(objs), next)
-			for _, p := range newPrefixes {
-				l.journal.AddDiscovered(p)
-			}
 		}
 		for _, o := range objs {
 			if l.cfg.IsCheck {
