@@ -73,6 +73,20 @@ func (s *flushOrderSpy) FlushAndSync() error {
 	return s.err
 }
 
+// terminalMidFlush stands in for the result files and reports one terminal
+// once its work is done: a check that finishes while the flush is in
+// progress, its result row pushed just before the report.
+type terminalMidFlush struct {
+	tr      *JournalTracker
+	prefix  string
+	pageSeq int32
+}
+
+func (f terminalMidFlush) FlushAndSync() error {
+	f.tr.Terminal(f.prefix, f.pageSeq)
+	return nil
+}
+
 func TestWriteJournalSnapshotWritesQueueRows(t *testing.T) {
 	dir := t.TempDir()
 	q := NewQueue()
@@ -143,6 +157,24 @@ func TestWriteJournalSnapshotFlushesResultsBeforeReplacing(t *testing.T) {
 	if !spy.oldIntact {
 		t.Error("journal.txt was already replaced when the result files were flushed")
 	}
+}
+
+// TestWriteJournalSnapshotCopiesTheTrackerBeforeFlushing — the progress table
+// is copied BEFORE the result files are flushed. A terminal that lands during
+// the flush belongs to the next snapshot: this one must still show the page
+// as listed and not complete, because that object's result row was not on
+// disk when the table was read. Written the other way round, the file would
+// claim the page complete and a resume could skip an unchecked page.
+func TestWriteJournalSnapshotCopiesTheTrackerBeforeFlushing(t *testing.T) {
+	dir := t.TempDir()
+	tr := NewJournalTracker()
+	tr.StartPrefix("p", "")
+	tr.RegisterPage("p", 1, "T1") // page 0 listed, its object not checked
+	flusher := terminalMidFlush{tr: tr, prefix: "p", pageSeq: 0}
+	if err := writeJournalSnapshot(filepath.Join(dir, "journal.txt"), NewQueue(), tr, flusher); err != nil {
+		t.Fatal(err)
+	}
+	assertFileContent(t, dir, "journal.txt", "discovered\x1fp\nlisted\x1fp\x1f\n")
 }
 
 // TestWriteJournalSnapshotSyncsTempFileBeforeRename — the temp file reaches
