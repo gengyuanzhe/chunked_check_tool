@@ -182,8 +182,9 @@ func applyJournalEvent(states map[string]journalState, line string) error {
 // checkpoint interval of delta plus in-flight work.
 type JournalTracker struct {
 	mu sync.Mutex
-	// states holds prefixes with listing activity (seeded or pages
-	// registered) that have not been persisted as done yet.
+	// states holds prefixes in the scan that have not been persisted as
+	// done yet: seeded, taken out of the queue by a worker (StartPrefix),
+	// or with pages registered.
 	states map[string]*journalPrefixState
 	// pendingDiscovered holds discovery events not yet persisted by a
 	// checkpoint Commit (the Discovered delta).
@@ -229,6 +230,20 @@ func (t *JournalTracker) RecordSeed(prefix, token string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.pendingDiscovered[prefix] = struct{}{}
+	t.stateFor(prefix).baseToken = token
+}
+
+// StartPrefix records that a worker took prefix out of the queue and lists
+// it from token ("" = from the top). Called under the queue lock, in the
+// same step that removes the prefix from the queue: the prefix goes from
+// the queue straight into the tracker, and is never in neither place. A
+// snapshot taken in that gap would lose the prefix and everything under it.
+// For a seed this stores what RecordSeed already stored; for a sub-prefix
+// found by a page it is what puts it in the tracker before its first LIST
+// returns.
+func (t *JournalTracker) StartPrefix(prefix, token string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.stateFor(prefix).baseToken = token
 }
 

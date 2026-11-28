@@ -79,8 +79,8 @@ func (l *Lister) Seed(prefix string) {
 // carries (prefix, token) pairs, and re-listing from the token skips pages
 // that previously succeeded. The queue carries them as a combined value
 // "prefix\x00token" — NUL is safe because S3 keys/prefixes cannot contain
-// NUL (S3 keys are arbitrary UTF-8 bytes but not NUL). processPrefix splits
-// the queue value back into prefix+token.
+// NUL (S3 keys are arbitrary UTF-8 bytes but not NUL). Run splits the queue
+// value back into prefix+token (splitQueueItem).
 func (l *Lister) SeedWithToken(prefix, token string) {
 	if l.journal != nil {
 		l.journal.RecordSeed(prefix, token)
@@ -91,7 +91,9 @@ func (l *Lister) SeedWithToken(prefix, token string) {
 
 // Run is the worker loop. It pops prefixes off the queue and lists them
 // until inflight drops to zero. The worker that drives inflight to zero
-// closes the queue, which unblocks any workers waiting in Queue.Pop.
+// closes the queue, which unblocks any workers waiting in Queue.Pop. Each
+// popped prefix is handed to the journal before the queue lock is released
+// (see onStart).
 //
 // onObject is invoked after each object is processed (sent to objCh in
 // check mode, classified locally in list-only mode). It is used by main to
@@ -100,18 +102,11 @@ func (l *Lister) Run(wg *sync.WaitGroup, objCh chan<- VerifyTask, workerIdx int,
 	defer wg.Done()
 	_ = workerIdx
 	for {
-		prefix, ok := l.queue.Pop(nil)
+		item, ok := l.queue.Pop(l.onStart)
 		if !ok {
 			return
 		}
-		// Queue values are "prefix" (plain Seed) or "prefix\x00token"
-		// (SeedWithToken from -resume-list). NUL cannot appear in S3 keys, so
-		// this split is unambiguous.
-		initialToken := ""
-		if i := strings.IndexByte(prefix, '\x00'); i >= 0 {
-			initialToken = prefix[i+1:]
-			prefix = prefix[:i]
-		}
+		prefix, initialToken := splitQueueItem(item)
 		l.processPrefix(prefix, initialToken, objCh, s3, onObject)
 		// Every prefix that is popped accounts for one Add(-1). Seed and the
 		// Mode-2 sub-prefix enqueue path do the matching Add(+1).
@@ -120,6 +115,31 @@ func (l *Lister) Run(wg *sync.WaitGroup, objCh chan<- VerifyTask, workerIdx int,
 			return
 		}
 	}
+}
+
+// splitQueueItem splits a queue value into the prefix and the continuation
+// token listing it starts from ("" = from the top). Queue values are
+// "prefix" (a plain Seed, or a sub-prefix found by a page) or
+// "prefix\x00token" (SeedWithToken). NUL cannot appear in S3 keys, so the
+// split is unambiguous.
+func splitQueueItem(item string) (prefix, token string) {
+	prefix, token, _ = strings.Cut(item, "\x00")
+	return prefix, token
+}
+
+// onStart is the Queue.Pop callback: it registers a prefix with the journal
+// at the moment a worker takes it out of the queue, with the token listing
+// starts from. The callback runs under the queue lock, after the item has
+// left the queue, so a prefix is never out of the queue and not yet in the
+// journal tracker at the same time: a snapshot taken in that gap would lose
+// the prefix and everything under it. It runs with the queue lock held, so
+// it must not touch the queue.
+func (l *Lister) onStart(item string) {
+	if l.journal == nil {
+		return
+	}
+	prefix, token := splitQueueItem(item)
+	l.journal.StartPrefix(prefix, token)
 }
 
 // recordListFailure writes one prefix failure (with the resume cursor of the
@@ -171,15 +191,34 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 				}
 			}
 		}
-		// Register the page's FULL object count and record this page's
-		// discoveries BEFORE any object of the page can reach a terminal
-		// state (the first objCh send). Two load-bearing orderings:
-		//   - full count: the page counts as complete only once all of its
-		//     objects have reported, so the journal cursor never crosses a
-		//     page whose results may not be on disk yet;
-		//   - discoveries first: the parent's cursor may only cross this
-		//     page once the sub-prefixes it revealed are visible to the
-		//     tracker, or a checkpoint could drop a subtree.
+		// From here on the order matters to the journal snapshot (the queue
+		// plus the progress table, read together under the queue lock):
+		//
+		//  1. Sub-prefixes are queued BEFORE the page is registered. A page
+		//     with no objects is complete the moment it is registered, so
+		//     queueing them after the objects was not enough: a snapshot
+		//     taken in between would record the page as listed while its
+		//     sub-prefixes were in neither the queue nor the tracker, and
+		//     resume would skip the subtree. Queueing first makes it an
+		//     ordering of the code: whenever the tracker shows the page, the
+		//     queue holds its sub-prefixes. Each Add happens before its Push
+		//     so a racing worker cannot observe inflight==0 between the two.
+		//  2. The page is registered with its FULL object count, and its
+		//     discoveries recorded, BEFORE any object of the page can reach
+		//     a terminal state (the first objCh send):
+		//       - full count: the page counts as complete only once all of
+		//         its objects have reported, so the journal cursor never
+		//         crosses a page whose results may not be on disk yet;
+		//       - discoveries first: the parent's cursor may only cross
+		//         this page once the sub-prefixes it revealed are visible
+		//         to the tracker, or a checkpoint could drop a subtree.
+		//  3. Only then are the objects pushed.
+		if l.cfg.ListType == 2 {
+			for _, p := range newPrefixes {
+				l.inflight.Add(1)
+				l.queue.Push(p)
+			}
+		}
 		var pageSeq int32 = -1
 		if l.journal != nil {
 			pageSeq = l.journal.RegisterPage(prefix, len(objs), next)
@@ -221,15 +260,6 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 			}
 			if onObject != nil {
 				onObject()
-			}
-		}
-		if l.cfg.ListType == 2 {
-			// BFS: enqueue discovered sub-prefixes. Each Add must happen
-			// before Push so a racing worker cannot observe inflight==0
-			// between the Push and the accounting Add.
-			for _, p := range newPrefixes {
-				l.inflight.Add(1)
-				l.queue.Push(p)
 			}
 		}
 		if next == "" {

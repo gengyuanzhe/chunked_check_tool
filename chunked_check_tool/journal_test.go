@@ -664,6 +664,95 @@ func TestListerJournalDiscoversBeforeEmission(t *testing.T) {
 	}
 }
 
+// newJournaledLister returns a Mode 2 lister wired to a fresh tracker.
+func newJournaledLister(t *testing.T) (*Lister, *JournalTracker) {
+	t.Helper()
+	cfg := &Config{OutputDir: t.TempDir(), ListType: 2, IsCheck: true}
+	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { out.Close() })
+	tr := NewJournalTracker()
+	l := NewLister(NewQueue(), out, NewStats(), cfg)
+	l.SetJournal(tr)
+	return l, tr
+}
+
+// blockingListS3 signals when ListPage is entered and holds the call until
+// release is closed, then answers from the wrapped scriptedS3.
+type blockingListS3 struct {
+	*scriptedS3
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingListS3) ListPage(ctx context.Context, prefix, startAfter, continuationToken string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	return b.scriptedS3.ListPage(ctx, prefix, startAfter, continuationToken, delim, maxKeys)
+}
+
+// TestListerRegistersPrefixWhenPopped — the prefix is in the tracker from the
+// moment it leaves the queue, before its first LIST returns. Until then it is
+// in neither place, and a snapshot taken in that gap would lose it.
+func TestListerRegistersPrefixWhenPopped(t *testing.T) {
+	l, tr := newJournaledLister(t)
+	fake := &blockingListS3{
+		scriptedS3: &scriptedS3{pages: map[string][]pageResult{"root/": {{nextToken: ""}}}},
+		entered:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	l.queue.Push("root/\x00tok0")
+	l.inflight.Add(1)
+	objCh := make(chan VerifyTask, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go l.Run(&wg, objCh, 0, fake, nil)
+	select {
+	case <-fake.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListPage was never called")
+	}
+	if c := findCursor(tr.Snapshot(), "root/"); c == nil || c.Token != "tok0" {
+		t.Errorf("root/ is not in the tracker while its first LIST is in flight (snapshot: %+v)", tr.Snapshot())
+	}
+	close(fake.release)
+	wg.Wait()
+	close(objCh)
+}
+
+// TestListerEnqueuesSubPrefixesBeforeRegisteringPage — the objects' channel
+// is never read, so the page's object push blocks. By then the page is
+// registered, so its sub-prefixes must already be queued: a snapshot records
+// a registered page as listed, and resume then skips those sub-prefixes.
+func TestListerEnqueuesSubPrefixesBeforeRegisteringPage(t *testing.T) {
+	l, tr := newJournaledLister(t)
+	const normal = "0123456789abcdef0123456789abcdef"
+	fake := &scriptedS3{pages: map[string][]pageResult{
+		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: "tok2"}},
+	}}
+	objCh := make(chan VerifyTask) // unbuffered, never read: the object push blocks
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.processPrefix("root/", "", objCh, fake, nil)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for tr.trackedPrefixes() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the page was never registered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if items := queueItems(l.queue); !containsString(items, "root/sub/") {
+		t.Errorf("the page is registered but its sub-prefix is not queued; queue = %v", items)
+	}
+	<-objCh
+	<-done
+}
+
 // TestCheckerJournalTerminalAfterHandle — Checker.Handle reports the
 // terminal AFTER the body pushed the result line (deferred), so the page
 // completes through the real checker path.
