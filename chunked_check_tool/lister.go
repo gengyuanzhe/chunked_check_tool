@@ -37,12 +37,11 @@ type Lister struct {
 	// journal tracks scan progress for kill -9 resume (Mode 2 S3 listing
 	// only; nil = off, every bookkeeping call is guarded by a nil check).
 	journal *JournalTracker
-	// resumed holds the prefix table replayed from the journal of the killed
-	// run (-resume-journal only; nil otherwise). Every prefix it covers was
-	// seeded from that journal when the round started, or skipped as done,
-	// so a prefix re-listing the page its cursor points at must neither
-	// record nor enqueue those sub-prefixes again: see processPrefix.
-	resumed map[string]journalState
+	// listedPages holds the pages the killed run had listed without finishing
+	// their objects, keyed by prefix and start token (-resume-journal only;
+	// nil otherwise — a lookup in a nil map finds nothing, so an ordinary
+	// scan pays nothing for it). See AddListedPage.
+	listedPages map[journalPageID]struct{}
 }
 
 func NewLister(queue *Queue, out *Output, stats *Stats, cfg *Config) *Lister {
@@ -55,11 +54,20 @@ func (l *Lister) SetJournal(j *JournalTracker) {
 	l.journal = j
 }
 
-// SetResumed hands the lister the prefix table replayed from the journal of
-// the killed run, for the rest of a -resume-journal round. See the resumed
-// field.
-func (l *Lister) SetResumed(states map[string]journalState) {
-	l.resumed = states
+// journalPageID tells pages apart: the prefix a page belongs to and the
+// token the listing request that returned it started from.
+type journalPageID struct{ prefix, token string }
+
+// AddListedPage records a page the killed run had listed without finishing
+// its objects. When this round lists that page again — the same prefix,
+// started from the same token — processPrefix leaves its sub-prefixes out of
+// the queue: they are rows of the same snapshot and were queued from it.
+// Call it while seeding, before the list workers start.
+func (l *Lister) AddListedPage(prefix, token string) {
+	if l.listedPages == nil {
+		l.listedPages = make(map[journalPageID]struct{})
+	}
+	l.listedPages[journalPageID{prefix, token}] = struct{}{}
 }
 
 // Seed pushes a starting prefix and bumps inflight so the first worker does
@@ -168,27 +176,20 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 			return
 		}
 		checkShortResponse(l.out, prefix, continuationToken, len(objs)+len(prefixes), next != "", l.cfg.MaxKeys)
-		// Sub-prefixes the killed run's journal already covers were seeded
-		// from it, or skipped as done, when this round started (seedFromJournal).
-		// This prefix is re-listing the page its cursor pointed at, and that
-		// page's sub-prefixes reached the journal before the cursor could
-		// advance. Taking them again would list each one twice in this round,
-		// everything under it included, and would write a late discovered
-		// line behind a done one in this round's journal, turning a finished
-		// sub-prefix back into an unfinished one for the next resume.
-		newPrefixes := prefixes
-		if l.resumed != nil {
-			newPrefixes = prefixes[:0]
-			for _, p := range prefixes {
-				if _, covered := l.resumed[p]; !covered {
-					newPrefixes = append(newPrefixes, p)
-				}
-			}
-		}
+		// A page the killed run had listed — this prefix, started from this
+		// token — is listed again by a resumed prefix. Its sub-prefixes were
+		// queued before the killed run registered the page, so they are rows
+		// of the same snapshot and have been in the queue since seeding.
+		// Queueing them again would list each one twice in this round,
+		// everything under it included. The page is registered and its
+		// objects pushed all the same, so this round's snapshot carries the
+		// same listed row and a second kill skips them again.
+		_, listed := l.listedPages[journalPageID{prefix, continuationToken}]
 		// From here on the order matters to the journal snapshot (the queue
 		// plus the progress table, read together under the queue lock):
 		//
-		//  1. Sub-prefixes are queued BEFORE the page is registered. A page
+		//  1. Sub-prefixes are queued BEFORE the page is registered (those of
+		//     a listed page are in the queue already, see above). A page
 		//     with no objects is complete the moment it is registered, so
 		//     queueing them after the objects was not enough: a snapshot
 		//     taken in between would record the page as listed while its
@@ -203,8 +204,8 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 		//     have reported, so the resume token never crosses a page whose
 		//     results may not be on disk yet.
 		//  3. Only then are the objects pushed.
-		if l.cfg.ListType == 2 {
-			for _, p := range newPrefixes {
+		if l.cfg.ListType == 2 && !listed {
+			for _, p := range prefixes {
 				l.inflight.Add(1)
 				l.queue.Push(p)
 			}

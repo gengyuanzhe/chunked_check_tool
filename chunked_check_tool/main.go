@@ -22,7 +22,7 @@ func main() {
 	checkFile := flag.String("check-file", "", "check file path: mixed lines of bkt<US>key (regular) or bkt<US>key<US>partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); re-checks the failure files of a prior run (check_failed.txt / mp_check_failed.txt / mismatch.txt); requires is_check=true")
 	backupFile := flag.String("backup-file", "", "backup list file path: mixed lines of bkt<US>key (regular) or bkt<US>key<US>partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); heads each object, validates the type against the HEAD ETag, and relays it into backup_bucket without probing")
 	resumeList := flag.String("resume-list", "", "resume file path: lines of prefix<US>token (or prefix; US=\x1f, fields URL-escaped) from a prior run's list_failed.txt; re-enumerates from each failed page's cursor. Mode 2 only; mutually exclusive with the other file flags")
-	resumeJournal := flag.String("resume-journal", "", "resume file path: journal.txt from a prior Mode 2 run killed by kill -9; replays the scan frontier (done prefixes skipped, in-flight prefixes continued from their cursor). Mode 2 only; mutually exclusive with the other file flags; -prefix must be empty (the journal defines the scope)")
+	resumeJournal := flag.String("resume-journal", "", "resume file path: journal.txt from a prior Mode 2 run killed by kill -9; seeds every directory that run had not finished (in-flight ones from their cursor). Mode 2 only; mutually exclusive with the other file flags; -prefix must be empty (the journal defines the scope)")
 	flag.Parse()
 
 	if *cfgPath == "" || *bucket == "" {
@@ -179,6 +179,9 @@ func orEmpty(s string) string {
 // which unblocks check workers. If nothing was seeded (e.g. Mode 1 root
 // pagination returned no sub-prefixes), the queue is closed explicitly so
 // list workers exit immediately.
+//
+// List workers start before seeding in Mode 1, and in Mode 2 after seeding
+// and the first journal snapshot (the reasons are at the two call sites).
 func run(cfg *Config, bucket, prefix, startAfter, checkFile, backupFile, resumeList, resumeJournal string, stdout io.Writer) error {
 	// Backup mode: an entirely separate pipeline (HEAD + type gate + relay);
 	// see runBackup. Dispatched before any list/check wiring.
@@ -244,10 +247,10 @@ func run(cfg *Config, bucket, prefix, startAfter, checkFile, backupFile, resumeL
 	// Journal: kill -9 resumability for every Mode 2 S3-listing run (fresh
 	// scans, -resume-list recovery, -resume-journal recovery alike — a
 	// -resume-list run is just as long and just as killable). File inputs
-	// and Mode 1/3 do not journal. Created before seeding (a seed that a
-	// worker takes at once goes from the queue straight into the tracker)
-	// and before the check workers (they report terminals). The checkpoint
-	// loop starts after seeding, see below.
+	// and Mode 1/3 do not journal. Created before seeding (a seed goes from
+	// the queue straight into the tracker the moment a worker takes it) and
+	// before the check workers (they report terminals). The checkpoint loop
+	// and the list workers start after seeding, see below.
 	journalPath := filepath.Join(cfg.OutputDir, "journal.txt")
 	var journal *JournalTracker
 	var journalRun *JournalRunner
@@ -318,22 +321,32 @@ func run(cfg *Config, bucket, prefix, startAfter, checkFile, backupFile, resumeL
 		return srcErr
 	}
 
-	// Spawn list workers. They block on the queue until seeds arrive.
+	// List workers. They block on the queue until seeds arrive. When they
+	// start depends on the mode; see the two call sites below.
 	var listWg sync.WaitGroup
 	listStart := time.Now()
-	for i := 0; i < cfg.ListConcurrency; i++ {
-		listWg.Add(1)
-		workerS3 := newWorker(pool, i, cfg, bucket, stats, debugLogger, listLogger)
-		lc := &localCounter{interval: cfg.ProgressInterval, printer: printer}
-		onObject := func() { lc.incr(stats, "listed") }
-		go lister.Run(&listWg, objCh, i, workerS3, onObject)
+	startListWorkers := func() {
+		for i := 0; i < cfg.ListConcurrency; i++ {
+			listWg.Add(1)
+			workerS3 := newWorker(pool, i, cfg, bucket, stats, debugLogger, listLogger)
+			lc := &localCounter{interval: cfg.ProgressInterval, printer: printer}
+			onObject := func() { lc.incr(stats, "listed") }
+			go lister.Run(&listWg, objCh, i, workerS3, onObject)
+		}
+	}
+	// A run without a journal (Mode 1) starts the list workers before
+	// seeding, as it always did: main lists the root prefix page by page and
+	// hands each page's sub-prefixes to the queue as it goes. A journaled run
+	// (Mode 2) starts them after seeding and the first snapshot, see below.
+	if journal == nil {
+		startListWorkers()
 	}
 
 	// Seeding.
 	seeded := false
-	// seedErr captures the first error from the seed loop (only the
-	// -resume-list read can set it now) so it can be returned AFTER shutdown
-	// flushes output and stats.
+	// seedErr captures the error of a seed file that could not be read
+	// (-resume-list and -resume-journal; nothing else can fail here) so it
+	// can be returned AFTER shutdown flushes output and stats.
 	var seedErr error
 	if cfg.ListType == 1 {
 		// Mode 1: root pagination with delimiter. Use a worker index past
@@ -375,15 +388,15 @@ func run(cfg *Config, bucket, prefix, startAfter, checkFile, backupFile, resumeL
 			continuationToken = next
 		}
 	} else if resumeJournal != "" {
-		// Mode 2 + -resume-journal: replay the killed run's journal and seed
-		// the un-done frontier — done prefixes skipped, cursor entries
-		// continued from their token, discovered-only prefixes listed from
-		// the top. No re-walk of the completed tree: the frontier IS the seed.
-		states, err := loadJournalForResume(resumeJournal)
+		// Mode 2 + -resume-journal: seed from the snapshot the killed run
+		// left behind, read line by line. Every directory that run had not
+		// finished goes into the queue — cursor rows from their token,
+		// discovered rows from the top — and its listed pages into the
+		// lister's table. No re-walk of the finished tree: the snapshot IS
+		// the seed.
+		seeded, err = seedFromJournal(resumeJournal, lister)
 		if err != nil {
 			seedErr = err
-		} else {
-			seeded = seedFromJournal(states, lister)
 		}
 	} else if resumeList != "" {
 		// Mode 2 + -resume-list: read list_failed.txt lines of "prefix<US>token"
@@ -419,6 +432,21 @@ func run(cfg *Config, bucket, prefix, startAfter, checkFile, backupFile, resumeL
 	// first tick: an early kill -9 resumes instead of restarting the scan.
 	if journal != nil && seedErr == nil {
 		journalRun = StartJournalCheckpoints(q, journal, out, journalPath, journalInterval)
+		// The list workers start only now, right after that first snapshot.
+		// A -resume-journal run reads its file into the queue line by line,
+		// and a directory's listed row comes behind its cursor row: a worker
+		// already running could take that directory and queue the listed
+		// page's sub-prefixes before the reader reached the listed row that
+		// says not to. On a malformed line, the directories in front of it
+		// would already be scanned by the time it is found.
+		startListWorkers()
+	} else if journal != nil {
+		// Seeding failed. Nothing is scanned — no list workers are started —
+		// so there is nothing to journal either, and the journal file is left
+		// as it is: with output_dir_timestamp=false it is the very file that
+		// could not be read. The error is returned after the summary.
+		log.Printf("journal: not started because seeding failed: %v (this run writes no snapshots)", seedErr)
+		q.Close()
 	}
 
 	// If nothing was seeded, close the queue so list workers exit instead of

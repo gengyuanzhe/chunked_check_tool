@@ -15,17 +15,25 @@ import (
 	"time"
 )
 
-// journal.go — kill-9 resumable scan progress for Mode 2.
+// journal.go — kill -9 resumable scan progress for Mode 2: the progress
+// table, the file format and the snapshot loop.
 //
-// The journal is a full snapshot of what is not finished yet: every
+// journal.txt is a full snapshot of what is not finished yet: every
 // directory still in the queue, and every directory a worker has taken but
 // not finished, with the pages that were listed but whose objects are not
-// all checked. Every checkpoint overwrites journal.txt with the state as it
-// is now (see writeJournalSnapshot); on a kill -9, replaying the file
-// rebuilds the queue and the scan resumes from it. Nothing accumulates: a
-// finished directory leaves the progress table at once and is simply absent
-// from the next snapshot. Every error direction is "recovery redoes work" —
-// never "objects silently skipped" (spec §6).
+// all checked. Every checkpoint overwrites the file with the state as it is
+// now (see writeJournalSnapshot). Nothing accumulates: a finished directory
+// leaves the progress table at once and is simply absent from the next
+// snapshot. After a kill -9 the next run reads the file back and goes on
+// from there; that reading is the resume, in journal_resume.go: directory
+// rows go straight into the queue, listed rows into the lister's table of
+// listed pages.
+//
+// Every error direction is "recovery redoes work" — never "objects silently
+// skipped". The design is
+// docs/superpowers/specs/2026-11-28-overwrite-journal-snapshot-design.md
+// (§2 lists what counts as failure, §5.6 the three orderings that prevent
+// it).
 
 type journalEventKind int
 
@@ -52,14 +60,6 @@ type journalEvent struct {
 	Kind   journalEventKind
 	Prefix string
 	Token  string
-}
-
-// journalState is the replayed state of one prefix: whether it is in the
-// journal at all, and the token its listing resumes from ("" = from the
-// top).
-type journalState struct {
-	Discovered bool
-	Token      string
 }
 
 func parseJournalLine(line string) (journalEvent, error) {
@@ -107,58 +107,6 @@ func formatJournalEvent(prefix, token string, kind journalEventKind) string {
 	default:
 		return "listed" + rowSep + esc + rowSep + url.QueryEscape(token)
 	}
-}
-
-// ReplayJournal reads a journal file into the per-prefix state table. A
-// file that does not end with a newline is not a snapshot this tool wrote —
-// rows are written to a temp file that is fsynced and renamed whole — so
-// something else damaged it, and replay fails: it cannot tell which rows
-// are missing. A structurally malformed line anywhere fails loudly for the
-// same reason: the journal is machine-written, so a bad line means real
-// damage.
-func ReplayJournal(path string) (map[string]journalState, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open journal %q: %w", path, err)
-	}
-	defer f.Close()
-	if fi, statErr := f.Stat(); statErr == nil && fi.Size() > 0 {
-		b := make([]byte, 1)
-		if _, readErr := f.ReadAt(b, fi.Size()-1); readErr == nil && b[0] != '\n' {
-			return nil, fmt.Errorf("journal %q ends with a torn line", path)
-		}
-	}
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	states := make(map[string]journalState)
-	lineNum := 0
-	for scanner.Scan() {
-		lineNum++
-		if err := applyJournalEvent(states, scanner.Text()); err != nil {
-			return nil, fmt.Errorf("journal line %d: %w", lineNum, err)
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan journal %q: %w", path, err)
-	}
-	return states, nil
-}
-
-// applyJournalEvent folds one journal row into the state table. Only a
-// cursor row carries a token: a listed row says a page was listed, which the
-// resume does not act on — it lists every unfinished page again.
-func applyJournalEvent(states map[string]journalState, line string) error {
-	ev, err := parseJournalLine(line)
-	if err != nil {
-		return err
-	}
-	st := states[ev.Prefix]
-	st.Discovered = true
-	if ev.Kind == journalEventCursor {
-		st.Token = ev.Token
-	}
-	states[ev.Prefix] = st
-	return nil
 }
 
 // JournalTracker is the progress table: the directories a worker has taken
@@ -566,45 +514,4 @@ func StartJournalCheckpoints(q *Queue, tr *JournalTracker, out *Output, journalP
 func (r *JournalRunner) Stop() {
 	r.cancel()
 	<-r.done
-}
-
-// loadJournalForResume reads and sanity-checks a journal for resuming. An
-// empty journal means the run died before its first checkpoint (with the
-// loop's immediate startup checkpoint, that takes a kill within the very
-// first moments) or the path is wrong: silently scanning nothing would look
-// like a completed scan, so fail with guidance to re-run the original
-// command instead.
-func loadJournalForResume(path string) (map[string]journalState, error) {
-	states, err := ReplayJournal(path)
-	if err != nil {
-		return nil, err
-	}
-	if len(states) == 0 {
-		return nil, fmt.Errorf("journal %q has no entries: the run died before its first checkpoint or the path is wrong — re-run the original scan command", path)
-	}
-	return states, nil
-}
-
-// seedFromJournal seeds the BFS from a replayed journal state table: cursor
-// entries continue from their token, anything else lists from the top.
-// Returns whether anything was seeded (drives the empty-queue close, same
-// as the other seed paths).
-//
-// The table stays with the lister for the rest of the round (Lister.resumed).
-// It is the replay table itself, which this function already needs in
-// memory; nothing is built for it. Every prefix of the table was seeded
-// here, so the lister leaves it alone when a resumed prefix re-lists the
-// page its cursor points at.
-func seedFromJournal(states map[string]journalState, lister *Lister) bool {
-	lister.SetResumed(states)
-	seeded := false
-	for prefix, st := range states {
-		if st.Token != "" {
-			lister.SeedWithToken(prefix, st.Token)
-		} else {
-			lister.Seed(prefix)
-		}
-		seeded = true
-	}
-	return seeded
 }

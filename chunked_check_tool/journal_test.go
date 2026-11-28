@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -133,76 +132,6 @@ func TestFormatJournalEvent(t *testing.T) {
 			t.Errorf("round-trip %q = (%v, %q, %q, err=%v), want (%v, %q, %q)", got, back.Kind, back.Prefix, back.Token, err, c.kind, c.prefix, c.token)
 		}
 	}
-}
-
-// TestReplayJournalReadsAFullSnapshot — every row of the snapshot reaches
-// the replayed table: a discovered row marks its prefix known, a cursor row
-// also carries the token.
-func TestReplayJournalReadsAFullSnapshot(t *testing.T) {
-	path := writeJournal(t, "discovered\x1fp\ncursor\x1fq\x1fT2\n")
-	states, err := ReplayJournal(path)
-	if err != nil {
-		t.Fatalf("replay: %v", err)
-	}
-	p := states["p"]
-	if !p.Discovered || p.Token != "" {
-		t.Errorf("p = %+v, want {Discovered, no token}", p)
-	}
-	q := states["q"]
-	if !q.Discovered || q.Token != "T2" {
-		t.Errorf("q = %+v, want {Discovered, Token: T2}", q)
-	}
-}
-
-// TestReplayJournalRejectsTornTail — a file that does not end with a
-// newline is not a snapshot this tool wrote, so replay refuses it instead of
-// guessing which rows are missing.
-func TestReplayJournalRejectsTornTail(t *testing.T) {
-	path := writeJournal(t, "discovered\x1fp\ncursor\x1fp\x1fT")
-	if _, err := ReplayJournal(path); err == nil {
-		t.Errorf("replay of a torn file = nil error, want error")
-	}
-}
-
-// TestReplayJournalMalformedLine — a structurally broken line in the middle
-// of the journal is a real corruption, not a torn tail: replay fails loudly.
-func TestReplayJournalMalformedLine(t *testing.T) {
-	path := writeJournal(t, "discovered\x1fp\nnonsense\n")
-	if _, err := ReplayJournal(path); err == nil {
-		t.Errorf("replay with malformed middle line = nil error, want error")
-	}
-}
-
-// TestReplayJournalMissingFile — a journal path that does not exist is an
-// operator error (replay must not silently produce an empty scan).
-func TestReplayJournalMissingFile(t *testing.T) {
-	if _, err := ReplayJournal(filepath.Join(t.TempDir(), "no-such-journal.txt")); err == nil {
-		t.Errorf("missing journal = nil error, want error")
-	}
-}
-
-// TestReplayJournalEmptyFile — an existing but empty journal replays to an
-// empty state table (the "empty journal" guard lives in the resume loader,
-// not here).
-func TestReplayJournalEmptyFile(t *testing.T) {
-	path := writeJournal(t, "")
-	states, err := ReplayJournal(path)
-	if err != nil {
-		t.Fatalf("replay empty journal: %v", err)
-	}
-	if len(states) != 0 {
-		t.Errorf("states = %d entries, want 0", len(states))
-	}
-}
-
-// writeJournal writes content verbatim to a journal.txt in a temp dir.
-func writeJournal(t *testing.T, content string) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "journal.txt")
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
-	return path
 }
 
 func containsString(list []string, s string) bool {
@@ -618,130 +547,6 @@ func queueItems(q *Queue) []string {
 	return append([]string(nil), q.items...)
 }
 
-// TestSeedFromJournal — replayed states seed the BFS: cursor entries
-// continue from their token, discovered-only prefixes list from the top.
-func TestSeedFromJournal(t *testing.T) {
-	l := NewLister(NewQueue(), nil, NewStats(), &Config{ListType: 2, IsCheck: true})
-	states := map[string]journalState{
-		"p2": {Discovered: true, Token: "T"},
-		"p3": {Discovered: true},
-	}
-	if !seedFromJournal(states, l) {
-		t.Fatal("seedFromJournal = false, want true (something to seed)")
-	}
-	seeds := queueItems(l.queue)
-	if len(seeds) != 2 {
-		t.Fatalf("queue = %v, want 2 seeds", seeds)
-	}
-	got := map[string]bool{}
-	for _, s := range seeds {
-		got[s] = true
-	}
-	if !got["p2\x00T"] || !got["p3"] {
-		t.Errorf("seeds = %v, want {p2\\x00T, p3}", seeds)
-	}
-}
-
-// TestLoadJournalForResumeEmpty — an empty journal cannot be resumed: the
-// run died before its first checkpoint (or the path is wrong). Scanning
-// nothing silently would look like a completed scan.
-func TestLoadJournalForResumeEmpty(t *testing.T) {
-	if _, err := loadJournalForResume(writeJournal(t, "")); err == nil {
-		t.Errorf("empty journal = nil error, want error")
-	}
-}
-
-// TestLoadJournalForResumeMissing — a missing journal file is an operator
-// error, surfaced before any scan work.
-func TestLoadJournalForResumeMissing(t *testing.T) {
-	if _, err := loadJournalForResume(filepath.Join(t.TempDir(), "nope.txt")); err == nil {
-		t.Errorf("missing journal = nil error, want error")
-	}
-}
-
-// TestJournalResumeRoundTrip — the kill -9 recovery loop end to end: a
-// pipeline killed with pages emitted-but-unprobed leaves a journal whose
-// replayed frontier seeds EXACTLY the un-done remainder.
-func TestJournalResumeRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	cfg := &Config{OutputDir: dir, ListType: 2, IsCheck: true}
-	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tr := NewJournalTracker()
-	l := NewLister(NewQueue(), out, NewStats(), cfg)
-	l.SetJournal(tr)
-	c := NewChecker(&scriptedS3{}, out, NewStats(), cfg)
-	c.SetJournal(tr)
-
-	// Checkpoint loop mirrors run()'s wiring; registered cleanups replicate
-	// run()'s shutdown order (stop the loop, then close the output).
-	journalPath := filepath.Join(dir, "journal.txt")
-	jCtx, jCancel := context.WithCancel(context.Background())
-	jDone := make(chan struct{})
-	t.Cleanup(func() { out.Close() })
-	go func() {
-		runJournalCheckpoints(jCtx, l.queue, tr, out, journalPath, 5*time.Millisecond)
-		close(jDone)
-	}()
-	t.Cleanup(func() { jCancel(); <-jDone })
-
-	const normal = "0123456789abcdef0123456789abcdef"
-	fake := &scriptedS3{pages: map[string][]pageResult{
-		"root/": {
-			{objs: []ObjectInfo{{Key: "root/a", ETag: normal}, {Key: "root/b", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: "tok2"},
-			{objs: []ObjectInfo{{Key: "root/c", ETag: normal}, {Key: "root/d", ETag: normal}}, nextToken: "tok3"},
-			{objs: []ObjectInfo{{Key: "root/e", ETag: normal}, {Key: "root/f", ETag: normal}}, nextToken: ""},
-		},
-	}}
-
-	l.Seed("root/")
-	objCh := make(chan VerifyTask, 8)
-	prefixDone := make(chan struct{})
-	go func() {
-		defer close(prefixDone)
-		l.processPrefix("root/", "", objCh, fake, nil)
-	}()
-	// Checkers probe the first page's objects (terminals flow, page 0
-	// completes). The rest are emitted but never probed — the kill window.
-	for i := 0; i < 2; i++ {
-		select {
-		case task := <-objCh:
-			c.Handle(task)
-		case <-time.After(2 * time.Second):
-			t.Fatal("page 0 task never arrived")
-		}
-	}
-	<-prefixDone
-	time.Sleep(50 * time.Millisecond) // let ticks commit the quiesced state
-
-	// The "killed process's" journal, replayed cold.
-	states, err := ReplayJournal(journalPath)
-	if err != nil {
-		t.Fatalf("replay: %v", err)
-	}
-	root := states["root/"]
-	if !root.Discovered || root.Token != "tok2" {
-		t.Errorf("root/ = %+v, want {Discovered, Token: tok2} (cursor frozen at the last fully-probed page)", root)
-	}
-	sub := states["root/sub/"]
-	if !sub.Discovered || sub.Token != "" {
-		t.Errorf("root/sub/ = %+v, want {Discovered only}", sub)
-	}
-
-	// Seed the next run from the replayed frontier.
-	l2 := NewLister(NewQueue(), nil, NewStats(), &Config{ListType: 2, IsCheck: true})
-	seedFromJournal(states, l2)
-	seeds := map[string]bool{}
-	for _, s := range queueItems(l2.queue) {
-		seeds[s] = true
-	}
-	if !seeds["root/\x00tok2"] || !seeds["root/sub/"] || len(seeds) != 2 {
-		t.Errorf("resume seeds = %v, want {root/\\x00tok2, root/sub/} — exactly the un-done remainder", seeds)
-	}
-}
-
 // perPrefixCountingS3 wraps scriptedS3 and counts LIST calls per prefix.
 type perPrefixCountingS3 struct {
 	*scriptedS3
@@ -754,63 +559,6 @@ func (c *perPrefixCountingS3) ListPage(ctx context.Context, prefix, startAfter, 
 	c.calls[prefix]++
 	c.mu.Unlock()
 	return c.scriptedS3.ListPage(ctx, prefix, startAfter, continuationToken, delim, maxKeys)
-}
-
-// TestJournalResumeDoesNotEnqueueAJournaledSubprefixTwice — a resumed prefix
-// re-lists the page its cursor points at. That page's sub-prefixes were
-// written to the journal before the cursor could reach them, so the resume
-// round has already seeded each of them. Handing them to the queue a second
-// time listed them twice in one round — with everything under them.
-func TestJournalResumeDoesNotEnqueueAJournaledSubprefixTwice(t *testing.T) {
-	// The killed run's last snapshot: root/ has page 1 complete and page 2
-	// in flight; page 2 holds one sub-prefix, queued and never started.
-	journal := writeJournal(t, strings.Join([]string{
-		"discovered\x1froot%2F",
-		"cursor\x1froot%2F\x1froottok2",
-		"discovered\x1froot%2Fsub-new%2F",
-	}, "\n")+"\n")
-	states, err := loadJournalForResume(journal)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fake := &perPrefixCountingS3{scriptedS3: &scriptedS3{pages: map[string][]pageResult{
-		// scriptedS3 serves a prefix's pages in request order. root/ is first
-		// requested with roottok2, so its first page here is page 2.
-		"root/": {
-			{prefixes: []string{"root/sub-new/"}, nextToken: "roottok3"},
-			{prefixes: []string{"root/sub-late/"}, nextToken: ""},
-		},
-		"root/sub-new/":  {{nextToken: ""}},
-		"root/sub-late/": {{nextToken: ""}},
-	}}, calls: map[string]int{}}
-	cfg := &Config{OutputDir: t.TempDir(), ListType: 2, IsCheck: true}
-	out, _ := NewOutput(cfg, "test-bkt", FileInputNone)
-	defer out.Close()
-	l := NewLister(NewQueue(), out, NewStats(), cfg)
-	if !seedFromJournal(states, l) {
-		t.Fatal("seedFromJournal = false, want true")
-	}
-	objCh := make(chan VerifyTask, 16)
-	var wg sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go l.Run(&wg, objCh, i, fake, nil)
-	}
-	wg.Wait()
-	close(objCh)
-
-	// root/ is listed from its cursor (2 pages). sub-new/ was seeded from the
-	// journal, so it is not listed again when root/ re-lists page 2.
-	// sub-late/ is on page 3, which the journal never saw: listed once.
-	want := map[string]int{"root/": 2, "root/sub-new/": 1, "root/sub-late/": 1}
-	for prefix, n := range want {
-		if got := fake.calls[prefix]; got != n {
-			t.Errorf("LIST calls for %q = %d, want %d", prefix, got, n)
-		}
-	}
-	if len(fake.calls) != len(want) {
-		t.Errorf("listed prefixes = %v, want exactly %v", fake.calls, want)
-	}
 }
 
 // TestJournalEnabledOnlyMode2S3List — the journal only exists for Mode 2
@@ -926,5 +674,62 @@ func TestRunJournalZeroIntervalUsesDefault(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "journal.txt")); err != nil {
 		t.Errorf("journal.txt missing after the run: %v", err)
+	}
+}
+
+// TestListerResumeSkipsSubPrefixesOfAListedPage — the page was listed by
+// the killed run and its sub-prefixes are queued from the snapshot. Listing
+// it again checks its objects again but must not queue the sub-prefixes
+// again. The page is still registered, so this round's snapshot knows it
+// was listed.
+func TestListerResumeSkipsSubPrefixesOfAListedPage(t *testing.T) {
+	l, tr := newJournaledLister(t)
+	l.AddListedPage("root/", "T2")
+	tr.StartPrefix("root/", "T2")
+	const normal = "0123456789abcdef0123456789abcdef"
+	fake := &scriptedS3{pages: map[string][]pageResult{
+		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: ""}},
+	}}
+	objCh := make(chan VerifyTask, 1)
+	l.processPrefix("root/", "T2", objCh, fake, nil)
+	if items := queueItems(l.queue); containsString(items, "root/sub/") {
+		t.Errorf("a sub-prefix of a listed page was queued again: %v", items)
+	}
+	want := journalInFlight{Prefix: "root/", Token: "T2", Listed: []string{"T2"}}
+	if e := findInFlight(tr.Snapshot(), "root/"); e == nil || !reflect.DeepEqual(*e, want) {
+		t.Errorf("row = %+v, want %+v", e, want)
+	}
+}
+
+// TestListerEnqueuesSubPrefixesOfAnUnlistedPage — the page at the cursor was
+// not listed before the kill (the worker had not got that far), so the
+// snapshot has no listed row for it and its sub-prefixes are not queued.
+// Skipping them would lose them.
+func TestListerEnqueuesSubPrefixesOfAnUnlistedPage(t *testing.T) {
+	l, _ := newJournaledLister(t)
+	const normal = "0123456789abcdef0123456789abcdef"
+	fake := &scriptedS3{pages: map[string][]pageResult{
+		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: ""}},
+	}}
+	objCh := make(chan VerifyTask, 1)
+	l.processPrefix("root/", "T2", objCh, fake, nil)
+	if items := queueItems(l.queue); !containsString(items, "root/sub/") {
+		t.Errorf("sub-prefixes of a page that was never listed were not queued: %v", items)
+	}
+}
+
+// TestListerListedPageNeedsTheExactToken — listed pages are told apart by
+// their start token: a page reached through another token is another page.
+func TestListerListedPageNeedsTheExactToken(t *testing.T) {
+	l, _ := newJournaledLister(t)
+	l.AddListedPage("root/", "T1")
+	const normal = "0123456789abcdef0123456789abcdef"
+	fake := &scriptedS3{pages: map[string][]pageResult{
+		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: ""}},
+	}}
+	objCh := make(chan VerifyTask, 1)
+	l.processPrefix("root/", "T2", objCh, fake, nil)
+	if items := queueItems(l.queue); !containsString(items, "root/sub/") {
+		t.Errorf("the sub-prefix of a page with another start token was skipped: %v", items)
 	}
 }
