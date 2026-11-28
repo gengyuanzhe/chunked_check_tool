@@ -691,6 +691,24 @@ diff union.txt mckeys.txt      # 期望空（有 mp.txt 的配置把它也并进
 - 恢复轮可再次被 kill / 再次恢复（用同样的命令指向新目录的 journal.txt）。
 - 负向检查（可选）：拿一个扫完的轮次留下的空 `journal.txt` 喂 `-resume-journal`，期望报错 `has no pending directories`、退出码 1、不发任何 LIST、文件不动；复制被杀轮的 `journal.txt`，在副本末尾追加一行 `done\x1fx` 再喂，期望报错 `unknown journal verb "done"` 并带上行号、退出码 1、文件不动。
 
+**实跑记录（2026-11-28，真实二进制 + 假 S3，`kill -9` 两次、续跑两次，71 项断言全部通过）**
+
+脚本、配置、各轮输出、LIST 日志和快照副本都在 `/tmp/cct-journal-e2e/`，不进仓库。`e2e.py` 一个文件做完全部：进程内起假 S3（`ThreadingHTTPServer`，按路径区分 LIST 和读对象；continuation token 是下一页第一个条目的下标，所以每一轮的页边界相同），用 `subprocess` 起真实二进制，每轮等到第一份周期快照（1 秒）写完、请求数过了阈值（第一轮是一轮完整扫描的 40%，第二轮是剩余部分的 40%）再 `kill -9`。桶：12000 个对象 `e0000-a`…`e11999-a` 和 12000 个目录 `e0000-b/`…（各一个对象 `obj`），排序后交错，共 24000 个对象；`max_keys: 7`，根的每一页都既有对象又有子目录。brief 里 3000 目录 / 6000 对象的桶对这个假 S3 不到 1 秒就扫完，赶不上第一份周期快照，所以按 brief 的说法放大了 4 倍。配置：`list_type: 2`、`list_api_version: 2`、`list_concurrency: 4`、`check_concurrency: 4`、`journal_checkpoint_interval_sec: 1`、`output_dir_timestamp: false`（三轮写同一个目录，续跑轮读的 `journal.txt` 就是它接着要覆盖的那个文件）。
+
+| 轮次 | 怎么停的 | `journal.txt` | 快照日志最后一行 |
+|---|---|---|---|
+| 1 全新扫描 | 假 S3 服务到 19101 个请求后 `kill -9`，退出码 -9，没有汇总 | 47946 字节、2297 行：`discovered` 1006、`cursor` 1（根，token 10773）、`listed` 1290（根的 286 页 + 1004 个在途目录），没有 `done` | `queued=0 in_flight=1007 bytes=47946 took=10ms` |
+| 2 `-resume-journal` | 服务到 19168 个请求后 `kill -9`，退出码 -9 | 47904 字节、2295 行：`discovered` 1005、`cursor` 1（token 21574）、`listed` 1289 | `queued=2 in_flight=1004 bytes=47904 took=10ms` |
+| 3 `-resume-journal` | 跑完，退出码 0，summary `list_all: 2423 ok_obj: 2423 corrupt_obj: 0 list_failed: 0 check_failed: 0` | 0 字节；没有 `journal.txt.tmp` | `queued=0 in_flight=0 bytes=0` |
+
+- 快照本身：目录行数（`discovered`+`cursor`）= 日志里的 queued+in_flight，文件大小 = `bytes`；每一行都是三种行之一、字段数对、转义能往返；两次被杀都没有留下 `journal.txt.tmp`。第一轮队列空、在途 1007，是因为检查落后于列举：没查完的对象约 2000 个（在途目录各 1 个 + 根的 286 页），把 `objCh`（容量 2000）占满了，而取走的目录要等它的对象查完才算做完。
+- 续跑从游标开始：第二、三轮根的第一次 LIST 用的就是快照里的 token（10773、21574）；`listed` 记的页（1290、1289）全部从起始 token 重列、结束 token 不变；续跑轮的第一份快照 `queued=1007 in_flight=0 bytes=22146`，正好是上一份快照的 1007 个目录行。
+- 没有目录在同一轮里被列两遍：每轮每个 `e…-b/` 目录最多一次 LIST，根的 token 序列连续不重复；第三轮根从 21574 列到 23996 共 347 页，正好是剩下的页。前一轮列过、后一轮又列的目录（第二轮 1013 个：1006 个是被杀时在途的，对象没查完，必须重列；7 个在根最后一条 `listed` 之后的页上，是快照之后、被杀之前列的，设计内重做），没有一个是快照之前已经做完的。
+- 完备性：三轮的 `_unknown/ok_objects.txt` 共 24011 行，去重 24000（重查 11 行），key 集合与桶的 24000 个 key 逐个相同；`check_failed.txt`、`list_failed.txt` 为空，没有 `corrupted_objects.txt`、`mp.txt`。
+- 100 万行快照：`discovered\x1fd00000001%2F` 到 `d01000000%2F`，1000000 行、24000000 字节，用它 `-resume-journal`，第一份快照 `queued=1000000 in_flight=0 bytes=24000000 took=78ms`（约 308 MB/s，含 fsync；从启动到这行日志 0.17 秒），写出的 `journal.txt` 与输入逐字节相同。按比例外推（**外推，不是实测**）：1000 万行（10 倍）约 240 MB、0.8 秒；1 亿行（100 倍）约 2.4 GB、8 秒。
+- 断言本身也验过：另建 5 个只改一行的变体（续跑无视游标、不认 `listed` 行、游标提前一页、游标跳到最后一条 `listed` 之后、丢掉 `discovered` 行），跑同一个脚本都有断言失败；丢 `discovered` 行的那次完备性断言报缺 1644 个对象。
+- 整机断电没有实跑，fsync 的顺序由单测钉住；私有存储没有参与，假 S3 只是替身——它的 token 是条目下标，页边界每轮相同，`listed` 行跳过子目录依赖这一点（§8.6），私有存储上成不成立没有验证。
+
 ## 8. list 断点续传（`journal.txt`）：核心思路与逻辑
 
 本节讲 `list_type=2` 扫描被 `kill -9` 或整机断电打断之后怎么接着扫，以及 `journal.txt` 里三种行各代表什么。必须守住的规则和顺序在不变量 20，操作步骤在 §7.5；这里只讲思路。设计文档是 `docs/superpowers/specs/2026-11-28-overwrite-journal-snapshot-design.md`。
