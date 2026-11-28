@@ -86,6 +86,11 @@ func parseJournalLine(line string) (journalEvent, error) {
 	}
 	switch verb {
 	case "discovered":
+		// Exactly one field, like a cursor row's two: an escaped field never
+		// contains \x1f, so a second one is damage, not a longer prefix.
+		if strings.Contains(rest, rowSep) {
+			return journalEvent{}, fmt.Errorf("%s line wants only a prefix: %q", verb, line)
+		}
 		prefix, err := unescapeJournalField(verb, "prefix", rest)
 		if err != nil {
 			return journalEvent{}, err
@@ -338,8 +343,9 @@ type journalListedPage struct {
 type journalInFlight struct {
 	Prefix string
 	Token  string // where listing resumes; "" = from the top
-	// Listed holds the pages that are not complete, in page order; nil when
-	// there are none.
+	// Listed holds the pages the cursor has not passed yet, in page order:
+	// listed, and either incomplete or waiting behind an incomplete page. nil
+	// when there are none.
 	Listed []journalListedPage
 }
 
@@ -356,13 +362,14 @@ type journalSnapshot struct {
 // was pushed before the flush started and is on disk by the time the file
 // appears.
 //
-// Token is where the prefix's listing resumes. Listed holds the pages that
-// were listed and are not complete — the pages a resume lists again — each
-// with the token its own request started from and the token it returned, in
-// the order they were registered. The start is the recorded one, never the
-// previous page's end: when the prefix is listed twice in one run the two
-// listings' pages interleave here, and the previous page's end token belongs
-// to the other listing (see RegisterPage).
+// Token is where the prefix's listing resumes. Listed holds the pages the
+// cursor has not passed yet — the pages a resume lists again: listed, and
+// either incomplete or waiting behind an incomplete page — each with the
+// token its own request started from and the token it returned, in the order
+// they were registered. The start is the recorded one, never the previous
+// page's end: when the prefix is listed twice in one run the two listings'
+// pages interleave here, and the previous page's end token belongs to the
+// other listing (see RegisterPage).
 func (t *JournalTracker) Snapshot() journalSnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -508,7 +515,9 @@ func writeJournalSnapshot(journalPath string, q *Queue, tr *JournalTracker, out 
 	})
 	closeErr := f.Close()
 	if err != nil {
-		os.Remove(tmpPath)
+		if rmErr := os.Remove(tmpPath); rmErr != nil {
+			log.Printf("journal: remove %s after a failed snapshot: %v", tmpPath, rmErr)
+		}
 		return err
 	}
 	if closeErr != nil {
@@ -525,10 +534,17 @@ func writeJournalSnapshot(journalPath string, q *Queue, tr *JournalTracker, out 
 }
 
 // snapshotNow writes one snapshot and logs the outcome. A failed snapshot
-// keeps the previous file, so the scan is exactly as resumable as it was.
+// keeps the previous file, so the scan is exactly as resumable as it was —
+// unless there is no previous file yet: when the first snapshot of a run
+// fails there is nothing to keep, and the log says so instead of pointing
+// at a file that does not exist.
 func snapshotNow(journalPath string, q *Queue, tr *JournalTracker, out resultFlusher) {
 	if err := writeJournalSnapshot(journalPath, q, tr, out); err != nil {
-		log.Printf("journal: snapshot %s: %v (the previous snapshot is kept)", journalPath, err)
+		note := "the previous snapshot is kept"
+		if _, statErr := os.Stat(journalPath); os.IsNotExist(statErr) {
+			note = "no snapshot exists yet"
+		}
+		log.Printf("journal: snapshot %s: %v (%s)", journalPath, err, note)
 	}
 }
 

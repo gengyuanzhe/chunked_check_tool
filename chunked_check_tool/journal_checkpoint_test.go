@@ -369,6 +369,35 @@ func TestRunJournalCheckpointsLogsEachSnapshot(t *testing.T) {
 	}
 }
 
+// TestSnapshotNowFailureLogNamesWhatIsKept — the note on a failed snapshot
+// says what the operator still has. When the very first snapshot of a run
+// fails there is no previous file, and the log must not point at one.
+func TestSnapshotNowFailureLogNamesWhatIsKept(t *testing.T) {
+	var buf bytes.Buffer
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(oldWriter); log.SetFlags(oldFlags) })
+	oldSync, oldDirSync := journalFileSync, journalDirSync
+	t.Cleanup(func() { journalFileSync, journalDirSync = oldSync, oldDirSync })
+	journalFileSync = func(*os.File) error { return errors.New("disk full") }
+
+	path := filepath.Join(t.TempDir(), "journal.txt")
+	snapshotNow(path, NewQueue(), NewJournalTracker(), noopFlusher{})
+	if got := buf.String(); !strings.Contains(got, "no snapshot exists yet") || strings.Contains(got, "the previous snapshot is kept") {
+		t.Errorf("log for a failed first snapshot = %q, want it to say that no snapshot exists yet", got)
+	}
+
+	buf.Reset()
+	if err := os.WriteFile(path, []byte("discovered\x1fold%2F\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	snapshotNow(path, NewQueue(), NewJournalTracker(), noopFlusher{})
+	if got := buf.String(); !strings.Contains(got, "the previous snapshot is kept") || strings.Contains(got, "no snapshot exists yet") {
+		t.Errorf("log for a failed later snapshot = %q, want it to say the previous snapshot is kept", got)
+	}
+}
+
 // TestCheckpointOrderAndDurability — the functional form of the ordering
 // invariant: once the journal says a page is complete, the result line of
 // its object is in the file, without Close.

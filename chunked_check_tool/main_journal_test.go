@@ -134,8 +134,20 @@ func TestRunResumeJournalBadFileScansNothingAndKeepsTheFile(t *testing.T) {
 }
 
 // TestRunResumeJournalListsOnlyWhatTheSnapshotSays — directories named in
-// the snapshot are listed, the rest of the bucket is not, and a listed
-// page's sub-prefixes are not listed again.
+// the snapshot are listed, the rest of the bucket is not, and a listed page's
+// sub-prefixes are not queued again by the re-listed page.
+//
+// The snapshot is one the tool could have written: when the run was killed,
+// b/'s page from B1 had been listed, so its sub-prefix b/sub/ had been queued
+// before the page was registered and has a row of its own, ahead of b/'s
+// in-flight rows. Resuming, b/ re-lists that page from its cursor; the
+// listed row keeps the page from queueing b/sub/ a second time, and b/sub/
+// is still listed exactly once, from its own row — neither twice nor never.
+//
+// That the listing workers start only after seeding is pinned
+// deterministically by TestRunResumeJournalBadFileScansNothingAndKeepsTheFile;
+// the listed-row race this test also covers (a worker taking b/ before the
+// reader reached its listed row would queue b/sub/ twice) is timing-dependent.
 func TestRunResumeJournalListsOnlyWhatTheSnapshotSays(t *testing.T) {
 	f := newFakeListS3()
 	defer f.Close()
@@ -144,7 +156,7 @@ func TestRunResumeJournalListsOnlyWhatTheSnapshotSays(t *testing.T) {
 	f.pages["b/sub/|"] = pageXML(map[string]string{"b/sub/z": "z body"})
 	f.objs["a/x"], f.objs["b/y"], f.objs["b/sub/z"] = "x body", "y body", "z body"
 	dir := t.TempDir()
-	journal := writeJournal(t, "discovered\x1fa%2F\ncursor\x1fb%2F\x1fB1\nlisted\x1fb%2F\x1fB1\x1f\n")
+	journal := writeJournal(t, "discovered\x1fa%2F\ndiscovered\x1fb%2Fsub%2F\ncursor\x1fb%2F\x1fB1\nlisted\x1fb%2F\x1fB1\x1f\n")
 	var buf bytes.Buffer
 	if err := run(mode2Config(f, dir), "srcbucket", "", "", "", "", "", journal, &buf); err != nil {
 		t.Fatalf("run: %v", err)
@@ -152,8 +164,9 @@ func TestRunResumeJournalListsOnlyWhatTheSnapshotSays(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(dir, "_unknown", "ok_objects.txt")); err != nil ||
 		!strings.Contains(string(data), "srcbucket\x1fa%2Fx\n") ||
 		!strings.Contains(string(data), "srcbucket\x1fb%2Fy\n") ||
-		strings.Count(string(data), "\n") != 2 {
-		t.Errorf("ok_objects.txt = %q (err=%v), want exactly a/x and b/y", data, err)
+		!strings.Contains(string(data), "srcbucket\x1fb%2Fsub%2Fz\n") ||
+		strings.Count(string(data), "\n") != 3 {
+		t.Errorf("ok_objects.txt = %q (err=%v), want exactly a/x, b/y and b/sub/z", data, err)
 	}
 	f.mu.Lock()
 	got := map[string]int{}
@@ -161,8 +174,8 @@ func TestRunResumeJournalListsOnlyWhatTheSnapshotSays(t *testing.T) {
 		got[k]++
 	}
 	f.mu.Unlock()
-	if want := map[string]int{"a/|": 1, "b/|B1": 1}; !reflect.DeepEqual(got, want) {
-		t.Errorf("LIST requests = %v, want %v", got, want)
+	if want := map[string]int{"a/|": 1, "b/|B1": 1, "b/sub/|": 1}; !reflect.DeepEqual(got, want) {
+		t.Errorf("LIST requests = %v, want %v (b/sub/ exactly once)", got, want)
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "journal.txt")); err != nil || len(data) != 0 {
 		t.Errorf("journal after the resumed scan finished = %q (err=%v), want empty", data, err)

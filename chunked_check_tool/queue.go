@@ -40,6 +40,10 @@ func (q *Queue) Push(s string) {
 // non-nil, runs under the queue lock after the item has left the queue, so
 // anything it registers is in place before another goroutine can take the
 // next item or write a snapshot.
+//
+// The callback runs with the queue lock held. It must not call a Queue
+// method that takes that lock — Push, Pop, snapshot, Close — or it
+// deadlocks.
 func (q *Queue) Pop(onPop func(item string)) (string, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()

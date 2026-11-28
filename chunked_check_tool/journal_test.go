@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"log"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -67,12 +71,14 @@ func TestParseJournalLineEmptyPrefix(t *testing.T) {
 	}
 }
 
-// TestParseJournalLineMalformed — unknown verbs, a cursor without its token
-// or with a third field, listed without its end token, and lines without any
+// TestParseJournalLineMalformed — unknown verbs, a discovered row with a
+// second field, a cursor without its token or with a third field, listed
+// without its end token or with a fourth field, and lines without any
 // separator are all rejected.
 func TestParseJournalLineMalformed(t *testing.T) {
 	for _, line := range []string{
 		"unknown|x",
+		"discovered\x1fa\x1fb", // a second field
 		"cursor\x1fonlytoken",
 		"cursor\x1fp\x1fT\x1fU", // a third field
 		"listed\x1fonlytoken",
@@ -511,6 +517,173 @@ func TestListerRegistersPrefixWhenPopped(t *testing.T) {
 	close(fake.release)
 	wg.Wait()
 	close(objCh)
+}
+
+// slowEmptyPageS3 answers every prefix with one empty page, after a short
+// pause, and remembers the prefixes it has answered. The pause keeps each
+// directory in the taken-but-not-finished state long enough for snapshots to
+// land there. Like perPrefixCountingS3 it wraps scriptedS3 for the rest of
+// the S3API.
+type slowEmptyPageS3 struct {
+	*scriptedS3
+	pause time.Duration
+	mu    sync.Mutex
+	// answered holds the prefixes whose single page has been returned. A
+	// prefix is marked after the pause, so a marked prefix is one whose
+	// listing has returned.
+	answered map[string]struct{}
+}
+
+func (s *slowEmptyPageS3) ListPage(ctx context.Context, prefix, startAfter, continuationToken string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
+	time.Sleep(s.pause)
+	s.mu.Lock()
+	s.answered[prefix] = struct{}{}
+	s.mu.Unlock()
+	return nil, nil, "", nil
+}
+
+// answeredPrefixes returns a copy of the prefixes answered so far.
+func (s *slowEmptyPageS3) answeredPrefixes() map[string]struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := make(map[string]struct{}, len(s.answered))
+	for p := range s.answered {
+		m[p] = struct{}{}
+	}
+	return m
+}
+
+// snapshotDirectories parses a journal file and returns the distinct prefixes
+// its rows name. Every row kind names its prefix in the field after the verb,
+// so a listed row's prefix is found like any other's.
+func snapshotDirectories(t *testing.T, path string) map[string]struct{} {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	m := map[string]struct{}{}
+	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		if line == "" {
+			continue // the empty snapshot
+		}
+		ev, err := parseJournalLine(line)
+		if err != nil {
+			t.Fatalf("journal %s, line %q: %v", path, line, err)
+		}
+		m[ev.Prefix] = struct{}{}
+	}
+	return m
+}
+
+// copyTimeFlusher stands in for the result files and reads, at the moment it
+// is called, which prefixes the fake has answered. writeJournalSnapshot calls
+// FlushAndSync right after copying the progress table, under the queue lock,
+// so that is the instant the file describes: the directories finished then
+// are the ones the file may leave out. A directory is taken out of the table
+// only after its listing returned, so every directory absent from the file
+// and from this set was in neither place at the copy — lost.
+type copyTimeFlusher struct {
+	fake     *slowEmptyPageS3
+	answered map[string]struct{}
+}
+
+func (f *copyTimeFlusher) FlushAndSync() error {
+	f.answered = f.fake.answeredPrefixes()
+	return nil
+}
+
+// TestSnapshotAlwaysHoldsEveryUnfinishedDirectory — workers take directories
+// out of the queue without pause while snapshots are written one after the
+// other. Every directory that is not finished must be in every snapshot:
+// either still queued or in the progress table, never in the gap between the
+// two. TestListerRegistersPrefixWhenPopped holds the first LIST of one
+// prefix open and looks at the table; this one snapshots while the workers
+// run, so a gap the callback leaves open is caught when a snapshot's copy
+// falls in it.
+//
+// The finished set has to be read at the copy, not before or after the
+// snapshot. Read before, a directory whose listing returns before the copy
+// is finished and may be absent, but would be reported lost. Read after, a
+// directory lost at the copy has finished its listing well inside the
+// milliseconds the snapshot takes to write and fsync, and would be excused:
+// a 1 ms gap passes the test that way.
+func TestSnapshotAlwaysHoldsEveryUnfinishedDirectory(t *testing.T) {
+	const n = 2000
+	l, tr := newJournaledLister(t)
+	name := func(i int) string { return fmt.Sprintf("p%04d/", i) }
+	for i := 0; i < n; i++ {
+		l.queue.Push(name(i))
+	}
+	l.inflight.Add(n)
+	fake := &slowEmptyPageS3{scriptedS3: &scriptedS3{}, pause: 300 * time.Microsecond, answered: map[string]struct{}{}}
+	path := filepath.Join(t.TempDir(), "journal.txt")
+
+	// writeJournalSnapshot logs one line per snapshot; keep them out of the
+	// test output.
+	var logBuf bytes.Buffer
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logBuf)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(oldWriter); log.SetFlags(oldFlags) })
+
+	objCh := make(chan VerifyTask) // the pages are empty: nothing is ever sent
+	workersDone := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go l.Run(&wg, objCh, i, fake, nil)
+	}
+	go func() {
+		wg.Wait()
+		close(objCh)
+		close(workersDone)
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	snapshots, fewest := 0, n
+	for l.inflight.Load() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d directories were not all taken and listed within 10s (%d answered)", n, len(fake.answeredPrefixes()))
+		}
+		// Wait a random while first. Every snapshot holds the queue lock
+		// while it writes, so by the time it unlocks all workers are blocked
+		// in Pop, and they take their next directories at the same instant, in
+		// step. A loop that snapshots again after a fixed delay can land in
+		// the same phase of their cycle every time, and a gap that phase never
+		// overlaps would not be seen. The wait spreads the lock-taking over
+		// the whole cycle.
+		time.Sleep(time.Duration(rand.Int64N(int64(2 * time.Millisecond))))
+		flusher := &copyTimeFlusher{fake: fake}
+		if err := writeJournalSnapshot(path, l.queue, tr, flusher); err != nil {
+			t.Fatalf("writeJournalSnapshot: %v", err)
+		}
+		snapshots++
+		answered := flusher.answered
+		inFile := snapshotDirectories(t, path)
+		if len(inFile) > n {
+			t.Fatalf("snapshot %d holds %d distinct directories, more than the %d pushed", snapshots, len(inFile), n)
+		}
+		var missing []string
+		for i := 0; i < n; i++ {
+			if _, done := answered[name(i)]; done {
+				continue
+			}
+			if _, ok := inFile[name(i)]; !ok {
+				missing = append(missing, name(i))
+			}
+		}
+		if len(missing) > 0 {
+			t.Fatalf("snapshot %d lost %d unfinished directories (neither finished at the copy nor in the file), e.g. %q; the file holds %d directories, %d were finished",
+				snapshots, len(missing), missing[:min(len(missing), 5)], len(inFile), len(answered))
+		}
+		if want := n - len(answered); len(inFile) < want {
+			t.Fatalf("snapshot %d holds %d directories, fewer than the %d not finished", snapshots, len(inFile), want)
+		}
+		fewest = min(fewest, len(inFile))
+	}
+	<-workersDone
+	t.Logf("%d snapshots while %d directories were taken and listed; the smallest held %d directories", snapshots, n, fewest)
 }
 
 // TestListerEnqueuesSubPrefixesBeforeRegisteringPage — the objects' channel
