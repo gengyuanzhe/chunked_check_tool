@@ -1661,7 +1661,7 @@ git -C /Users/gengyuanzhe/code/S3/golang/chunked_check_tool commit -m "docs: des
 - 只有一个桶 `bkt`。路径是 `/bkt` 的 GET 是 LIST（V2），支持 `prefix`、`continuation-token`、`delimiter=/`、`max-keys`，按 key 排序分页，截断的页带 `<NextContinuationToken>`。判断 LIST 看路径，不看有没有查询参数（SDK 给每个请求都带 `x-id=`）。
 - 路径是 `/bkt/<key>` 的 GET 是读对象，返回对象内容。
 - 每个 LIST 请求记一行「前缀、token」到日志，用来检查有没有目录被列了两遍。用 `ThreadingHTTPServer`，并把 `protocol_version` 设成 `"HTTP/1.1"`（响应要带 `Content-Length`），否则近万个请求要跑很久。
-- 对象布局（让每一页里既有对象又有子目录，这样才会产生 `listed` 行）：根下 3000 个对象 `k0000` 到 `k2999`，3000 个目录 `d0000/` 到 `d2999/`，每个目录里一个对象 `obj`。共 6000 个对象，每个 100 字节随机内容。按本地假 S3 的速度，一轮完整扫描要好几秒，足够在中途杀掉；如果第一轮在 kill 之前就跑完了（`run.log` 里已经有汇总），把数据量加倍重来。
+- 对象布局（让每一页里既有对象又有子目录，这样才会产生 `listed` 行）：根下 3000 个对象和 3000 个目录，名字在排序后交错：对象 `e0000-a`、目录 `e0000-b/`（里面一个对象 `obj`），然后 `e0001-a`、`e0001-b/`，依此类推到 `e2999`。共 6000 个对象，每个 100 字节随机内容。（不要用 `d*` 目录加 `k*` 对象：排序后所有目录排在所有对象前面，每一页里只有一种，全是子目录的页列完就算完成，不会产生 `listed` 行。）按本地假 S3 的速度，一轮完整扫描要好几秒，足够在中途杀掉；如果第一轮在 kill 之前就跑完了（`run.log` 里已经有汇总），把数据量加倍重来。
 
 配置：`list_type: 2`、`list_api_version: 2`、`list_concurrency: 4`、`check_concurrency: 4`、`is_check: true`、`is_success_log: true`、`output_dir_timestamp: false`、`journal_checkpoint_interval_sec: 1`、`max_keys: 7`、`progress_interval: 100`，`output_dir` 指向 `/tmp/cct-journal-e2e/out`。工作目录也指到 `/tmp/cct-journal-e2e`。
 
@@ -1699,7 +1699,7 @@ Expected: 6000，并且和假 S3 的全部 key 的集合逐个相同（去掉行
 
 按假 S3 的 LIST 日志逐轮检查（每一轮启动前换一个日志文件）:
 
-- 每一轮里，`d*/` 这些单页目录各被 LIST **一次**。
+- 每一轮里，`e*-b/` 这些单页目录各被 LIST **一次**。
 - 根前缀（空前缀）的 token 序列里没有重复的 token。
 - 第二、三轮一开始，对快照里带 `cursor` 行的目录，第一次 LIST 用的就是行里的 token。
 
@@ -1720,4 +1720,4 @@ git -C /Users/gengyuanzhe/code/S3/golang/chunked_check_tool commit -m "docs(agen
 
 - [ ] **Step 9: 清理 `/tmp/cct-journal-e2e`，向用户汇报**
 
-汇报里写明：做了什么、每项的结果、没验证的是什么（整机断电、私有存储上的表现）。不 push。
+脚本和各轮的日志先留着，等这一步的审查结束再清理（审查者要读脚本和输出）。汇报里写明：做了什么、每项的结果、没验证的是什么（整机断电、私有存储上的表现）。不 push。
