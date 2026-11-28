@@ -133,7 +133,7 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
 
 20. **Mode 2 journal：kill -9 / 整机断电后的断点续跑**（`journal.go` 写、`journal_resume.go` 读，spec `docs/superpowers/specs/2026-11-28-overwrite-journal-snapshot-design.md`；思路讲解见 §8）：
   - **启用条件**：`list_type=2 ∧ 文件输入=无`——全新扫描、`-resume-list` 恢复轮、`-resume-journal` 恢复轮都记账（`-resume-list` 轮同样长跑、同样会被 kill）。`journal.txt` 落输出目录根，每次快照**整体覆盖**上一份，不再追加；恢复后写新时间戳目录的新 journal（`output_dir_timestamp=false` 时续跑轮的 journal 路径和被杀轮是同一个文件，所以快照循环要等种子读完才启动，见下面顺序不变量 ⑤）。
-  - **文件是某一时刻的完整状态**：三种行（`\x1f` 分隔，server 字段——前缀和 token——`QueryEscape` 转义，字段规则不变；根前缀写成空字段）：`discovered\x1f<前缀>`（这个目录没做完，要从头列）/ `cursor\x1f<前缀>\x1f<token>`（这个目录没做完，要从 token 开始列）/ `listed\x1f<前缀>\x1f<起始 token>\x1f<结束 token>`（`<前缀>` 从起始 token 开始的那一页已经列过；结束 token 是这一页返回的下一页 token，为空表示这一页是最后一页）。每个目录**自己的那一行**（`discovered` 或 `cursor`）只出现一次；`listed` 是引用同一个目录的附加行，每个「已经列过、对象还没全部检查完」的页一行，一个目录通常 0 到两三行。文件里先是队列里的目录（按队列顺序），然后是每个在途目录（按前缀排序）自己的那一行，紧跟它的 `listed` 行。整个文件是同一时刻的状态，**没有「以最后一行为准」**。旧格式的 `done` 行解析报错（`unknown journal verb "done"`），不做兼容、不迁移（根 `AGENTS.md` §4）。
+  - **文件是某一时刻的完整状态**：三种行（`\x1f` 分隔，server 字段——前缀和 token——`QueryEscape` 转义，字段规则不变；根前缀写成空字段）：`discovered\x1f<前缀>`（这个目录没做完，要从头列）/ `cursor\x1f<前缀>\x1f<token>`（这个目录没做完，要从 token 开始列）/ `listed\x1f<前缀>\x1f<起始 token>\x1f<结束 token>`（`<前缀>` 从起始 token 开始的那一页已经列过；结束 token 是这一页返回的下一页 token，为空表示这一页是最后一页）。每个目录**自己的那一行**（`discovered` 或 `cursor`）通常只出现一次（同一个目录一轮里被列两次时会同时有队列里的行和在途的行，见 §8.7）；`listed` 是引用同一个目录的附加行，每个「已经列过、对象还没全部检查完」的页一行，一个目录通常 0 到两三行。文件里先是队列里的目录（按队列顺序），然后是每个在途目录（已被 worker 取走、还没做完的目录；按前缀排序）自己的那一行，紧跟它的 `listed` 行。整个文件是同一时刻的状态，**没有「以最后一行为准」**。旧格式的 `done` 行解析报错（`unknown journal verb "done"`），不做兼容、不迁移（根 `AGENTS.md` §4）。
   - **"完成"的语义**（正确性核心，不变）：目录的某页"完成" = 该页**全部**对象的结果行已推入输出 channel——不是"列举过"、不是"发射过"。页的待终态计数在 `ListPage` 成功时按 `len(objs)` **整页一次性登记**（`RegisterPage`，只上报了一部分对象时该页永远不算完成 → 游标停在它前面）；`Terminal` 由 checker `Handle` 的 **defer** 上报（体 = 结果行已推 channel）；list-only 分类即终态；没有对象的页在登记那一刻就完成。一个目录"做完" = 翻页结束（`MarkPaginationDone`）且每一页都完成；做完的目录**立刻**从进度表删除，不等写盘（每份快照写的都是当前的全部状态，没有需要事后核销的东西）。LIST 失败的目录到不了 `MarkPaginationDone`，留在进度表里，每份快照都写它、续跑时会重列（它的补跑入口仍是 `list_failed.txt` + `-resume-list`）。
   - **顺序不变量**（违反任意一条 = 漏检、重复或死锁）：
     ① **页上的子目录先入队，再登记这一页**（`processPrefix` 的顺序：子目录入队 → `RegisterPage` → 推对象）。快照里只要写了「这一页已经列过」（`listed` 行），或者游标已越过这一页，它的子目录就必须已经在队列里，否则续跑跳过它们，整棵子树漏掉。没有对象的页在登记那一刻就完成，所以「推完对象再入队」也不够：中间被快照，文件会记下这一页已列过，而子目录两边都不在。
@@ -240,7 +240,7 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
 | `backup_failed.txt` | 备份失败的原始输入行（可自喂重试） | `-backup-file`：HEAD 失败（stage=head）/中转失败（stage=upload）/ETag 终验失败（stage=etag，坏副本保留） |
 | `backup_failed.log` | 备份失败结构化错误（stage/head→upload→etag） | 同上 |
 | `mismatch.txt` | 输入类型校验失败的原始行（对象在检查后被改写） | `-backup-file`：行声明类型与 HEAD 判型不一致；可直喂 `-check-file` 重查当前状态 |
-| `journal.txt` | Mode 2 扫描进度快照：`discovered\x1f<prefix>` / `cursor\x1f<prefix>\x1f<token>` / `listed\x1f<prefix>\x1f<起始 token>\x1f<结束 token>`（覆盖式：每 `journal_checkpoint_interval_sec` 秒（默认 3600）把所有未完成的目录整体重写一遍——先是队列里的目录，再是每个在途目录自己的那一行和它的 `listed` 行；每个目录自己的那一行只出现一次，`listed` 是附加行；server 字段 `QueryEscape` 转义；扫描正常结束是空文件） | `list_type=2 ∧ 非文件输入`的运行（含 -resume-list/-resume-journal 恢复轮）；恢复 = `-resume-journal` 直喂（逐行读，不建全量表）；详见不变量 20 |
+| `journal.txt` | Mode 2 扫描进度快照：`discovered\x1f<prefix>` / `cursor\x1f<prefix>\x1f<token>` / `listed\x1f<prefix>\x1f<起始 token>\x1f<结束 token>`（覆盖式：每 `journal_checkpoint_interval_sec` 秒（默认 3600）把所有未完成的目录整体重写一遍——先是队列里的目录，再是每个在途目录自己的那一行和它的 `listed` 行；每个目录自己的那一行通常只出现一次（例外见 §8.7），`listed` 是附加行；server 字段 `QueryEscape` 转义；扫描正常结束是空文件） | `list_type=2 ∧ 非文件输入`的运行（含 -resume-list/-resume-journal 恢复轮）；恢复 = `-resume-journal` 直喂（逐行读，不建全量表）；详见不变量 20 |
 | `journal.txt.tmp` | 正在写的快照：写完、fsync 之后改名覆盖 `journal.txt`；只在写快照的时候存在 | 写快照时被 kill 会留下半个，不影响续跑（续跑只读 `journal.txt`），下一次快照打开时截断重写 |
 
 `is_check=false` 时不校验普通对象，不写任何对象文件，不创建 owner 目录，仅写 `list_failed.*`。`is_check=true && multipart_check_mode=0`（非文件检查模式）时 `corrupted_mp.txt` / `ok_mp.txt` / `mp_check_failed.*` 不创建。文件输入模式的 owner 恒为空 → 结果全落 `_unknown/`。
@@ -647,8 +647,10 @@ PID=$!; sleep 3; kill -9 $PID; wait $PID; echo "exit=$?"    # 期望 137
 #   exit=0 说明扫描在 kill 之前已经正常结束（journal.txt 是空文件），不算一次有效的 kill 测试：加数据或调低并发重来
 
 KILL_DIR=<被 kill 那轮的输出目录>       # 时间戳最新的 out_*
-awk -F'\x1f' '{print $1}' $KILL_DIR/journal.txt | sort | uniq -c
-#   只有三种行：discovered（队列里不带游标的目录）+ cursor（队列里带游标的目录、在途目录）+ listed（已列未完的页）
+US=$(printf '\037')                  # 字段分隔符 \x1f（macOS 自带的 awk 不认 -F'\x1f'，必须这样传变量）
+awk -F "$US" '{print $1}' $KILL_DIR/journal.txt | sort | uniq -c
+#   只有三种行：discovered（队列里不带游标的目录；在途、从开头列、还没有任何一页完成的目录）
+#   + cursor（队列里带游标的目录；在途且已有页完成的目录，或带着游标取出、还没有页完成的目录）+ listed（已列未完的页）
 #   没有 done。哪几种出现、各几行取决于 kill 的时机；大前缀（000multi/、data/2026/02/）分页中途被杀时才有 listed
 #   （journal.txt 字段分隔符是 \x1f，不是 |——见不变量 20）
 grep 'journal: snapshot' $KILL_DIR/run.log | tail -3
@@ -665,15 +667,15 @@ RESUME_DIR=<续跑轮的输出目录>            # 时间戳最新的 out_*
 wc -c $RESUME_DIR/journal.txt         # 期望 0：续跑轮扫完后它自己的 journal.txt 是空文件
 ls $RESUME_DIR/journal.txt.tmp        # 期望不存在
 
-# 完备性并集（按文件处理撕裂尾行：被 kill 轮输出文件最后一行可能没有换行——
-# 周期 flush ≤3s 的尾部损失是设计内行为；该对象由恢复轮重列补回）
+# 完备性并集。结果文件末行没有换行符 = 被 kill 时写了一半，去掉这一行；文件不存在则不输出
+# （某一轮没有这种结果文件时不能报错，也不能重复读上一轮的——所以不用 /tmp 里的中间文件）。
+# 周期 flush ≤3s 的尾部损失是设计内行为；该对象由恢复轮重列补回
 # <ownerID> 见 7.1（LIST 响应里的 Owner.ID，为空时是 _unknown）。结果行是 bucket\x1f<QueryEscape 后的 key>，
 # mc ls 给的是原始 key，所以 cut 出第 2 列之后要把转义还原
-US=$(printf '\037')
+drop_torn() { { if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then sed '$d' "$1"; else cat "$1"; fi; } 2>/dev/null; }
 for f in $KILL_DIR/<ownerID>/ok_objects.txt $KILL_DIR/<ownerID>/corrupted_objects.txt \
          $RESUME_DIR/<ownerID>/ok_objects.txt $RESUME_DIR/<ownerID>/corrupted_objects.txt; do
-  if [ -n "$(tail -c 1 "$f")" ]; then sed '$d' "$f" > /tmp/f.tmp; else cp "$f" /tmp/f.tmp; fi
-  cut -d "$US" -f2 /tmp/f.tmp | python3 -c 'import sys, urllib.parse
+  drop_torn "$f" | cut -d "$US" -f2 | python3 -c 'import sys, urllib.parse
 for line in sys.stdin: sys.stdout.write(urllib.parse.unquote_plus(line))'
 done | sort -u > union.txt
 mc ls --recursive local/testbucket | awk '{print $NF}' | sort > mckeys.txt
@@ -708,8 +710,10 @@ diff union.txt mckeys.txt      # 期望空（有 mp.txt 的配置把它也并进
 任一时刻，一个已经发现的目录处在三者之一：
 
 1. **在队列里**：还没被列举 worker 取走。队列是先进先出的，worker 从里面取目录来列。
-2. **在进度表里**：已经取走，正在列，或者列完了但对象还没检查完。进度表是内存里的一张表，记着每个这样的目录翻到了哪一页、哪些页已经列出来但还没检查完。
+2. **在进度表里**：已经被 worker 取走、还没做完——正在列，或者列完了但对象还没检查完。这样的目录下文叫**在途目录**。进度表是内存里的一张表，记着每个在途目录翻到了哪一页、哪些页已经列出来但还没检查完。
 3. **做完了**：两边都不在。
+
+LIST 调用失败的目录不算做完：它到不了「翻页结束」，留在进度表里，每份快照都会写它，续跑时会重列。它的补跑入口仍然是 `list_failed.txt` + `-resume-list`（不变量 4a）。
 
 一个目录从队列进入进度表是**一步完成的**：worker 取走它的那一刻（在队列的锁里）就登记进进度表。所以没做完的目录任何时刻都不会两边都不在（同一个目录一轮里被列两次时可能两边都有，见 §8.7）——快照只要在队列的锁里同时读队列和进度表，就能拿到某一时刻的完整状态。
 
@@ -734,7 +738,7 @@ diff union.txt mckeys.txt      # 期望空（有 mp.txt 的配置把它也并进
 | `cursor\x1f<前缀>\x1f<token>` | 这个目录没做完，要从 `token` 开始列。`token` 是第一个没完成的页的起点；队列里带起始 token 的条目（来自 `-resume-list` 或上一份快照）也是这种行 | 放进队列，从 `token` 列 |
 | `listed\x1f<前缀>\x1f<起始 token>\x1f<结束 token>` | `<前缀>` 从 `起始 token` 开始、到 `结束 token` 为止的那一页已经列过。`结束 token` 是这一页返回的下一页 token，为空表示这一页是最后一页。页上的子目录已经在队列里，本文件里有它们各自的行 | 重列到从 `起始 token` 开始的一页、并且它返回的下一页 token 也是 `结束 token` 时，子目录不再入队；`结束 token` 不一样说明页的边界变了，子目录照常入队。页上的对象照常重新检查 |
 
-和只追加的日志不同，这个文件里**没有「以最后一行为准」**：整个文件是同一时刻的状态。每个目录自己的那一行（`discovered` 或 `cursor`）只出现一次；`listed` 是引用同一个目录的附加行，每个「已经列过、对象还没检查完」的页一行，一个目录通常 0 到两三行。
+和只追加的日志不同，这个文件里**没有「以最后一行为准」**：整个文件是同一时刻的状态。每个目录自己的那一行（`discovered` 或 `cursor`）通常只出现一次——同一个目录一轮里被列两次时会同时有队列里的行和在途的行，见 §8.7；`listed` 是引用同一个目录的附加行，每个「已经列过、对象还没检查完」的页一行，一个目录通常 0 到两三行。
 
 文件里的顺序：先是队列里的目录（按队列顺序），然后是每个在途目录自己的那一行，紧跟它的 `listed` 行。
 
@@ -758,7 +762,7 @@ listed\x1fc%2F\x1fT2\x1fT3
 
 1. 种子放进队列之后立刻写一次（同步，种子当场落盘）。
 2. 之后每隔 `journal_checkpoint_interval_sec` 秒写一次，默认 3600，即 1 小时。
-3. 扫描结束时写一次。这时队列和进度表都空了，`journal.txt` 是空文件——扫完的轮次留下一个空的 `journal.txt` 是正常的。
+3. 扫描结束时写一次。没有 LIST 失败时，这时队列和进度表都空了，`journal.txt` 是空文件——扫完的轮次留下一个空的 `journal.txt` 是正常的。有 LIST 失败的目录时，它们留在进度表里，出现在这最后一份文件中（见 §8.2）。
 
 每次写的都是**完整状态**：队列里每个目录一行，然后每个在途目录一行、紧跟它的 `listed` 行。上一份整体被覆盖，不积累。
 
@@ -775,6 +779,7 @@ listed\x1fc%2F\x1fT2\x1fT3
 
 - **先复制进度表，再刷结果文件**：进度表里一个页算「完成」，是因为它的对象都报告了完成，而报告完成发生在结果行交给输出之后。先复制、后刷盘，复制到的每个完成都有对应的结果行在这次刷盘的范围内，刷完就在盘上，之后写出的游标才可信。反过来（先刷后复制），刷盘期间落地的完成会进复制，而它的结果行可能没被刷到，文件会声称这一页完成，续跑就跳过一个没检查的页。
 - **结果文件 `fsync` 之后才写文件，临时文件 `fsync` 之后才改名，改名是最后一步**：`fsync` 强制操作系统把数据真正写到盘上并等它结束。进程被杀时操作系统还在，缓存里的数据不会丢，所以只防进程被杀时用不着它；整机断电、内核崩溃、虚拟机被重置时缓存会丢，没有 `fsync` 就可能出现「`journal.txt` 是新的，而它依赖的结果行没写进盘」，续跑会跳过这些页，工具发现不了。改名是原子的，所以 `journal.txt` 永远是一份完整的快照，读的人看不到半份。
+- **（列举那边的顺序）子目录先入队，再登记这一页**：快照是从队列和进度表写的。进度表说某一页已经列过（`listed` 行），或者游标已经越过某一页，这一页的子目录就必须已经在队列里，续跑才不会跳过它们、漏掉整棵子树。没有对象的页在登记那一刻就算完成，所以「推完对象再入队」也不够：中间被快照，文件会记下这一页已列过，而子目录两边都不在。
 
 写临时文件或 `fsync` 失败（磁盘满等）：删掉临时文件，在 `run.log` 里记一条错误，扫描继续。旧快照还在，被杀后从旧快照恢复。
 
@@ -792,15 +797,15 @@ listed\x1fc%2F\x1fT2\x1fT3
 | 正在写临时文件 | 上一份快照完好，另有一个没写完的 `journal.txt.tmp` | 同上。临时文件下次写快照时被覆盖 |
 | 改名之后 | 新快照 | 重做新快照之后的进度 |
 | 快照锁住队列期间完成的页 | 新快照里这一页仍是未完成（进度表是快照开头复制的，之后才完成的页不在复制里） | 重做 |
-| 整机断电、重启、虚拟机被重置 | `journal.txt` 要么是完整的上一份，要么是完整的新一份，两者依赖的结果行都已经在盘上 | 同「两次快照之间」或「改名之后」。结果文件末尾几十秒的行可能丢，它们是快照之后的进度，续跑会重做 |
+| 整机断电、重启、虚拟机被重置 | `journal.txt` 要么是完整的上一份，要么是完整的新一份，两者依赖的结果行都已经在盘上 | 同「两次快照之间」或「改名之后」。上一份快照之后写入、断电时还留在操作系统缓存里的结果行可能丢（通常是最后几十秒，但不是保证），它们是快照之后的进度，续跑会重做 |
 
 重做的上限是一个快照间隔的工作量，再加上每个正在翻页的目录的一两页。间隔越短损失越小，写盘越多。
 
-**只保证不漏，不保证不重复。** 不漏的根据就是 §8.4 的三条顺序：取出即登记（没做完的目录不会两边都不在）、子目录先入队再登记这一页（进度表说已经列过的页，子目录一定在队列里，会一起写进文件）、先复制进度表再刷结果文件最后写文件（文件里的游标只越过结果行已经落盘的页）。
+**只保证不漏，不保证不重复。** 不漏的根据是三条固定的顺序：取出即登记（§8.2：没做完的目录不会两边都不在）、子目录先入队再登记这一页（§8.4：进度表说已经列过的页，子目录一定在队列里，会一起写进文件）、先复制进度表再刷结果文件最后写文件（§8.4：文件里的游标只越过结果行已经落盘的页）。
 
 续跑那一轮在自己的输出目录里写自己的 `journal.txt`（`output_dir_timestamp=false` 时和被杀轮是同一个目录、同一个文件——所以它要等种子读完才开始写快照），可以再次被杀、再次续跑。把各轮的结果文件合起来、去掉重复行，就是完整结果。
 
-### 8.6 续跑时子目录不会被列两遍
+### 8.6 `listed` 行记着的页，续跑时子目录不会被列两遍
 
 续跑时，带 `cursor` 的目录会从游标把那一页重新列一遍。这一页上的子目录，如果上次已经列过，就是同一份快照里的行，续跑一开始就已经放进了队列。重列时再把它们入一遍，它们和下面的每一层都会在这一轮里被列两遍。
 

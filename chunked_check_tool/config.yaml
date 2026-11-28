@@ -102,7 +102,7 @@ latency_window_sec: 60
 # 扫描进度写一次 journal.txt；进程被 kill -9 后最多重做一个间隔的进度。
 # journal.txt 是覆盖式快照，只有还没做完的目录：每份快照把所有未完成的目录整体
 # 重写一遍并 fsync（整机断电也能续跑）。间隔越小，被杀后重做越少，写盘越多。
-# 调小更安全，但写盘更频繁。负值启动报错。
+# 负值启动报错。
 # -resume-journal 续跑要用和被杀那一轮相同的 max_keys 和 list_api_version：不同的
 # 话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）。
 journal_checkpoint_interval_sec: 3600
