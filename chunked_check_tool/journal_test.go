@@ -956,7 +956,7 @@ func TestJournalResumeKeepsAFinishedSubprefixDone(t *testing.T) {
 	}
 	// Take both seeds out of the queue, so that the order below is fixed.
 	for i := 0; i < 2; i++ {
-		if _, ok := l.queue.Pop(); !ok {
+		if _, ok := l.queue.Pop(nil); !ok {
 			t.Fatal("queue closed before both seeds were popped")
 		}
 	}

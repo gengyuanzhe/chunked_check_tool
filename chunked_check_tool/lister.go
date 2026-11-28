@@ -100,7 +100,7 @@ func (l *Lister) Run(wg *sync.WaitGroup, objCh chan<- VerifyTask, workerIdx int,
 	defer wg.Done()
 	_ = workerIdx
 	for {
-		prefix, ok := l.queue.Pop()
+		prefix, ok := l.queue.Pop(nil)
 		if !ok {
 			return
 		}
