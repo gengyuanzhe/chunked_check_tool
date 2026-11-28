@@ -1149,7 +1149,7 @@ func TestSnapshotEmitsCursorWithPipeOrNewlineToken(t *testing.T) {
 // TestCheckpointPostSeedTrigger — production wiring starts the checkpoint
 // loop BEFORE seeding (main launches the goroutine, then runs the seeding
 // branches), so the startup checkpoint sees an empty tracker and the seed
-// would otherwise land only at the first tick (10 minutes later): an early
+// would otherwise land only at the first tick (an hour later): an early
 // kill left an empty journal and an unresumable run. The synchronous
 // post-seed trigger must persist the seed immediately.
 func TestCheckpointPostSeedTrigger(t *testing.T) {

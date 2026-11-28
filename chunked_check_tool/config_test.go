@@ -546,10 +546,9 @@ func TestLoadConfig_LatencyWindowSec(t *testing.T) {
 	}
 }
 
-// TestLoadConfig_JournalCheckpointIntervalSec — absent falls back to 600s
-// (10 minutes, the interval the tool always had: a kill -9 loses at most one
-// interval of scan progress); a positive explicit value is kept; negative is
-// rejected.
+// TestLoadConfig_JournalCheckpointIntervalSec — absent falls back to 3600s
+// (1 hour: a kill -9 loses at most one interval of scan progress); a positive
+// explicit value is kept; negative is rejected.
 func TestLoadConfig_JournalCheckpointIntervalSec(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -557,7 +556,7 @@ func TestLoadConfig_JournalCheckpointIntervalSec(t *testing.T) {
 		want int64
 		err  string
 	}{
-		{"default", "", 600, ""},
+		{"default", "", 3600, ""},
 		{"explicit", "journal_checkpoint_interval_sec: 30\n", 30, ""},
 		{"negative", "journal_checkpoint_interval_sec: -1\n", 0, "journal_checkpoint_interval_sec"},
 	} {

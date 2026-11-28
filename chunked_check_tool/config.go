@@ -24,8 +24,8 @@ const (
 )
 
 // defaultJournalCheckpointIntervalSec is journal_checkpoint_interval_sec
-// when the config leaves it out: 10 minutes.
-const defaultJournalCheckpointIntervalSec = 600
+// when the config leaves it out: 1 hour.
+const defaultJournalCheckpointIntervalSec = 3600
 
 type Config struct {
 	Endpoints          []string `yaml:"endpoints"`
@@ -93,7 +93,7 @@ type Config struct {
 	LatencyWindowSec int `yaml:"latency_window_sec"`
 	// JournalCheckpointIntervalSec is the time between two journal
 	// checkpoints in list_type=2 scans: a kill -9 loses at most one interval
-	// of scan progress. Default 600 (10 minutes); 0 (absent) = default,
+	// of scan progress. Default 3600 (1 hour); 0 (absent) = default,
 	// negative rejected.
 	JournalCheckpointIntervalSec int64 `yaml:"journal_checkpoint_interval_sec"`
 }

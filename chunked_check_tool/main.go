@@ -247,7 +247,7 @@ func run(cfg *Config, bucket, prefix, startAfter, checkFile, backupFile, resumeL
 	// and Mode 1/3 do not journal. Created before seeding (seeds are
 	// journaled) and before the check workers (they report terminals).
 	// CheckpointNow is fired right after seeding: the seed must be durable
-	// before the first tick (10 minutes by default), not at it.
+	// before the first tick (1 hour by default), not at it.
 	var journal *JournalTracker
 	var journalRun *JournalRunner
 	if cfg.ListType == 2 && fileInput == FileInputNone {
