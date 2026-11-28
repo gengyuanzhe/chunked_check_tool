@@ -1070,6 +1070,8 @@ git -C /Users/gengyuanzhe/code/S3/golang/chunked_check_tool commit -m "feat(jour
 
 ### Task 5: 续跑逐行读，`listed` 小表，列举 worker 在第一份快照之后启动
 
+> **执行后的修正（2026-11-28，任务 5 审查发现）。** 下文里 `listed` 行的格式是「前缀加页起始 token」两个字段，按这个做出来之后审查发现会漏：续跑时同一页的边界往后挪了（`max_keys` 调大、两次运行之间有删除、服务端分页 bug 时有时无），页尾巴上的子目录上一轮没列过，却被一起跳过。修正为 `listed\x1f<前缀>\x1f<起始 token>\x1f<结束 token>`，起始和结束都对得上才跳过子目录。以 spec 的 §3、§4、§5.7 为准；任务 6、任务 7 的文字已经按修正后的格式改过。
+
 续跑不再把文件读进一张全量表，而是逐行处理：目录行进队列，`listed` 行进列举器的一张小表。小表只记「被杀时已经列出来、对象没检查完」的那几十页。
 
 worker 改到第一份快照之后启动（spec §6）是和逐行读一起落的：文件是一边读一边入队的，worker 如果已经在跑，一个目录刚入队、它后面的 `listed` 行还没读到，worker 就会把这一页的子目录再入队一遍；文件中途有坏行时，前面的目录也已经在扫了。
@@ -1511,7 +1513,7 @@ func TestRunResumeJournalListsOnlyWhatTheSnapshotSays(t *testing.T) {
 	f.pages["b/sub/|"] = pageXML(map[string]string{"b/sub/z": "z body"})
 	f.objs["a/x"], f.objs["b/y"], f.objs["b/sub/z"] = "x body", "y body", "z body"
 	dir := t.TempDir()
-	journal := writeJournal(t, "discovered\x1fa%2F\ncursor\x1fb%2F\x1fB1\nlisted\x1fb%2F\x1fB1\n")
+	journal := writeJournal(t, "discovered\x1fa%2F\ncursor\x1fb%2F\x1fB1\nlisted\x1fb%2F\x1fB1\x1f\n")
 	var buf bytes.Buffer
 	if err := run(mode2Config(f, dir), "srcbucket", "", "", "", "", "", journal, &buf); err != nil {
 		t.Fatalf("run: %v", err)
@@ -1572,7 +1574,7 @@ git -C /Users/gengyuanzhe/code/S3/golang/chunked_check_tool commit -m "test(main
 | 行 | 改成什么 |
 |---|---|
 | `main.go` | 补一句：`list_type=2` 时快照循环和列举 worker 都在种子之后启动，第一份快照同步写 |
-| `lister.go` | `resumed`（`-resume-journal` 轮留用的重放前缀表）那段换成 `listedPages`：`-resume-journal` 轮的小表，键是「前缀加页起始 token」，在表里的页重列时子目录不入队。补一句：目录被取走时经 `Queue.Pop` 的回调登记进进度表 |
+| `lister.go` | `resumed`（`-resume-journal` 轮留用的重放前缀表）那段换成 `listedPages`：`-resume-journal` 轮的小表，键是「前缀、页起始 token、页结束 token」，两头都对得上的页重列时子目录不入队。补一句：目录被取走时经 `Queue.Pop` 的回调登记进进度表 |
 | `output.go` | `FlushAndWait` 换成 `FlushAndSync`：排空通道、刷盘、对每个已打开的结果文件 fsync，出错返回 |
 | `queue.go` | `Pop(onPop)` 的回调在队列锁内、条目离开队列之后执行；`Len` 读计数器，不拿锁；`snapshot` 在锁内把条目切片交给回调 |
 | 新增一行 `journal_resume.go` | `seedFromJournal`：逐行读快照，目录行入队，`listed` 行进 `Lister.listedPages` |
@@ -1585,13 +1587,13 @@ git -C /Users/gengyuanzhe/code/S3/golang/chunked_check_tool commit -m "test(main
   - 「无 fsync：write() 落 page cache 即扛进程死，fsync 只防整机断电（另一级耐久性，不需要）」改成：结果文件平时不 fsync（周期 flush 只防进程被杀）；每次 journal 快照时由 `Output.FlushAndSync` 把结果文件刷盘并 fsync，快照文件自己也是 fsync 之后才改名。这是整机断电之后续跑不漏检的保证（不变量 20）。
 - 不变量 20 整条重写，要点如下（措辞用平实的中文，和 spec §5 一致）:
   - **启用条件**：不变。`journal.txt` 每次快照整体覆盖，不再追加。
-  - **文件是某一时刻的完整状态**：三种行 `discovered\x1f<前缀>` / `cursor\x1f<前缀>\x1f<token>` / `listed\x1f<前缀>\x1f<token>`。每个目录自己的那一行只出现一次；`listed` 是引用同一个目录的附加行，每个「已经列过、对象还没检查完」的页一行。文件里先是队列里的目录，然后是每个在途目录和它的 `listed` 行。字段转义规则不变。旧格式的 `done` 行解析报错，不做兼容。
+  - **文件是某一时刻的完整状态**：三种行 `discovered\x1f<前缀>` / `cursor\x1f<前缀>\x1f<token>` / `listed\x1f<前缀>\x1f<起始 token>\x1f<结束 token>`。每个目录自己的那一行只出现一次；`listed` 是引用同一个目录的附加行，每个「已经列过、对象还没检查完」的页一行。文件里先是队列里的目录，然后是每个在途目录和它的 `listed` 行。字段转义规则不变。旧格式的 `done` 行解析报错，不做兼容。
   - **"完成"的语义**：不变（整页对象数登记、`Terminal` 的 defer、list-only 分类即终态）。做完的目录立刻从进度表删除。
   - **顺序不变量**：① 子目录先入队，再登记这一页（没有对象的页登记那一刻就完成）；② 取出即登记，`Queue.Pop` 的回调在队列锁内执行，锁的顺序固定为先队列、后进度表；③ 一次快照的顺序是锁队列、复制进度表、`Output.FlushAndSync`、写 `journal.txt.tmp`、fsync、改名覆盖 `journal.txt`、fsync 目录、解锁；④ `journalRun.Stop()` 在 `out.Close()` 之前；⑤ `list_type=2` 时快照循环和列举 worker 都在种子之后启动，第一份快照同步写。每条后面写明违反的后果。
   - **checkpoint 时机**：种子之后立刻一份（同步），之后每 `journal_checkpoint_interval_sec` 秒一份（默认 3600），结束时一份。扫描正常结束时 `journal.txt` 是空文件。
   - **出错**：快照失败只记日志，上一份保留，扫描继续。`journal.txt.tmp` 被杀时会留下半个，下一次快照覆盖它。
   - **内存**：进度表只放已取出没做完的目录；`listedPages` 只放被杀时已列未完的页。两者都不随桶的规模增长。队列本身的内存不在其内。
-  - **恢复**：`seedFromJournal` 逐行读，不建全量表。任何读错误（坏行、残行、空文件、打不开）都什么都不扫、退出码 1、不写快照，原来的文件保持不动。续跑要用和被杀那一轮相同的 `max_keys` 和 `list_api_version`：`listed` 靠 token 认页，配置变了 token 对不上，已列过的页上的子目录会再列一遍（不会漏）。
+  - **恢复**：`seedFromJournal` 逐行读，不建全量表。任何读错误（坏行、残行、空文件、打不开）都什么都不扫、退出码 1、不写快照，原来的文件保持不动。页的边界对得上（起始 token 和结束 token 都相同）的页跳过子目录；`max_keys`、`list_api_version` 和上一轮不同，或者两次运行之间桶里有增删，页的边界就变了，对不上的页子目录照常入队，只会重复，不会漏。
   - **验收标准**：列出钉住这些规则的测试名（从 Task 1 到 Task 6 的测试里挑）。
 - [ ] **Step 3: 改 `AGENTS.md` §5、§6、§9.1**
 
@@ -1606,10 +1608,10 @@ git -C /Users/gengyuanzhe/code/S3/golang/chunked_check_tool commit -m "test(main
 
 1. **要解决的问题**：保留现有内容，加一句整机断电也要能续跑。
 2. **一个目录只有三个去处**：队列、进度表、做完。页「处理完」的定义不变（全部对象检查完，子目录不算）。列举不等检查。
-3. **三种行的含义**：表格三行（`discovered`、`cursor`、`listed`），各写含义和续跑时怎么处理。说明一个目录会出现在多行里：自己的那一行，加 0 到两三行 `listed`。用 spec §4 的例子（`a/`、`b/` 在队列，`c/` 的游标是 `T1`、已列 `T1` 和 `T2` 两页）。
+3. **三种行的含义**：表格三行（`discovered`、`cursor`、`listed`），各写含义和续跑时怎么处理。说明一个目录会出现在多行里：自己的那一行，加 0 到两三行 `listed`。用 spec §4 的例子（`a/`、`b/` 在队列，`c/` 的游标是 `T1`、已列从 `T1` 到 `T2`、从 `T2` 到 `T3` 两页）。
 4. **什么时候写、每次写什么**：三个时机；每次写的是完整状态；顺序为什么是「先复制进度表、再刷结果文件并 fsync、最后写文件」。
 5. **续跑时会重做什么**：表格，行是 spec §5.6 的五种被杀时刻（含整机断电）。
-6. **续跑时子目录不会被列两遍**：为什么需要 `listed`（游标那一页不一定是被杀前列过的，所以不能一律跳过）、小表有多大（被杀时已列未完的页，通常几十条）、重列那一页上的对象仍会再检查一遍。
+6. **续跑时子目录不会被列两遍**：为什么需要 `listed`（游标那一页不一定是被杀前列过的，所以不能一律跳过）、为什么要比结束 token（页的边界往后挪时，尾巴上的子目录上一轮没列过，只按起始 token 认页会把它们跳过）、小表有多大（被杀时已列未完的页，通常几十条）、重列那一页上的对象仍会再检查一遍。
 7. **读不了的时候**：坏行、残行、空文件都报错，什么都不扫，文件不动；续跑要用相同的 `max_keys` 和 `list_api_version`。
 8. **代价**：每份快照重写整个文件，1 亿目录约 2.4 GB、几秒（含 fsync）；写盘总量等于份数乘以大小；间隔是唯一的调节手段。
 9. **一个例子**：把现在 8.7 的例子按新格式重写。11:00 的快照内容是（`a/` 已做完，不出现）：
@@ -1617,7 +1619,7 @@ git -C /Users/gengyuanzhe/code/S3/golang/chunked_check_tool commit -m "test(main
    ```
    cursor\x1f\x1f<根前缀第 2 页的 token>
    cursor\x1fb%2F\x1fT1
-   listed\x1fb%2F\x1fT1
+   listed\x1fb%2F\x1fT1\x1fT2
    ```
 
 - [ ] **Step 5: 改 `AGENTS.md` §7.5 冒烟步骤**
