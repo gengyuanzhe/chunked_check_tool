@@ -38,9 +38,9 @@ type Lister struct {
 	// only; nil = off, every bookkeeping call is guarded by a nil check).
 	journal *JournalTracker
 	// listedPages holds the pages the killed run had listed without finishing
-	// their objects, keyed by prefix and start token (-resume-journal only;
-	// nil otherwise — a lookup in a nil map finds nothing, so an ordinary
-	// scan pays nothing for it). See AddListedPage.
+	// their objects, keyed by prefix, start token and end token
+	// (-resume-journal only; nil otherwise — a lookup in a nil map finds
+	// nothing, so an ordinary scan pays nothing for it). See AddListedPage.
 	listedPages map[journalPageID]struct{}
 }
 
@@ -54,20 +54,23 @@ func (l *Lister) SetJournal(j *JournalTracker) {
 	l.journal = j
 }
 
-// journalPageID tells pages apart: the prefix a page belongs to and the
-// token the listing request that returned it started from.
-type journalPageID struct{ prefix, token string }
+// journalPageID tells pages apart: the prefix a page belongs to, the token
+// the listing request that returned it started from, and the token it
+// returned. It is the same page only when all three are the same.
+type journalPageID struct{ prefix, start, next string }
 
 // AddListedPage records a page the killed run had listed without finishing
-// its objects. When this round lists that page again — the same prefix,
-// started from the same token — processPrefix leaves its sub-prefixes out of
-// the queue: they are rows of the same snapshot and were queued from it.
-// Call it while seeding, before the list workers start.
-func (l *Lister) AddListedPage(prefix, token string) {
+// its objects: requested from start, it returned next ("" for a last page).
+// When this round lists that page again — the same prefix, and the page it
+// gets from start also returns next — processPrefix leaves its sub-prefixes
+// out of the queue: they are rows of the same snapshot and were queued from
+// it. A page with another end token is queued like any other, see
+// processPrefix. Call it while seeding, before the list workers start.
+func (l *Lister) AddListedPage(prefix, start, next string) {
 	if l.listedPages == nil {
 		l.listedPages = make(map[journalPageID]struct{})
 	}
-	l.listedPages[journalPageID{prefix, token}] = struct{}{}
+	l.listedPages[journalPageID{prefix, start, next}] = struct{}{}
 }
 
 // Seed pushes a starting prefix and bumps inflight so the first worker does
@@ -80,12 +83,14 @@ func (l *Lister) Seed(prefix string) {
 
 // SeedWithToken pushes a starting prefix with an initial continuation token
 // (the cursor to resume listing from — i.e. the `next` returned by the last
-// successful page of a prior run). Used by -resume-list: list_failed.txt
-// carries (prefix, token) pairs, and re-listing from the token skips pages
-// that previously succeeded. The queue carries them as a combined value
-// "prefix\x00token" — NUL is safe because S3 keys/prefixes cannot contain
-// NUL (S3 keys are arbitrary UTF-8 bytes but not NUL). Run splits the queue
-// value back into prefix+token (splitQueueItem).
+// successful page of a prior run). Two callers: -resume-list, where
+// list_failed.txt carries (prefix, token) pairs and re-listing from the
+// token skips pages that previously succeeded; and the cursor rows of a
+// snapshot on -resume-journal (seedFromJournal), which name the first page
+// of the directory that is not complete. The queue carries them as a
+// combined value "prefix\x00token" — NUL is safe because S3 keys/prefixes
+// cannot contain NUL (S3 keys are arbitrary UTF-8 bytes but not NUL). Run
+// splits the queue value back into prefix+token (splitQueueItem).
 func (l *Lister) SeedWithToken(prefix, token string) {
 	l.inflight.Add(1)
 	l.queue.Push(prefix + "\x00" + token)
@@ -176,15 +181,28 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 			return
 		}
 		checkShortResponse(l.out, prefix, continuationToken, len(objs)+len(prefixes), next != "", l.cfg.MaxKeys)
-		// A page the killed run had listed — this prefix, started from this
-		// token — is listed again by a resumed prefix. Its sub-prefixes were
-		// queued before the killed run registered the page, so they are rows
-		// of the same snapshot and have been in the queue since seeding.
-		// Queueing them again would list each one twice in this round,
-		// everything under it included. The page is registered and its
-		// objects pushed all the same, so this round's snapshot carries the
-		// same listed row and a second kill skips them again.
-		_, listed := l.listedPages[journalPageID{prefix, continuationToken}]
+		// The killed run listed this page — this prefix, requested from this
+		// token — and never got its objects checked, so this round lists it
+		// again. Its sub-prefixes were queued before the killed run registered
+		// the page; they are rows of the same snapshot and have been in the
+		// queue since seeding. Queueing them again would list each one twice in
+		// this round, everything under it included.
+		//
+		// That holds only for the page the killed run got, so the page has to
+		// end where that one ended: the token it returned is compared too.
+		// The killed run listed no further, and the snapshot holds
+		// sub-prefixes only of what was listed. A page with the same start but
+		// a later end — a larger max_keys, deletions since, the paging bug
+		// coming and going — reaches into what was the next page then, which
+		// the killed run may not have listed: those sub-prefixes are in
+		// neither the queue nor the table, and skipping them would lose whole
+		// subtrees. A different end token queues everything on the page,
+		// which repeats at most.
+		//
+		// The page is registered and its objects pushed all the same, so
+		// this round's snapshot carries the same listed row and a second kill
+		// skips them again.
+		_, listed := l.listedPages[journalPageID{prefix, continuationToken, next}]
 		// From here on the order matters to the journal snapshot (the queue
 		// plus the progress table, read together under the queue lock):
 		//

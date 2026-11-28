@@ -101,7 +101,8 @@ func TestWriteJournalSnapshotWritesQueueRows(t *testing.T) {
 
 // TestWriteJournalSnapshotWritesInFlightRows — each taken, unfinished prefix
 // gets one row saying where listing resumes, followed by one listed row per
-// page that was listed but is not complete.
+// page that was listed but is not complete, with the token that page
+// returned.
 func TestWriteJournalSnapshotWritesInFlightRows(t *testing.T) {
 	dir := t.TempDir()
 	tr := NewJournalTracker()
@@ -114,7 +115,7 @@ func TestWriteJournalSnapshotWritesInFlightRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertFileContent(t, dir, "journal.txt",
-		"cursor\x1fa%2F\x1fS\ncursor\x1fc%2F\x1fT1\nlisted\x1fc%2F\x1fT1\nlisted\x1fc%2F\x1fT2\n")
+		"cursor\x1fa%2F\x1fS\ncursor\x1fc%2F\x1fT1\nlisted\x1fc%2F\x1fT1\x1fT2\nlisted\x1fc%2F\x1fT2\x1fT3\n")
 }
 
 // TestWriteJournalSnapshotReplacesPreviousFile — the new snapshot replaces
@@ -174,7 +175,7 @@ func TestWriteJournalSnapshotCopiesTheTrackerBeforeFlushing(t *testing.T) {
 	if err := writeJournalSnapshot(filepath.Join(dir, "journal.txt"), NewQueue(), tr, flusher); err != nil {
 		t.Fatal(err)
 	}
-	assertFileContent(t, dir, "journal.txt", "discovered\x1fp\nlisted\x1fp\x1f\n")
+	assertFileContent(t, dir, "journal.txt", "discovered\x1fp\nlisted\x1fp\x1f\x1fT1\n")
 }
 
 // TestWriteJournalSnapshotSyncsTempFileBeforeRename — the temp file reaches

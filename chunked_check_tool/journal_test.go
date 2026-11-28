@@ -68,12 +68,15 @@ func TestParseJournalLineEmptyPrefix(t *testing.T) {
 }
 
 // TestParseJournalLineMalformed — unknown verbs, cursor without a token
-// separator, and lines without any separator are all rejected.
+// separator, listed without its end token, and lines without any separator
+// are all rejected.
 func TestParseJournalLineMalformed(t *testing.T) {
 	for _, line := range []string{
 		"unknown|x",
 		"cursor\x1fonlytoken",
 		"listed\x1fonlytoken",
+		"listed\x1fa\x1fT",           // no end token
+		"listed\x1fa\x1fT\x1fU\x1fV", // a fourth field
 		"done\x1fp",
 		"discovered", // no verb separator
 		"",           // empty line
@@ -84,17 +87,26 @@ func TestParseJournalLineMalformed(t *testing.T) {
 	}
 }
 
+// TestParseJournalLineListed — a listed row carries three fields after the
+// verb, each unescaped: the prefix, the token the page started from and the
+// token it returned.
 func TestParseJournalLineListed(t *testing.T) {
-	ev, err := parseJournalLine("listed\x1fa%7Cb\x1fTOKEN")
+	ev, err := parseJournalLine("listed\x1fa%7Cb%1FB%7Cc\x1fSTART%7Cx\x1fEND%0Anl")
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if ev.Kind != journalEventListed || ev.Prefix != "a|b" || ev.Token != "TOKEN" {
-		t.Errorf("listed line = (%v, %q, %q), want (listed, 'a|b', 'TOKEN')", ev.Kind, ev.Prefix, ev.Token)
+	if ev.Kind != journalEventListed || ev.Prefix != "a|b\x1fB|c" || ev.Token != "START|x" || ev.Next != "END\nnl" {
+		t.Errorf("listed line = (%v, %q, %q, %q), want (listed, 'a|b\\x1fB|c', 'START|x', 'END\\nnl')", ev.Kind, ev.Prefix, ev.Token, ev.Next)
 	}
-	ev, err = parseJournalLine("listed\x1f\x1f") // the root prefix, page 1: no start token
-	if err != nil || ev.Prefix != "" || ev.Token != "" {
-		t.Errorf("listed with empty fields = (%q, %q, %v), want both empty", ev.Prefix, ev.Token, err)
+	// The last page returns no token: its end field is empty, but present.
+	ev, err = parseJournalLine("listed\x1fp\x1fSTART\x1f")
+	if err != nil || ev.Prefix != "p" || ev.Token != "START" || ev.Next != "" {
+		t.Errorf("last page = (%q, %q, %q, %v), want (p, START, '', nil)", ev.Prefix, ev.Token, ev.Next, err)
+	}
+	// All fields empty: the root prefix's only page, listed from the top.
+	ev, err = parseJournalLine("listed\x1f\x1f\x1f")
+	if err != nil || ev.Prefix != "" || ev.Token != "" || ev.Next != "" {
+		t.Errorf("listed with empty fields = (%q, %q, %q, %v), want all empty", ev.Prefix, ev.Token, ev.Next, err)
 	}
 }
 
@@ -108,28 +120,30 @@ func TestParseJournalLineRejectsDone(t *testing.T) {
 }
 
 // TestFormatJournalEvent — rendering is the inverse of parsing for all
-// three event kinds, including pipe-containing prefixes.
+// three event kinds, including pipe-containing prefixes and the two tokens
+// of a listed row.
 func TestFormatJournalEvent(t *testing.T) {
 	cases := []struct {
 		kind   journalEventKind
 		prefix string
 		token  string
+		next   string
 		want   string
 	}{
-		{journalEventDiscovered, "data|2026", "", "discovered\x1fdata%7C2026"},
-		{journalEventCursor, "a|b", "TOKEN", "cursor\x1fa%7Cb\x1fTOKEN"},
-		{journalEventCursor, "", "T", "cursor\x1f\x1fT"},
-		{journalEventListed, "p", "T", "listed\x1fp\x1fT"},
-		{journalEventListed, "", "", "listed\x1f\x1f"},
+		{journalEventDiscovered, "data|2026", "", "", "discovered\x1fdata%7C2026"},
+		{journalEventCursor, "a|b", "TOKEN", "", "cursor\x1fa%7Cb\x1fTOKEN"},
+		{journalEventCursor, "", "T", "", "cursor\x1f\x1fT"},
+		{journalEventListed, "p", "T", "U|v", "listed\x1fp\x1fT\x1fU%7Cv"},
+		{journalEventListed, "", "", "", "listed\x1f\x1f\x1f"},
 	}
 	for _, c := range cases {
-		got := formatJournalEvent(c.prefix, c.token, c.kind)
+		got := formatJournalEvent(c.prefix, c.token, c.next, c.kind)
 		if got != c.want {
-			t.Errorf("formatJournalEvent(%v, %q, %q) = %q, want %q", c.kind, c.prefix, c.token, got, c.want)
+			t.Errorf("formatJournalEvent(%v, %q, %q, %q) = %q, want %q", c.kind, c.prefix, c.token, c.next, got, c.want)
 		}
 		back, err := parseJournalLine(got)
-		if err != nil || back.Kind != c.kind || back.Prefix != c.prefix || back.Token != c.token {
-			t.Errorf("round-trip %q = (%v, %q, %q, err=%v), want (%v, %q, %q)", got, back.Kind, back.Prefix, back.Token, err, c.kind, c.prefix, c.token)
+		if err != nil || back.Kind != c.kind || back.Prefix != c.prefix || back.Token != c.token || back.Next != c.next {
+			t.Errorf("round-trip %q = (%v, %q, %q, %q, err=%v), want (%v, %q, %q, %q)", got, back.Kind, back.Prefix, back.Token, back.Next, err, c.kind, c.prefix, c.token, c.next)
 		}
 	}
 }
@@ -190,21 +204,21 @@ func TestTrackerKeepsPrefixWhoseListingFailed(t *testing.T) {
 	}
 }
 
-// TestTrackerListedPagesFollowTheCursor — the row carries the start token of
-// every listed page that is not complete, in page order. Pages the cursor
-// has passed are complete and left out.
+// TestTrackerListedPagesFollowTheCursor — the row carries every listed page
+// that is not complete, in page order, each with the token it returned.
+// Pages the cursor has passed are complete and left out.
 func TestTrackerListedPagesFollowTheCursor(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.StartPrefix("c/", "")
 	tr.RegisterPage("c/", 0, "T1") // page 0 has no objects: complete at once
 	tr.RegisterPage("c/", 1, "T2") // page 1 starts at T1
 	tr.RegisterPage("c/", 1, "T3") // page 2 starts at T2
-	want := journalInFlight{Prefix: "c/", Token: "T1", Listed: []string{"T1", "T2"}}
+	want := journalInFlight{Prefix: "c/", Token: "T1", Listed: []journalListedPage{{Start: "T1", Next: "T2"}, {Start: "T2", Next: "T3"}}}
 	if e := findInFlight(tr.Snapshot(), "c/"); e == nil || !reflect.DeepEqual(*e, want) {
 		t.Errorf("row = %+v, want %+v", e, want)
 	}
 	tr.Terminal("c/", 1) // page 1 completes
-	want = journalInFlight{Prefix: "c/", Token: "T2", Listed: []string{"T2"}}
+	want = journalInFlight{Prefix: "c/", Token: "T2", Listed: []journalListedPage{{Start: "T2", Next: "T3"}}}
 	if e := findInFlight(tr.Snapshot(), "c/"); e == nil || !reflect.DeepEqual(*e, want) {
 		t.Errorf("row after page 1 completed = %+v, want %+v", e, want)
 	}
@@ -216,7 +230,7 @@ func TestTrackerPageStartsWithTheStartToken(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.StartPrefix("p", "S")
 	tr.RegisterPage("p", 1, "T1")
-	want := journalInFlight{Prefix: "p", Token: "S", Listed: []string{"S"}}
+	want := journalInFlight{Prefix: "p", Token: "S", Listed: []journalListedPage{{Start: "S", Next: "T1"}}}
 	if e := findInFlight(tr.Snapshot(), "p"); e == nil || !reflect.DeepEqual(*e, want) {
 		t.Errorf("row = %+v, want %+v", e, want)
 	}
@@ -619,19 +633,19 @@ func TestJournalEnabledOnlyMode2S3List(t *testing.T) {
 }
 
 // TestSnapshotEmitsCursorWithPipeOrNewlineToken — the \x1f+escape grammar
-// round-trips any token, as a resume token and as a listed page token. V1
-// NextMarker is a real key and may contain "|" or "\n".
+// round-trips any token: as a resume token, and as both tokens of a listed
+// page. V1 NextMarker is a real key and may contain "|" or "\n".
 func TestSnapshotEmitsCursorWithPipeOrNewlineToken(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.StartPrefix("p1", "")
 	tr.RegisterPage("p1", 1, "tok|pipe")
 	tr.Terminal("p1", 0)
-	tr.RegisterPage("p1", 1, "next") // listed, not complete
+	tr.RegisterPage("p1", 1, "next\nnl") // listed, not complete
 	tr.StartPrefix("p2", "")
 	tr.RegisterPage("p2", 1, "tok\nnl")
 	tr.Terminal("p2", 0)
 	want := map[string]journalInFlight{
-		"p1": {Prefix: "p1", Token: "tok|pipe", Listed: []string{"tok|pipe"}},
+		"p1": {Prefix: "p1", Token: "tok|pipe", Listed: []journalListedPage{{Start: "tok|pipe", Next: "next\nnl"}}},
 		"p2": {Prefix: "p2", Token: "tok\nnl"},
 	}
 	snap := tr.Snapshot()
@@ -642,10 +656,14 @@ func TestSnapshotEmitsCursorWithPipeOrNewlineToken(t *testing.T) {
 		if !reflect.DeepEqual(e, want[e.Prefix]) {
 			t.Errorf("row = %+v, want %+v", e, want[e.Prefix])
 		}
-		for _, tok := range append([]string{e.Token}, e.Listed...) {
-			ev, err := parseJournalLine(formatJournalEvent(e.Prefix, tok, journalEventCursor))
-			if err != nil || ev.Token != tok {
-				t.Errorf("token round-trip = (%q, %v), want %q", ev.Token, err, tok)
+		ev, err := parseJournalLine(formatJournalEvent(e.Prefix, e.Token, "", journalEventCursor))
+		if err != nil || ev.Token != e.Token {
+			t.Errorf("cursor token round-trip = (%q, %v), want %q", ev.Token, err, e.Token)
+		}
+		for _, p := range e.Listed {
+			ev, err := parseJournalLine(formatJournalEvent(e.Prefix, p.Start, p.Next, journalEventListed))
+			if err != nil || ev.Token != p.Start || ev.Next != p.Next {
+				t.Errorf("listed page round-trip = (%q, %q, %v), want (%q, %q)", ev.Token, ev.Next, err, p.Start, p.Next)
 			}
 		}
 	}
@@ -684,7 +702,7 @@ func TestRunJournalZeroIntervalUsesDefault(t *testing.T) {
 // was listed.
 func TestListerResumeSkipsSubPrefixesOfAListedPage(t *testing.T) {
 	l, tr := newJournaledLister(t)
-	l.AddListedPage("root/", "T2")
+	l.AddListedPage("root/", "T2", "")
 	tr.StartPrefix("root/", "T2")
 	const normal = "0123456789abcdef0123456789abcdef"
 	fake := &scriptedS3{pages: map[string][]pageResult{
@@ -695,7 +713,7 @@ func TestListerResumeSkipsSubPrefixesOfAListedPage(t *testing.T) {
 	if items := queueItems(l.queue); containsString(items, "root/sub/") {
 		t.Errorf("a sub-prefix of a listed page was queued again: %v", items)
 	}
-	want := journalInFlight{Prefix: "root/", Token: "T2", Listed: []string{"T2"}}
+	want := journalInFlight{Prefix: "root/", Token: "T2", Listed: []journalListedPage{{Start: "T2", Next: ""}}}
 	if e := findInFlight(tr.Snapshot(), "root/"); e == nil || !reflect.DeepEqual(*e, want) {
 		t.Errorf("row = %+v, want %+v", e, want)
 	}
@@ -722,7 +740,7 @@ func TestListerEnqueuesSubPrefixesOfAnUnlistedPage(t *testing.T) {
 // their start token: a page reached through another token is another page.
 func TestListerListedPageNeedsTheExactToken(t *testing.T) {
 	l, _ := newJournaledLister(t)
-	l.AddListedPage("root/", "T1")
+	l.AddListedPage("root/", "T1", "")
 	const normal = "0123456789abcdef0123456789abcdef"
 	fake := &scriptedS3{pages: map[string][]pageResult{
 		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: ""}},
@@ -731,5 +749,24 @@ func TestListerListedPageNeedsTheExactToken(t *testing.T) {
 	l.processPrefix("root/", "T2", objCh, fake, nil)
 	if items := queueItems(l.queue); !containsString(items, "root/sub/") {
 		t.Errorf("the sub-prefix of a page with another start token was skipped: %v", items)
+	}
+}
+
+// TestListerListedPageNeedsTheSameEnd — a page that starts where the killed
+// run's page started but ends somewhere else is not that page: its boundary
+// moved (a larger max_keys, deletions since, the paging bug coming and
+// going), and its tail may hold sub-directories the killed run never listed,
+// so they are not in the queue. They must be queued.
+func TestListerListedPageNeedsTheSameEnd(t *testing.T) {
+	l, _ := newJournaledLister(t)
+	l.AddListedPage("root/", "T2", "END")
+	const normal = "0123456789abcdef0123456789abcdef"
+	fake := &scriptedS3{pages: map[string][]pageResult{
+		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: "OTHER"}},
+	}}
+	objCh := make(chan VerifyTask, 1)
+	l.processPrefix("root/", "T2", objCh, fake, nil)
+	if items := queueItems(l.queue); !containsString(items, "root/sub/") {
+		t.Errorf("the sub-prefix of a page that ends elsewhere was skipped: %v", items)
 	}
 }

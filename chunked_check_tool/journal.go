@@ -41,8 +41,11 @@ const (
 	journalEventDiscovered journalEventKind = iota
 	journalEventCursor
 	// journalEventListed is a page that was listed but is not complete. Its
-	// row has the same field shape as a cursor row; the token is the page's
-	// start token.
+	// row is listed<prefix><start token><end token>: the page was requested
+	// from the start token, and the end token is the one it returned (empty
+	// when it was the last page). A resume skips the page's sub-prefixes only
+	// when it lists a page with both tokens the same (see
+	// Lister.AddListedPage).
 	//
 	// "done", the verb of the append-only format this replaces, is not a
 	// verb here: a finished directory is absent from a snapshot, never
@@ -51,15 +54,28 @@ const (
 	journalEventListed
 )
 
-// journalEvent is one parsed journal line. Prefix and token are the raw
-// (unescaped) forms: the line format QueryEscapes both (boundary B — they
+// journalEvent is one parsed journal line. Prefix, Token and Next are the raw
+// (unescaped) forms: the line format QueryEscapes them (boundary B — they
 // are server fields: prefix comes from LIST CommonPrefixes, V1 tokens are
 // real keys), so the \x1f split is unambiguous for ANY prefix/token,
 // including ones containing '|', '\n' or \x1f itself.
 type journalEvent struct {
 	Kind   journalEventKind
 	Prefix string
-	Token  string
+	// Token is where a cursor row resumes listing, and the start token of a
+	// listed row's page. Next is a listed row's end token only.
+	Token string
+	Next  string
+}
+
+// unescapeJournalField decodes one escaped field of a row. verb and name
+// only say which field an invalid escape is in.
+func unescapeJournalField(verb, name, esc string) (string, error) {
+	s, err := url.QueryUnescape(esc)
+	if err != nil {
+		return "", fmt.Errorf("journal %s %s invalid escape %q: %w", verb, name, esc, err)
+	}
+	return s, nil
 }
 
 func parseJournalLine(line string) (journalEvent, error) {
@@ -67,37 +83,56 @@ func parseJournalLine(line string) (journalEvent, error) {
 	if !ok {
 		return journalEvent{}, fmt.Errorf("journal line has no verb separator: %q", line)
 	}
-	var kind journalEventKind
 	switch verb {
 	case "discovered":
-		prefix, err := url.QueryUnescape(rest)
+		prefix, err := unescapeJournalField(verb, "prefix", rest)
 		if err != nil {
-			return journalEvent{}, fmt.Errorf("journal %s prefix invalid escape %q: %w", verb, rest, err)
+			return journalEvent{}, err
 		}
 		return journalEvent{Kind: journalEventDiscovered, Prefix: prefix}, nil
 	case "cursor":
-		kind = journalEventCursor
+		prefixEsc, tokenEsc, hasTok := strings.Cut(rest, rowSep)
+		if !hasTok {
+			return journalEvent{}, fmt.Errorf("%s line has no token separator: %q", verb, line)
+		}
+		prefix, err := unescapeJournalField(verb, "prefix", prefixEsc)
+		if err != nil {
+			return journalEvent{}, err
+		}
+		token, err := unescapeJournalField(verb, "token", tokenEsc)
+		if err != nil {
+			return journalEvent{}, err
+		}
+		return journalEvent{Kind: journalEventCursor, Prefix: prefix, Token: token}, nil
 	case "listed":
-		kind = journalEventListed
+		// Exactly three fields, the last one empty for a last page. An
+		// escaped field never contains \x1f, so any other count is damage.
+		fields := strings.Split(rest, rowSep)
+		if len(fields) != 3 {
+			return journalEvent{}, fmt.Errorf("%s line wants a prefix, a start token and an end token: %q", verb, line)
+		}
+		prefix, err := unescapeJournalField(verb, "prefix", fields[0])
+		if err != nil {
+			return journalEvent{}, err
+		}
+		start, err := unescapeJournalField(verb, "start token", fields[1])
+		if err != nil {
+			return journalEvent{}, err
+		}
+		next, err := unescapeJournalField(verb, "end token", fields[2])
+		if err != nil {
+			return journalEvent{}, err
+		}
+		return journalEvent{Kind: journalEventListed, Prefix: prefix, Token: start, Next: next}, nil
 	default:
 		return journalEvent{}, fmt.Errorf("unknown journal verb %q", verb)
 	}
-	prefixEsc, tokenEsc, hasTok := strings.Cut(rest, rowSep)
-	if !hasTok {
-		return journalEvent{}, fmt.Errorf("%s line has no token separator: %q", verb, line)
-	}
-	prefix, err := url.QueryUnescape(prefixEsc)
-	if err != nil {
-		return journalEvent{}, fmt.Errorf("%s prefix invalid escape %q: %w", verb, prefixEsc, err)
-	}
-	token, err := url.QueryUnescape(tokenEsc)
-	if err != nil {
-		return journalEvent{}, fmt.Errorf("%s token invalid escape %q: %w", verb, tokenEsc, err)
-	}
-	return journalEvent{Kind: kind, Prefix: prefix, Token: token}, nil
 }
 
-func formatJournalEvent(prefix, token string, kind journalEventKind) string {
+// formatJournalEvent renders one row. token is the token of a cursor row and
+// the start token of a listed row; next is a listed row's end token and is
+// ignored by the other kinds.
+func formatJournalEvent(prefix, token, next string, kind journalEventKind) string {
 	esc := url.QueryEscape(prefix)
 	switch kind {
 	case journalEventDiscovered:
@@ -105,7 +140,7 @@ func formatJournalEvent(prefix, token string, kind journalEventKind) string {
 	case journalEventCursor:
 		return "cursor" + rowSep + esc + rowSep + url.QueryEscape(token)
 	default:
-		return "listed" + rowSep + esc + rowSep + url.QueryEscape(token)
+		return "listed" + rowSep + esc + rowSep + url.QueryEscape(token) + rowSep + url.QueryEscape(next)
 	}
 }
 
@@ -256,10 +291,21 @@ func (st *journalPrefixState) isDone() bool {
 	return st.paginationDone && st.maxSeq >= 0 && st.position == st.maxSeq
 }
 
+// journalListedPage is one page that was listed but is not complete: the
+// token its request started from and the token it returned ("" when it was
+// the last page). A resume skips the page's sub-prefixes only when it lists
+// a page with both the same (see Lister.AddListedPage).
+type journalListedPage struct {
+	Start string
+	Next  string
+}
+
 type journalInFlight struct {
 	Prefix string
-	Token  string   // where listing resumes; "" = from the top
-	Listed []string // start tokens of the listed pages that are not complete, in page order; nil when none
+	Token  string // where listing resumes; "" = from the top
+	// Listed holds the pages that are not complete, in page order; nil when
+	// there are none.
+	Listed []journalListedPage
 }
 
 // journalSnapshot is the progress table's part of a journal file: one row
@@ -275,10 +321,10 @@ type journalSnapshot struct {
 // was pushed before the flush started and is on disk by the time the file
 // appears.
 //
-// Token is where the prefix's listing resumes. Listed holds the start
-// token of every page from there on that was listed already — the pages a
-// resume lists again. Page 0 starts at the token StartPrefix was given,
-// page n at the next token page n-1 returned.
+// Token is where the prefix's listing resumes. Listed holds every page from
+// there on that was listed already — the pages a resume lists again — each
+// with its start token and the token it returned. Page 0 starts at the token
+// StartPrefix was given, page n at the next token page n-1 returned.
 func (t *JournalTracker) Snapshot() journalSnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -290,7 +336,7 @@ func (t *JournalTracker) Snapshot() journalSnapshot {
 			if seq > 0 {
 				tok = st.nextTokens[seq-1]
 			}
-			e.Listed = append(e.Listed, tok)
+			e.Listed = append(e.Listed, journalListedPage{Start: tok, Next: st.nextTokens[seq]})
 		}
 		snap.InFlight = append(snap.InFlight, e)
 	}
@@ -353,7 +399,7 @@ func writeSnapshotLines(w io.Writer, items []string, snap journalSnapshot) (int6
 		if token != "" {
 			kind = journalEventCursor
 		}
-		if err := writeRow(formatJournalEvent(prefix, token, kind)); err != nil {
+		if err := writeRow(formatJournalEvent(prefix, token, "", kind)); err != nil {
 			return n, err
 		}
 	}
@@ -362,11 +408,11 @@ func writeSnapshotLines(w io.Writer, items []string, snap journalSnapshot) (int6
 		if e.Token != "" {
 			kind = journalEventCursor
 		}
-		if err := writeRow(formatJournalEvent(e.Prefix, e.Token, kind)); err != nil {
+		if err := writeRow(formatJournalEvent(e.Prefix, e.Token, "", kind)); err != nil {
 			return n, err
 		}
-		for _, tok := range e.Listed {
-			if err := writeRow(formatJournalEvent(e.Prefix, tok, journalEventListed)); err != nil {
+		for _, p := range e.Listed {
+			if err := writeRow(formatJournalEvent(e.Prefix, p.Start, p.Next, journalEventListed)); err != nil {
 				return n, err
 			}
 		}
