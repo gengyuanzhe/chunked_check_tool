@@ -141,7 +141,7 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
     ③ **一次快照的顺序**（`writeJournalSnapshot`）：锁外打开 `journal.txt.tmp` → **锁队列** → 复制进度表（`Snapshot`）→ `Output.FlushAndSync`（排空输出 channel、刷盘、fsync 每个已打开的结果文件）→ 写行到临时文件 → fsync 临时文件 → 改名覆盖 `journal.txt` → **解锁** → 关闭临时文件 → fsync 目录。「先复制进度表、后刷结果文件」：`Terminal` 在结果行推入 channel 之后才计数，复制到的每个完成都有对应的结果行在这次 flush 之前入队，刷完就在盘上，之后写出的游标才可信；反过来（先刷后复制），flush 期间落地的完成会进复制而它的结果行可能没被刷到，文件会声称这一页完成，续跑跳过一个没检查的页（`TestWriteJournalSnapshotCopiesTheTrackerBeforeFlushing`）。「结果文件 fsync 之后才写文件、临时文件 fsync 之后才改名、改名是最后一步」：文件出现时它依赖的结果行都已在盘上；断电后 `journal.txt` 要么是完整的上一份、要么是完整的新一份，读的人永远看不到半份。目录 fsync 放在解锁之后：它只让改名在断电后也生效，失败只记日志（快照已经在位，丢的只是这次改名，退回上一份完整的）。
     ④ **`journalRun.Stop()`（同步等最后一份快照写完）必须在 `out.Close()` 之前**——`FlushAndSync` 要靠 writer goroutine 应答，Close 之后它们已退出，调用会永久阻塞（§9.1 N1）。
     ⑤ **`list_type=2` 时快照循环和列举 worker 都在种子之后启动，第一份快照同步写**（`StartJournalCheckpoints` 先同步写一份再起循环，`run` 这才 `startListWorkers()`）。第一份同步写，种子当场落盘，不等第一个 tick。循环不能早于种子启动：它启动即写的那份空快照会在 `-resume-journal` 文件还没读完时把它覆盖掉（`output_dir_timestamp=false` 时两者是同一个文件）；种子出错时也不能启动，否则一份空快照盖掉那个读不了的文件。列举 worker 不能早启动：一个目录刚入队、它后面的 `listed` 行还没读到，worker 就把这一页的子目录又入了一遍；文件中途有坏行时，前面的目录已经在扫了。`list_type=1` 没有 journal，列举 worker 照旧在种子之前启动（main 边翻根前缀边喂子目录）。
-  - **checkpoint 时机**：三个——种子之后立刻一份（同步；见顺序不变量 ⑤），之后每 `journal_checkpoint_interval_sec` 秒一份（配置项，默认 3600；负数启动报错；间隔作为参数传给 `StartJournalCheckpoints`，没有包级变量：`run()` 取配置值，不经 `LoadConfig` 构造的 Config 里它是 0，回退到默认值，测试直接传入自己要的间隔），扫描结束后一份（`Stop()`，在 `out.Close()` 之前）。扫描正常结束时队列和进度表都空，最后的 `journal.txt` 是**空文件**，不留 `journal.txt.tmp`。每份快照在 run.log 记一行 `journal: snapshot <路径>: queued=N in_flight=M bytes=B took=T`。游标行按 `\x1f` 切分两个 `QueryEscape` 字段，V1 的 NextMarker 是真实 key 可能含 `|`/`\n`——转义让它们也能逐字节往返。
+  - **checkpoint 时机**：三个——种子之后立刻一份（同步；见顺序不变量 ⑤），之后每 `journal_checkpoint_interval_sec` 秒一份（配置项，默认 3600；负数启动报错；间隔作为参数传给 `StartJournalCheckpoints`，没有包级变量：`run()` 取配置值，不经 `LoadConfig` 构造的 Config 里它是 0，回退到默认值，测试直接传入自己要的间隔），扫描结束后一份（`Stop()`，在 `out.Close()` 之前）。没有 LIST 失败时，扫描正常结束、队列和进度表都空了，最后的 `journal.txt` 是**空文件**，不留 `journal.txt.tmp`。每份快照在 run.log 记一行 `journal: snapshot <路径>: queued=N in_flight=M bytes=B took=T`。游标行按 `\x1f` 切分两个 `QueryEscape` 字段，V1 的 NextMarker 是真实 key 可能含 `|`/`\n`——转义让它们也能逐字节往返。
   - **出错**：快照在改名之前出任何错（打开或写临时文件、fsync、结果文件 flush 或 fsync 失败——磁盘满等）→ 删掉临时文件、run.log 记一条错误、**上一份快照原样保留、扫描继续**（`snapshotNow`，日志尾注 `the previous snapshot is kept`）；被杀后从上一份恢复。`journal.txt.tmp` 被杀时会留下半个，下一次快照打开时截断重写，不用清理。
   - **内存**：进度表只放「已取出、没做完」的目录（数量 ≈ 列举并发度 + LIST 失败的目录），游标越过的页簿记随手丢；`listedPages` 只放被杀时已列未完的页（通常几十条）。两者都不随桶的规模、也不随这一轮做过多少目录增长。队列本身的内存不在其内（spec §7 实测外推：1 亿目录约 3.2 GB，和 journal 无关；把队列放到盘上是预留的优化，这次没做，见 §9.1）。
   - **恢复**（`seedFromJournal`，逐行读、不建全量表）：`discovered` 行 → `Seed`（从头列）；`cursor` 行 → `SeedWithToken`；`listed` 行 → `Lister.AddListedPage`（「前缀、起始 token、结束 token」三元组进小表）。**任何读错误**——打不开、读出错（例如单行超过 1 MiB）、最后一行没有换行（残行：快照只经改名产生，被杀不可能留半行，遇到就是文件被截断过，而缺的尾巴正是排在最后的在途目录）、坏行（含旧 `done` 行）、一个目录行都没有（空文件、或只有 `listed` 行）——都**什么都不扫**：没有列举 worker、没有快照循环，run.log 记一条 `journal: not started because seeding failed`，汇总照常打印，退出码 1，这一轮**不写快照**，原来的文件保持不动（`output_dir_timestamp=false` 时它正是本该被覆盖的那个文件，不能拿空快照盖掉报错所指的文件）。**重列时子目录什么时候跳过**：重列到小表里有的页——同一个前缀、从同一个起始 token 请求、并且这一页返回的下一页 token 也和记的一样——页上的子目录不再入队（它们是同一份快照里的行，种子阶段已经入队）；**两头都比**的原因：被杀那一轮只列到它当时的结束位置，续跑时同一页的边界若往后挪了（`max_keys` 调大、两轮之间桶里有删除、分页 bug 时有时无），页的尾巴上是它从没列过的内容，那里的子目录既不在队列也不在进度表，只按起始 token 认页会把它们一起跳过、整棵漏掉。对不上的页子目录照常入队，最多重复，不会漏；页上的对象照常重新检查（结果文件里出现两次）。**续跑轮自己的第一份快照**是在它的进度表还空着时写的，所以没有 `listed` 行：在它和「重列那些页」之间再被杀，下一次续跑会把那些子目录再入队一次——重复，不是漏。**同一个目录在一轮里可能被列两次**（服务端分页 bug 让同一个子目录在下一页再出现；或续跑时页的边界对不上，子目录被再次入队，而其中有的目录自己已经有了一行）。工具不去重（那要记住所有入过队的目录）；为了保证这样也不漏，进度表给每一页记下**它自己的起始 token**（`RegisterPage` 的参数，不是上一页的结束 token），两次列举的页各记各的，快照里的游标和 `listed` 行不会把两次列举混在一起（`TestTrackerKeepsTwoListingsOfOnePrefixApart`）。**对服务端的要求**：跳过要成立，同一个页边界必须返回逐字节相同的 token——V1 的 marker 是真实 key，天然成立；V2 的不透明 token 取决于服务端，不成立时也只是重复、不会漏。续跑不检查 `max_keys`/`list_api_version` 是否和上一轮相同，只写进文档：要重复最少，就用和被杀那一轮相同的值。**与 `-prefix` 互斥**（journal 即 scope）。
@@ -212,7 +212,7 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
 
 ## 6. 输出文件（append 模式）
 
-所有 `.txt` 结果/处理文件走 channel(1024) → bufio(64KB) → fd 的 writer goroutine；除 64KB 攒满与 Close 时 Flush 外，每 `outputFlushInterval`（3s，`output.go`）周期 Flush 一次——kill -9 的每文件损失上界从 64KB 缓冲压到 ≤3s 的行（失败文件即补跑输入，不能整段蒸发）。`.log` 文件走 slog 逐条直写（每条一次 write()），天然无此窗口。
+所有 `.txt` 结果/处理文件走 channel(1024) → bufio(64KB) → fd 的 writer goroutine；除 64KB 攒满与 Close 时 Flush 外，每 `outputFlushInterval`（3s，`output.go`）周期 Flush 一次——kill -9 的每文件损失上界从 64KB 缓冲压到 ≤3s 的行（失败文件即补跑输入，不能整段蒸发）。`.log` 文件走 slog 逐条直写（每条一次 write()），天然无此窗口。`journal.txt` 和 `journal.txt.tmp` 两个例外不走这条管线：由快照直接写临时文件、fsync 后改名覆盖（不变量 20）。
 
 ### 结果文件（按 OwnerID 分目录，`<output_dir>/<ownerID>/<filename>`；OwnerID 为空 → `_unknown/`）
 
@@ -240,7 +240,7 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
 | `backup_failed.txt` | 备份失败的原始输入行（可自喂重试） | `-backup-file`：HEAD 失败（stage=head）/中转失败（stage=upload）/ETag 终验失败（stage=etag，坏副本保留） |
 | `backup_failed.log` | 备份失败结构化错误（stage/head→upload→etag） | 同上 |
 | `mismatch.txt` | 输入类型校验失败的原始行（对象在检查后被改写） | `-backup-file`：行声明类型与 HEAD 判型不一致；可直喂 `-check-file` 重查当前状态 |
-| `journal.txt` | Mode 2 扫描进度快照：`discovered\x1f<prefix>` / `cursor\x1f<prefix>\x1f<token>` / `listed\x1f<prefix>\x1f<起始 token>\x1f<结束 token>`（覆盖式：每 `journal_checkpoint_interval_sec` 秒（默认 3600）把所有未完成的目录整体重写一遍——先是队列里的目录，再是每个在途目录自己的那一行和它的 `listed` 行；每个目录自己的那一行通常只出现一次（例外见 §8.7），`listed` 是附加行；server 字段 `QueryEscape` 转义；扫描正常结束是空文件） | `list_type=2 ∧ 非文件输入`的运行（含 -resume-list/-resume-journal 恢复轮）；恢复 = `-resume-journal` 直喂（逐行读，不建全量表）；详见不变量 20 |
+| `journal.txt` | Mode 2 扫描进度快照：`discovered\x1f<prefix>` / `cursor\x1f<prefix>\x1f<token>` / `listed\x1f<prefix>\x1f<起始 token>\x1f<结束 token>`（覆盖式：每 `journal_checkpoint_interval_sec` 秒（默认 3600）把所有未完成的目录整体重写一遍——先是队列里的目录，再是每个在途目录自己的那一行和它的 `listed` 行；每个目录自己的那一行通常只出现一次（例外见 §8.7），`listed` 是附加行；server 字段 `QueryEscape` 转义；没有 LIST 失败时，扫描正常结束留下的也是空文件） | `list_type=2 ∧ 非文件输入`的运行（含 -resume-list/-resume-journal 恢复轮）；恢复 = `-resume-journal` 直喂（逐行读，不建全量表）；详见不变量 20 |
 | `journal.txt.tmp` | 正在写的快照：写完、fsync 之后改名覆盖 `journal.txt`；只在写快照的时候存在 | 写快照时被 kill 会留下半个，不影响续跑（续跑只读 `journal.txt`），下一次快照打开时截断重写 |
 
 `is_check=false` 时不校验普通对象，不写任何对象文件，不创建 owner 目录，仅写 `list_failed.*`。`is_check=true && multipart_check_mode=0`（非文件检查模式）时 `corrupted_mp.txt` / `ok_mp.txt` / `mp_check_failed.*` 不创建。文件输入模式的 owner 恒为空 → 结果全落 `_unknown/`。
@@ -649,7 +649,8 @@ PID=$!; sleep 3; kill -9 $PID; wait $PID; echo "exit=$?"    # 期望 137
 KILL_DIR=<被 kill 那轮的输出目录>       # 时间戳最新的 out_*
 US=$(printf '\037')                  # 字段分隔符 \x1f（macOS 自带的 awk 不认 -F'\x1f'，必须这样传变量）
 awk -F "$US" '{print $1}' $KILL_DIR/journal.txt | sort | uniq -c
-#   只有三种行：discovered（队列里不带游标的目录；在途、从开头列、还没有任何一页完成的目录）
+#   只有三种行：discovered（队列里不带游标的目录；在途、从开头列、还没有任何一页完成的目录；
+#   还有一种少见的情况：在途、页都检查完了但还没记下「翻页结束」的目录，它下一页的 token 是空的，所以也写成 discovered）
 #   + cursor（队列里带游标的目录；在途且已有页完成的目录，或带着游标取出、还没有页完成的目录）+ listed（已列未完的页）
 #   没有 done。哪几种出现、各几行取决于 kill 的时机；大前缀（000multi/、data/2026/02/）分页中途被杀时才有 listed
 #   （journal.txt 字段分隔符是 \x1f，不是 |——见不变量 20）
@@ -693,11 +694,11 @@ diff union.txt mckeys.txt      # 期望空（有 mp.txt 的配置把它也并进
 
 **实跑记录（2026-11-28，真实二进制 + 假 S3，`kill -9` 两次、续跑两次，71 项断言全部通过）**
 
-脚本、配置、各轮输出、LIST 日志和快照副本都在 `/tmp/cct-journal-e2e/`，不进仓库。`e2e.py` 一个文件做完全部：进程内起假 S3（`ThreadingHTTPServer`，按路径区分 LIST 和读对象；continuation token 是下一页第一个条目的下标，所以每一轮的页边界相同），用 `subprocess` 起真实二进制，每轮等到第一份周期快照（1 秒）写完、请求数过了阈值（第一轮是一轮完整扫描的 40%，第二轮是剩余部分的 40%）再 `kill -9`。桶：12000 个对象 `e0000-a`…`e11999-a` 和 12000 个目录 `e0000-b/`…（各一个对象 `obj`），排序后交错，共 24000 个对象；`max_keys: 7`，根的每一页都既有对象又有子目录。brief 里 3000 目录 / 6000 对象的桶对这个假 S3 不到 1 秒就扫完，赶不上第一份周期快照，所以按 brief 的说法放大了 4 倍。配置：`list_type: 2`、`list_api_version: 2`、`list_concurrency: 4`、`check_concurrency: 4`、`journal_checkpoint_interval_sec: 1`、`output_dir_timestamp: false`（三轮写同一个目录，续跑轮读的 `journal.txt` 就是它接着要覆盖的那个文件）。
+脚本、配置、各轮输出、LIST 日志和快照副本实跑时留在 `/tmp/cct-journal-e2e/`（不进仓库，审查后已清理）。`e2e.py` 一个文件做完全部：进程内起假 S3（`ThreadingHTTPServer`，按路径区分 LIST 和读对象；continuation token 是下一页第一个条目的下标，所以每一轮的页边界相同），用 `subprocess` 起真实二进制，每轮等到第一份周期快照（1 秒）写完、请求数过了阈值（第一轮是一轮完整扫描的 40%，第二轮是剩余部分的 40%）再 `kill -9`。桶：12000 个对象 `e0000-a`…`e11999-a` 和 12000 个目录 `e0000-b/`…（各一个对象 `obj`），排序后交错，共 24000 个对象；`max_keys: 7`，根的每一页都既有对象又有子目录。原来计划的 3000 目录 / 6000 对象的桶对这个假 S3 不到 1 秒就扫完，赶不上第一份周期快照，所以放大了 4 倍。配置：`list_type: 2`、`list_api_version: 2`、`list_concurrency: 4`、`check_concurrency: 4`、`journal_checkpoint_interval_sec: 1`、`output_dir_timestamp: false`（三轮写同一个目录，续跑轮读的 `journal.txt` 就是它接着要覆盖的那个文件）。
 
 | 轮次 | 怎么停的 | `journal.txt` | 快照日志最后一行 |
 |---|---|---|---|
-| 1 全新扫描 | 假 S3 服务到 19101 个请求后 `kill -9`，退出码 -9，没有汇总 | 47946 字节、2297 行：`discovered` 1006、`cursor` 1（根，token 10773）、`listed` 1290（根的 286 页 + 1004 个在途目录），没有 `done` | `queued=0 in_flight=1007 bytes=47946 took=10ms` |
+| 1 全新扫描 | 假 S3 服务到 19101 个请求后 `kill -9`，退出码 -9（Python 记录的被 `SIGKILL` 杀死的返回码，就是 shell 里看到的 137），没有汇总 | 47946 字节、2297 行：`discovered` 1006、`cursor` 1（根，token 10773）、`listed` 1290（根的 286 页 + 1004 个在途目录），没有 `done` | `queued=0 in_flight=1007 bytes=47946 took=10ms` |
 | 2 `-resume-journal` | 服务到 19168 个请求后 `kill -9`，退出码 -9 | 47904 字节、2295 行：`discovered` 1005、`cursor` 1（token 21574）、`listed` 1289 | `queued=2 in_flight=1004 bytes=47904 took=10ms` |
 | 3 `-resume-journal` | 跑完，退出码 0，summary `list_all: 2423 ok_obj: 2423 corrupt_obj: 0 list_failed: 0 check_failed: 0` | 0 字节；没有 `journal.txt.tmp` | `queued=0 in_flight=0 bytes=0` |
 
@@ -705,7 +706,7 @@ diff union.txt mckeys.txt      # 期望空（有 mp.txt 的配置把它也并进
 - 续跑从游标开始：第二、三轮根的第一次 LIST 用的就是快照里的 token（10773、21574）；`listed` 记的页（1290、1289）全部从起始 token 重列、结束 token 不变；续跑轮的第一份快照 `queued=1007 in_flight=0 bytes=22146`，正好是上一份快照的 1007 个目录行。
 - 没有目录在同一轮里被列两遍：每轮每个 `e…-b/` 目录最多一次 LIST，根的 token 序列连续不重复；第三轮根从 21574 列到 23996 共 347 页，正好是剩下的页。前一轮列过、后一轮又列的目录（第二轮 1013 个：1006 个是被杀时在途的，对象没查完，必须重列；7 个在根最后一条 `listed` 之后的页上，是快照之后、被杀之前列的，设计内重做），没有一个是快照之前已经做完的。
 - 完备性：三轮的 `_unknown/ok_objects.txt` 共 24011 行，去重 24000（重查 11 行），key 集合与桶的 24000 个 key 逐个相同；`check_failed.txt`、`list_failed.txt` 为空，没有 `corrupted_objects.txt`、`mp.txt`。
-- 100 万行快照：`discovered\x1fd00000001%2F` 到 `d01000000%2F`，1000000 行、24000000 字节，用它 `-resume-journal`，第一份快照 `queued=1000000 in_flight=0 bytes=24000000 took=78ms`（约 308 MB/s，含 fsync；从启动到这行日志 0.17 秒），写出的 `journal.txt` 与输入逐字节相同。按比例外推（**外推，不是实测**）：1000 万行（10 倍）约 240 MB、0.8 秒；1 亿行（100 倍）约 2.4 GB、8 秒。
+- 100 万行快照：`discovered\x1fd00000001%2F` 到 `d01000000%2F`，1000000 行、24000000 字节，用它 `-resume-journal`，第一份快照 `queued=1000000 in_flight=0 bytes=24000000 took=78ms`（约 308 MB/s，含文件的 fsync；从启动到这行日志 0.17 秒），写出的 `journal.txt` 与输入逐字节相同。按比例外推（**外推，不是实测**）：1000 万行（10 倍）约 240 MB、0.8 秒；1 亿行（100 倍）约 2.4 GB、8 秒。
 - 断言本身也验过：另建 5 个只改一行的变体（续跑无视游标、不认 `listed` 行、游标提前一页、游标跳到最后一条 `listed` 之后、丢掉 `discovered` 行），跑同一个脚本都有断言失败；丢 `discovered` 行的那次完备性断言报缺 1644 个对象。
 - 整机断电没有实跑，fsync 的顺序由单测钉住；私有存储没有参与，假 S3 只是替身——它的 token 是条目下标，页边界每轮相同，`listed` 行跳过子目录依赖这一点（§8.6），私有存储上成不成立没有验证。
 
@@ -863,7 +864,7 @@ listed\x1fc%2F\x1fT2\x1fT3
 
 每份快照把整个文件重写一遍。文件大小由没做完的目录数决定：按 10 个字符的目录名、每行 24 字节算，1 亿目录约 2.4 GB（目录名 30 个字符时约 4.4 GB；spec §7 的实测外推，1 亿的规模没有实测）。在「目录很多、每个目录里对象很少」的桶上，一页 LIST 列出 1000 个子目录而 worker 一次只消化一个目录，队列开始后不久就涨到接近全部的目录数，几乎每一份快照都是满的。
 
-写一份的时间：本机单测（`TestWriteJournalSnapshotWritesStraightFromTheQueue`）20 万行 4.8 MB 用 22–37 ms，约 130–215 MB/s，按此外推 1 亿行约 11–18 秒，再加上等 `fsync` 的时间；这段时间列举是停着的（检查不受影响）。100 万行的实测数字见 §7.5 末尾的实跑记录。默认 1 小时一次，占比很小。
+写一份的时间，两个来源的实测都已含文件的 fsync：本机单测（`TestWriteJournalSnapshotWritesStraightFromTheQueue`）20 万行 4.8 MB 用 22–37 ms，约 130–215 MB/s；真实二进制 100 万行 24 MB 用 78 ms，约 308 MB/s（§7.5 末尾的实跑记录）。按这两个速率外推（**外推，不是实测**），1 亿行约 2.4 GB 要 8–18 秒；这段时间列举是停着的（检查不受影响）。默认 1 小时一次，占比很小。
 
 写盘的总量等于快照份数乘以每份的大小，间隔是唯一的调节手段：1 亿目录扫 24 小时，间隔 3600 秒（默认）约 24 份、约 58 GB，被杀后最多重做 1 小时；间隔 600 秒约 144 份、约 350 GB，最多重做 10 分钟。
 
