@@ -32,7 +32,6 @@ func TestRunEndToEnd_smoke(t *testing.T) {
 		"\nscheme: " + envOr("S3_SCHEME", "http") +
 		"\nak: " + os.Getenv("S3_AK") +
 		"\nsk: " + os.Getenv("S3_SK") +
-		"\nlist_type: " + envOr("S3_LIST_TYPE", "2") +
 		"\nlist_api_version: " + envOr("S3_LIST_API_VERSION", "2") +
 		"\nlist_concurrency: 2\ncheck_concurrency: 2\nmax_keys: 1000\noutput_dir: " + dir +
 		"\nis_check: true\nis_success_log: false\nprogress_interval: 1000\n"
@@ -44,7 +43,7 @@ func TestRunEndToEnd_smoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	if err := run(cfg, os.Getenv("S3_BUCKET"), os.Getenv("S3_PREFIX"), "", "", "", "", "", &buf); err != nil {
+	if err := run(cfg, os.Getenv("S3_BUCKET"), os.Getenv("S3_PREFIX"), "", "", "", "", &buf); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -59,7 +58,6 @@ func TestRunCheckFileDispatch(t *testing.T) {
 		"scheme: http\n" +
 		"ak: test\n" +
 		"sk: test\n" +
-		"list_type: 2\n" +
 		"list_api_version: 2\n" +
 		"list_concurrency: 2\n" +
 		"check_concurrency: 2\n" +
@@ -81,7 +79,7 @@ func TestRunCheckFileDispatch(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	err = run(cfg, "mybucket", "", "", checkPath, "", "", "", &buf)
+	err = run(cfg, "mybucket", "", checkPath, "", "", "", &buf)
 	if err != nil {
 		t.Fatalf("run returned err: %v (want nil)", err)
 	}
@@ -145,7 +143,7 @@ func TestRunCheckFileEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	if err := run(cfg, "srcbucket", "", "", checkPath, "", "", "", &buf); err != nil {
+	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
 		t.Fatalf("run returned err: %v", err)
 	}
 
@@ -178,7 +176,7 @@ func TestRunCheckFileUnreadableInputFailsTheRun(t *testing.T) {
 	cfg := &Config{Endpoints: []string{"127.0.0.1:1"}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir, IsCheck: true,
 		CheckConcurrency: 1, ListConcurrency: 1}
 	var buf bytes.Buffer
-	err := run(cfg, "srcbucket", "", "", filepath.Join(dir, "no-such-file.txt"), "", "", "", &buf)
+	err := run(cfg, "srcbucket", "", filepath.Join(dir, "no-such-file.txt"), "", "", "", &buf)
 	if err == nil {
 		t.Fatal("run returned nil for an input file that does not exist, want an error")
 	}
@@ -209,7 +207,7 @@ func TestRunCheckFileInputReadErrorFailsTheRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	err := run(cfg, "srcbucket", "", "", checkPath, "", "", "", &buf)
+	err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf)
 	if err == nil || !strings.Contains(err.Error(), "line 2") {
 		t.Fatalf("run error = %v, want a read error naming line 2", err)
 	}
@@ -255,7 +253,7 @@ func TestRunCheckFileProgressLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	if err := run(cfg, "srcbucket", "", "", checkPath, "", "", "", &buf); err != nil {
+	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
 		t.Fatalf("run returned err: %v", err)
 	}
 	out := buf.String()

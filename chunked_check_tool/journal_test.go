@@ -362,7 +362,7 @@ func TestTrackerLateTerminalIgnored(t *testing.T) {
 // processed prefix reaches done.
 func TestListerJournalRegistersPages(t *testing.T) {
 	dir := t.TempDir()
-	cfg := &Config{OutputDir: dir, ListType: 2, IsCheck: true}
+	cfg := &Config{OutputDir: dir, IsCheck: true}
 	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
 	if err != nil {
 		t.Fatal(err)
@@ -422,7 +422,7 @@ func TestListerJournalRegistersPages(t *testing.T) {
 // terminal reports (no lister-side short-circuit).
 func TestListerJournalPipeKeyFlowsNormally(t *testing.T) {
 	dir := t.TempDir()
-	cfg := &Config{OutputDir: dir, ListType: 2, IsCheck: true}
+	cfg := &Config{OutputDir: dir, IsCheck: true}
 	out, _ := NewOutput(cfg, "test-bkt", FileInputNone)
 	defer out.Close()
 	l := NewLister(NewQueue(), out, NewStats(), cfg)
@@ -460,10 +460,10 @@ func TestListerJournalPipeKeyFlowsNormally(t *testing.T) {
 	}
 }
 
-// newJournaledLister returns a Mode 2 lister wired to a fresh tracker.
+// newJournaledLister returns a lister wired to a fresh tracker.
 func newJournaledLister(t *testing.T) (*Lister, *JournalTracker) {
 	t.Helper()
-	cfg := &Config{OutputDir: t.TempDir(), ListType: 2, IsCheck: true}
+	cfg := &Config{OutputDir: t.TempDir(), IsCheck: true}
 	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
 	if err != nil {
 		t.Fatal(err)
@@ -742,7 +742,7 @@ func TestCheckerJournalTerminalAfterHandle(t *testing.T) {
 // lister's local classification is the terminal event, so pages complete.
 func TestListerJournalListOnlyTerminals(t *testing.T) {
 	dir := t.TempDir()
-	cfg := &Config{OutputDir: dir, ListType: 2, IsCheck: false}
+	cfg := &Config{OutputDir: dir, IsCheck: false}
 	out, _ := NewOutput(cfg, "test-bkt", FileInputNone)
 	defer out.Close()
 	l := NewLister(NewQueue(), out, NewStats(), cfg)
@@ -784,42 +784,15 @@ func (c *perPrefixCountingS3) ListPage(ctx context.Context, prefix, startAfter, 
 	return c.scriptedS3.ListPage(ctx, prefix, startAfter, continuationToken, delim, maxKeys)
 }
 
-// TestJournalEnabledOnlyMode2S3List — the journal only exists for Mode 2
-// S3-listing runs: Mode 1 and file-input modes must not create journal.txt.
-func TestJournalEnabledOnlyMode2S3List(t *testing.T) {
-	runWithCfg := func(t *testing.T, cfgYAML string, args string) string {
-		t.Helper()
-		dir := t.TempDir()
-		cfgPath := filepath.Join(dir, "cfg.yaml")
-		if err := os.WriteFile(cfgPath, []byte(cfgYAML+"max_keys: 1000\noutput_dir: "+dir+"\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		cfg, err := LoadConfig(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var buf bytes.Buffer
-		// args carries the mode-specific flag payload; unused here for Mode 1.
-		_ = args
-		// The endpoint refuses connections, so the listing fails fast and
-		// the run returns on its own.
-		_ = run(cfg, "mybucket", "", "", "", "", "", "", &buf)
-		return cfg.OutputDir
-	}
-
-	base := "endpoints:\n  - 127.0.0.1:1\nscheme: http\nak: test\nsk: test\n" +
-		"list_concurrency: 2\ncheck_concurrency: 2\nis_check: true\nprogress_interval: 1000\n"
-
-	outDir := runWithCfg(t, base+"list_type: 1\n", "")
-	if _, err := os.Stat(filepath.Join(outDir, "journal.txt")); !os.IsNotExist(err) {
-		t.Errorf("Mode 1 created journal.txt (err=%v), want none", err)
-	}
-
-	// -check-file: file input, no journal even though list_type=2.
+// TestJournalNotCreatedForFileInput — the journal records the progress of
+// an S3 listing; the file-input modes read no listing, so they must not
+// create journal.txt.
+func TestJournalNotCreatedForFileInput(t *testing.T) {
+	// -check-file: file input, no journal.
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "cfg.yaml")
 	cfgContent := "endpoints:\n  - 127.0.0.1:1\nscheme: http\nak: test\nsk: test\nmax_keys: 1000\n" +
-		"list_type: 2\nlist_concurrency: 2\ncheck_concurrency: 2\noutput_dir: " + dir + "\n" +
+		"list_concurrency: 2\ncheck_concurrency: 2\noutput_dir: " + dir + "\n" +
 		"is_check: true\nprogress_interval: 1000\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
 		t.Fatal(err)
@@ -833,7 +806,7 @@ func TestJournalEnabledOnlyMode2S3List(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	if err := run(cfg, "mybucket", "", "", checkPath, "", "", "", &buf); err != nil {
+	if err := run(cfg, "mybucket", "", checkPath, "", "", "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(cfg.OutputDir, "journal.txt")); !os.IsNotExist(err) {
@@ -891,12 +864,11 @@ func TestRunJournalZeroIntervalUsesDefault(t *testing.T) {
 		Scheme:    "http",
 		AK:        "test",
 		SK:        "test",
-		ListType:  2,
 		OutputDir: dir,
 		IsCheck:   true,
 	}
 	var buf bytes.Buffer
-	if err := run(cfg, "mybucket", "", "", "", "", "", "", &buf); err != nil {
+	if err := run(cfg, "mybucket", "", "", "", "", "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "journal.txt")); err != nil {

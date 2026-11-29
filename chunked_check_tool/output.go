@@ -736,7 +736,7 @@ func orDash(s string) string {
 // WriteListFailed records a failed listing of `prefix` starting from
 // `continuationToken`. Token is the cursor of the FAILED page (i.e. the `next`
 // returned by the previous successful page) — empty when the first page failed
-// or when the caller has no resumption cursor (Mode 1 root pagination, legacy
+// or when the caller has no resumption cursor (legacy
 // callers). Line format `prefix\x1ftoken` with both fields QueryEscape'd;
 // when token=="" the line is just the escaped prefix, when prefix=="" too
 // the line is empty (the -resume-list root-prefix entry). -resume-list

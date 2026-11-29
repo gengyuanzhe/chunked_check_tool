@@ -26,10 +26,9 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_tool-linux-arm64 .
 ```bash
 ./chunked_check_tool -c config.yaml -bkt mybucket
 ./chunked_check_tool -c config.yaml -bkt mybucket -prefix data/2026/
-./chunked_check_tool -c config.yaml -bkt mybucket -prefix data/2026/ -nextmarker data/2026/file_005
 ./chunked_check_tool -c config.yaml -bkt mybucket -check-file retry.txt   # 重查失败对象（check_failed/mp_check_failed/mismatch 的统一重试入口）
 ./chunked_check_tool -c config.yaml -bkt mybucket -backup-file list.txt  # 损坏对象备份，不校验直接中转（见 ## backup-file 模式）
-./chunked_check_tool -c config.yaml -bkt mybucket -resume-list <list_failed.txt>  # 从上次列举失败的断点续跑（仅 Mode 2）
+./chunked_check_tool -c config.yaml -bkt mybucket -resume-list <list_failed.txt>  # 从上次列举失败的断点续跑
 ```
 
 
@@ -40,10 +39,9 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_tool-linux-arm64 .
 | `-c` | 是 | 配置文件路径                                                       |
 | `-bkt` | 是 | 桶名                                                               |
 | `-prefix` | 否 | 列举前缀，默认空（整个桶）                                         |
-| `-nextmarker` | 否 | start-after key，跳过该 key 之前的对象；**仅 list_type 为1时生效** |
 | `-check-file` | 否 | 重查文件路径；mixed 格式（`bkt\x1fkey` 普通行 / `bkt\x1fkey\x1fpartcnt\x1foff...` 多段行），即 check_failed.txt + mp_check_failed.txt + mismatch.txt 的统一重试载体；需 `is_check=true`（见 `## check-file 模式`） |
 | `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 判型 + 中转 + ETag 终验，**不探测损坏**；需配置 `backup_bucket`（见 `## backup-file 模式`） |
-| `-resume-list` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥，仅 `list_type=2` 生效。每行格式 `prefix\x1ftoken`（第一页失败时为单字段 `prefix`），工具按 `(prefix, token)` 重新 seed 进 BFS 队列，从失败页的 continuation token 续页，避免重复枚举已成功的前几页 |
+| `-resume-list` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1ftoken`（第一页失败时为单字段 `prefix`），工具按 `(prefix, token)` 重新 seed 进 BFS 队列，从失败页的 continuation token 续页，避免重复枚举已成功的前几页 |
 
 > **行分隔符**：工具内所有 `bkt|key|partcnt|off...` 形式的行格式都改用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。Server 字段（key/prefix/token）写入文件时按 `url.QueryEscape` 转义，读取侧 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。owner 非空时为 `[a-z0-9]+`，不编不解。
 
@@ -58,7 +56,6 @@ endpoints:
 scheme: http                        # http 或 https（后者忽略证书校验）
 ak: <access-key>
 sk: <secret-key>
-list_type: 2                        # 1=子目录+平铺 nextmarker, 2=递归 BFS delimiter
 list_api_version: 1                 # 1=ListObjects V1 (marker 分页, 默认), 2=ListObjectsV2 (continuation token)
 list_concurrency: 8                 # 列举并发度
 check_concurrency: 16               # 检查并发度
@@ -76,7 +73,7 @@ node_isolate_threshold: 3           # 节点隔离阈值（累积节点故障数
 node_recover_probe_interval: 60     # 隔离节点恢复探测间隔秒数（连续 2 次健康恢复；0=禁用）
 dial_timeout: 10                    # 单次 TCP 建连超时秒数（黑洞 IP 默认 10s 兜底；0=Go 默认无超时）
 response_header_timeout: 0           # 等服务端响应头超时秒数（0=Go 默认无超时，不兜底）
-journal_checkpoint_interval_sec: 3600 # journal 快照间隔秒数（list_type=2 扫描每隔这么久把所有未完成的目录整体重写一遍 journal.txt 并 fsync；默认 3600，即 1 小时，负值报错；间隔越小被杀后重做越少、写盘越多）
+journal_checkpoint_interval_sec: 3600 # journal 快照间隔秒数（扫描每隔这么久把所有未完成的目录整体重写一遍 journal.txt 并 fsync；默认 3600，即 1 小时，负值报错；间隔越小被杀后重做越少、写盘越多）
 progress_interval: 5000             # 进度记录间隔
 obj_ch_capacity: 0                  # lister→checker channel 容量；0=max(check_concurrency*4, 2000)
 output_ch_capacity: 0               # output writer channel 容量；0=1024
@@ -88,7 +85,6 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | `endpoints` | 必填 | S3 节点 ip:port 列表，至少 1 个 |
 | `scheme` | `http` | `https` 时跳过 TLS 证书校验 |
 | `ak` / `sk` | 必填 | 访问凭证（SigV4 静态凭证） |
-| `list_type` | `2` | 1=子目录+平铺 nextmarker, 2=递归 BFS delimiter |
 | `list_api_version` | `1` | 1=ListObjects V1（marker 分页），2=ListObjectsV2（continuation token） |
 | `list_concurrency` | `8` | 列举 worker 数 |
 | `check_concurrency` | `16` | 校验 worker 数 |
@@ -108,7 +104,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | `node_recover_probe_interval` | `60` | 隔离节点恢复探测间隔（秒）：后台每轮 HEAD bucket，连续 2 次健康应答 → 恢复进轮询池并清零故障计数；`0` 禁用恢复（隔离进程内永久） |
 | `dial_timeout` | `10` | 单次 TCP 建连超时（秒）：建连阶段（SYN→SYN-ACK→ACK）上限。黑洞 IP（不路由、不回 RST）场景 OS 默认 SYN 重试要 ~75s（macOS）/ ~127s（Linux），默认 10s 兜底；`0` = Go net/http 默认（无超时，走 OS 默认）。负值启动报错。只控制建连阶段，不影响已建立连接上的请求/响应传输 |
 | `response_header_timeout` | `0` | 等服务端响应头超时（秒）：请求发出后等 HTTP 响应头（status line + headers）的上限，不含响应体传输。服务端 accept 了 TCP 但进程挂死不响应时，这是唯一能检测的兜底。默认 `0` 不兜底（Go net/http 默认 = 无超时，永远等），用户遇到挂死服务端时显式配。负值启动报错 |
-| `journal_checkpoint_interval_sec` | `3600` | journal 快照间隔（秒）：`list_type=2` 扫描每隔该值把扫描进度写一次 `journal.txt`，被 kill -9 后最多重做一个间隔的进度。`journal.txt` 是覆盖式快照，只有还没做完的目录；每份快照把所有未完成的目录整体重写一遍并 fsync。间隔越小重做越少、写盘越多；负值启动报错 |
+| `journal_checkpoint_interval_sec` | `3600` | journal 快照间隔（秒）：扫描每隔该值把扫描进度写一次 `journal.txt`，被 kill -9 后最多重做一个间隔的进度。`journal.txt` 是覆盖式快照，只有还没做完的目录；每份快照把所有未完成的目录整体重写一遍并 fsync。间隔越小重做越少、写盘越多；负值启动报错 |
 | `progress_interval` | `5000` | stdout 进度打印阈值（约） |
 | `obj_ch_capacity` | `max(check_concurrency*4, 2000)` | lister→checker channel 容量；0 走默认 |
 | `output_ch_capacity` | `1024` | output writer channel 容量（每个结果/处理文件一个 channel）；0 走默认 |
@@ -281,7 +277,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 
 | 文件 | 触发场景 | 是否可自动补跑 | 补跑方式 |
 |---|---|---|---|
-| `list_failed.txt` | S3 LIST 调用失败（节点故障/5xx/超时） | 是 | `-resume-list <list_failed.txt>`（Mode 2 BFS，从失败页 token 续页） |
+| `list_failed.txt` | S3 LIST 调用失败（节点故障/5xx/超时） | 是 | `-resume-list <list_failed.txt>`（从失败页 token 续页） |
 | `parse_failed.txt` | 输入文件解析失败（坏行/bkt 不匹配/whitespace-only 行/无效 %XX 转义） | 否 | 人工修输入文件后重跑 |
 | `check_failed.txt` | 普通对象 RangeGet 失败（状态未知） | 是 | `-check-file check_failed.txt` 重查；确认损坏后再 `-backup-file` |
 | `mp_check_failed.txt` | 多段对象分段 RangeGet 失败（状态未知） | 是 | `-check-file mp_check_failed.txt` 重查 |
@@ -290,7 +286,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 | `list_parse_failed.txt` | mode=offset 多段 ETag 解析失败（服务端未返回 `internal-list-mp-offset` 或 ETag 格式不合法） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file`（直喂 `-check-file` 只会落到 `mp.txt`：HEAD 不带分段边界，不会真正检查） |
 | `mp.txt` | 未验证多段（mode=0、`-check-file` 时普通行 HEAD 判多段的漂移对象） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file` |
 
-`list_failed.txt` 行格式 `prefix\x1ftoken`：token 是失败页的 continuationToken（V1 是上一页最后一个 key，V2 是服务端返回的不透明 token）。第一页就失败时 token 为空，整行就是单字段 `prefix`。补跑时 `-resume-list` 读这些行，把 `(prefix, token)` 作为初始状态 seed 进 BFS 队列，`processPrefix` 从该 token 续页，避免重复枚举已成功的前几页。**仅 Mode 2 支持**——Mode 1 的根/子前缀游标语义不可区分，其列举失败重试 = 原命令重跑（幂等，跨轮并集吸收重复）。
+`list_failed.txt` 行格式 `prefix\x1ftoken`：token 是失败页的 continuationToken（V1 是上一页最后一个 key，V2 是服务端返回的不透明 token）。第一页就失败时 token 为空，整行就是单字段 `prefix`。补跑时 `-resume-list` 读这些行，把 `(prefix, token)` 作为初始状态 seed 进 BFS 队列，`processPrefix` 从该 token 续页，避免重复枚举已成功的前几页。
 
 ### 停止与断点续传
 
@@ -298,9 +294,8 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 
 被杀之后按运行模式续跑：
 
-- `list_type=2` 扫描：`-resume-journal <被杀那一轮的目录>/journal.txt`，最多重做一个快照间隔的进度（默认 1 小时，见 `journal_checkpoint_interval_sec`）。`journal.txt` 是覆盖式快照，只有还没做完的目录，每次快照整体重写并 fsync（整机断电也能续跑）。续跑要用和被杀那一轮相同的 `max_keys` 和 `list_api_version`：不同的话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）
+- S3 扫描：`-resume-journal <被杀那一轮的目录>/journal.txt`，最多重做一个快照间隔的进度（默认 1 小时，见 `journal_checkpoint_interval_sec`）。`journal.txt` 是覆盖式快照，只有还没做完的目录，每次快照整体重写并 fsync（整机断电也能续跑）。续跑要用和被杀那一轮相同的 `max_keys` 和 `list_api_version`：不同的话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）
 - `-check-file` / `-backup-file`：重跑原输入文件，或用结果文件求差集只跑没有定论的对象（见上文「kill -9 后的续跑」）
-- `list_type=1`：只能用相同参数重跑全量扫描（探测幂等、输出 append-only 并集语义容忍重复）
 
 **跨轮合并**：`output_dir_timestamp` 默认 true，每轮（含每轮补跑）独立目录；逻辑结果 = 跨目录并集，收敛判据 = 最新一轮失败文件为空。最终备份输入：
 

@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// journal.go — kill -9 resumable scan progress for Mode 2: the progress
+// journal.go — kill -9 resumable scan progress of an S3 listing: the progress
 // table, the file format and the snapshot loop.
 //
 // journal.txt is a full snapshot of what is not finished yet: every

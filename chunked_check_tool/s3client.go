@@ -52,8 +52,8 @@ func trimETagQuotes(s string) string {
 // S3API is the S3 surface area the checker depends on.
 //
 // ListPage performs a single LIST request (V2). It accepts both a
-// start-after key (for the manual -nextmarker resumption point used in
-// Mode 1 root pagination) and a continuationToken (for token-based
+// start-after key (for a first page that starts after a given key) and a
+// continuationToken (for token-based
 // pagination of subsequent pages). The returned string is the
 // NextContinuationToken to feed into the next call's continuationToken
 // parameter; it is "" when the response was not truncated (final page).

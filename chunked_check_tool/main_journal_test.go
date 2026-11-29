@@ -16,7 +16,7 @@ import (
 	"testing"
 )
 
-// fakeListS3 is an httptest S3 server for Mode 2 runs through run(). A GET on
+// fakeListS3 is an httptest S3 server for S3-listing runs through run(). A GET on
 // the bucket path is a LIST (V2, delimiter "/"); anything under it is an
 // object GET. The SDK adds a query string to every request, so LIST is told
 // apart by the path, never by the presence of query parameters.
@@ -68,10 +68,10 @@ func pageXML(objs map[string]string, prefixes ...string) string {
 
 func host(f *fakeListS3) string { return strings.TrimPrefix(f.URL, "http://") }
 
-func mode2Config(f *fakeListS3, dir string) *Config {
+func listingConfig(f *fakeListS3, dir string) *Config {
 	return &Config{
 		Endpoints: []string{host(f)}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir,
-		ListType: 2, ListAPIVersion: 2, ListConcurrency: 2, CheckConcurrency: 2, MaxKeys: 1000,
+		ListAPIVersion: 2, ListConcurrency: 2, CheckConcurrency: 2, MaxKeys: 1000,
 		IsCheck: true, IsSuccessLog: true, MultipartCheckMode: MultipartCheckModeOff,
 		ProgressInterval: 1000,
 	}
@@ -88,7 +88,7 @@ func TestRunMode2CompletedScanLeavesAnEmptyJournal(t *testing.T) {
 	f.objs["top"], f.objs["a/x"] = "top body", "x body"
 	dir := t.TempDir()
 	var buf bytes.Buffer
-	if err := run(mode2Config(f, dir), "srcbucket", "", "", "", "", "", "", &buf); err != nil {
+	if err := run(listingConfig(f, dir), "srcbucket", "", "", "", "", "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "journal.txt")); err != nil || len(data) != 0 {
@@ -119,7 +119,7 @@ func TestRunResumeJournalBadFileScansNothingAndKeepsTheFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	err := run(mode2Config(f, dir), "srcbucket", "", "", "", "", "", journal, &buf)
+	err := run(listingConfig(f, dir), "srcbucket", "", "", "", "", journal, &buf)
 	if err == nil || !strings.Contains(err.Error(), "line 2") {
 		t.Errorf("run error = %v, want one naming line 2", err)
 	}
@@ -158,7 +158,7 @@ func TestRunResumeJournalListsOnlyWhatTheSnapshotSays(t *testing.T) {
 	dir := t.TempDir()
 	journal := writeJournal(t, "discovered\x1fa%2F\ndiscovered\x1fb%2Fsub%2F\ncursor\x1fb%2F\x1fB1\nlisted\x1fb%2F\x1fB1\x1f\n")
 	var buf bytes.Buffer
-	if err := run(mode2Config(f, dir), "srcbucket", "", "", "", "", "", journal, &buf); err != nil {
+	if err := run(listingConfig(f, dir), "srcbucket", "", "", "", "", journal, &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "_unknown", "ok_objects.txt")); err != nil ||

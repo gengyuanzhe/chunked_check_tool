@@ -23,7 +23,7 @@ func TestListerMode2BFSPrefixes(t *testing.T) {
 		},
 	}
 	dir := t.TempDir()
-	cfg := &Config{OutputDir: dir, ListType: 2, ListConcurrency: 2, CheckConcurrency: 2, IsCheck: true}
+	cfg := &Config{OutputDir: dir, ListConcurrency: 2, CheckConcurrency: 2, IsCheck: true}
 	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
 	if err != nil {
 		t.Fatalf("NewOutput: %v", err)
@@ -83,7 +83,7 @@ func TestListerMode2CommonPrefixesOnlyPage(t *testing.T) {
 		},
 	}
 	dir := t.TempDir()
-	cfg := &Config{OutputDir: dir, ListType: 2, ListConcurrency: 1, CheckConcurrency: 1, IsCheck: true}
+	cfg := &Config{OutputDir: dir, ListConcurrency: 1, CheckConcurrency: 1, IsCheck: true}
 	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
 	if err != nil {
 		t.Fatalf("NewOutput: %v", err)
@@ -226,7 +226,7 @@ func TestListerShortResponseWarns(t *testing.T) {
 		},
 	}
 	dir := t.TempDir()
-	cfg := &Config{OutputDir: dir, ListType: 2, ListConcurrency: 2, CheckConcurrency: 2, IsCheck: true, MaxKeys: 1000}
+	cfg := &Config{OutputDir: dir, ListConcurrency: 2, CheckConcurrency: 2, IsCheck: true, MaxKeys: 1000}
 	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
 	if err != nil {
 		t.Fatalf("NewOutput: %v", err)
@@ -282,7 +282,7 @@ func TestListerShortResponseDisabledWhenUnconfigured(t *testing.T) {
 		},
 	}
 	dir := t.TempDir()
-	cfg := &Config{OutputDir: dir, ListType: 2, ListConcurrency: 2, CheckConcurrency: 2, IsCheck: true}
+	cfg := &Config{OutputDir: dir, ListConcurrency: 2, CheckConcurrency: 2, IsCheck: true}
 	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
 	if err != nil {
 		t.Fatalf("NewOutput: %v", err)
@@ -326,7 +326,7 @@ func TestListerPassesConfiguredMaxKeys(t *testing.T) {
 		},
 	}
 	dir := t.TempDir()
-	cfg := &Config{OutputDir: dir, ListType: 1, ListConcurrency: 2, CheckConcurrency: 2, IsCheck: true, MaxKeys: 500}
+	cfg := &Config{OutputDir: dir, ListConcurrency: 2, CheckConcurrency: 2, IsCheck: true, MaxKeys: 500}
 	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
 	if err != nil {
 		t.Fatalf("NewOutput: %v", err)
@@ -377,7 +377,7 @@ func TestListerSlashSuffixKeyFlowsAsObject(t *testing.T) {
 		},
 	}
 	dir := t.TempDir()
-	cfg := &Config{OutputDir: dir, ListType: 2, ListConcurrency: 1, CheckConcurrency: 1, IsCheck: true}
+	cfg := &Config{OutputDir: dir, ListConcurrency: 1, CheckConcurrency: 1, IsCheck: true}
 	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
 	if err != nil {
 		t.Fatalf("NewOutput: %v", err)
@@ -444,7 +444,7 @@ func TestListerSlashSuffixKeyFlowsAsObject_ListOnly(t *testing.T) {
 		},
 	}
 	dir := t.TempDir()
-	cfg := &Config{OutputDir: dir, ListType: 2, ListConcurrency: 1, CheckConcurrency: 1, IsCheck: false}
+	cfg := &Config{OutputDir: dir, ListConcurrency: 1, CheckConcurrency: 1, IsCheck: false}
 	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
 	if err != nil {
 		t.Fatalf("NewOutput: %v", err)

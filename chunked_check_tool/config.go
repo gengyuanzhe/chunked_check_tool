@@ -32,7 +32,6 @@ type Config struct {
 	Scheme             string   `yaml:"scheme"`
 	AK                 string   `yaml:"ak"`
 	SK                 string   `yaml:"sk"`
-	ListType           int      `yaml:"list_type"`
 	ListAPIVersion     int      `yaml:"list_api_version"`
 	ListConcurrency    int      `yaml:"list_concurrency"`
 	CheckConcurrency   int      `yaml:"check_concurrency"`
@@ -92,7 +91,7 @@ type Config struct {
 	// negative rejected.
 	LatencyWindowSec int `yaml:"latency_window_sec"`
 	// JournalCheckpointIntervalSec is the time between two journal
-	// checkpoints in list_type=2 scans: a kill -9 loses at most one interval
+	// checkpoints in S3-listing scans: a kill -9 loses at most one interval
 	// of scan progress. Default 3600 (1 hour); 0 (absent) = default,
 	// negative rejected.
 	JournalCheckpointIntervalSec int64 `yaml:"journal_checkpoint_interval_sec"`
@@ -149,9 +148,6 @@ func LoadConfig(path string) (*Config, error) {
 	// values are rejected below.
 	if cfg.WholeObjectProbeThreshold == 0 {
 		cfg.WholeObjectProbeThreshold = 1024
-	}
-	if cfg.ListType == 0 {
-		cfg.ListType = 2
 	}
 	if cfg.ListAPIVersion == 0 {
 		cfg.ListAPIVersion = 1

@@ -108,8 +108,8 @@ type Checker struct {
 	out    *Output
 	stats  *Stats
 	cfg    *Config
-	// journal tracks scan progress for kill -9 resume (Mode 2 S3 listing
-	// only; nil = off).
+	// journal tracks scan progress for kill -9 resume (S3 listing only;
+	// nil = off).
 	journal *JournalTracker
 }
 

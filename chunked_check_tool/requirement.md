@@ -7,7 +7,7 @@
 
 现在我需要编写一个go语言的工具，能够并发地列举+检查对象，把结果分类输出到不同文件里。
 
-- 输入: 命令参数 `-c <config.yaml> -bkt <bucket> [-prefix <p>] [-nextmarker <key>]`（并发度从配置文件读，不再是命令行参数）
+- 输入: 命令参数 `-c <config.yaml> -bkt <bucket> [-prefix <p>]`（并发度从配置文件读，不再是命令行参数）
 - 输出: 把损坏的普通对象、多段对象、列举失败、校验失败分别写入到不同文件中；可选地记录正常对象；统计信息（计时+计数）随进度行 + `=== summary ===` 写入 `run.log` 末尾
 
 **校验逻辑：**
@@ -32,10 +32,9 @@
 
 **列举模式**
 
-提供两种列举方式，但都需要保证列举的并发上限。
+一种列举方式，需要保证列举的并发上限。
 
-1. **Mode 1（子目录 + 平铺 nextmarker）**：先用 delimiter 列举根 prefix 拿子目录（`CommonPrefixes`），子目录塞进队列；根下直接对象由主线程的分页循环处理。每个 list worker 从队列取一个子目录 prefix，**不带** delimiter 翻页列出该子目录下所有对象。`-nextmarker` 作为根列举的 start-after 参数（断点续跑）。
-2. **Mode 2（递归 BFS delimiter）**：队列预置根 prefix。每个 list worker 取一个 prefix，带 delimiter 列举：对象发到 objCh，新 `CommonPrefixes` 回队列。用 atomic 计数器跟踪待处理任务，归零时关闭 objCh。`-nextmarker` 在此模式被忽略。
+**递归 BFS delimiter**：队列预置根 prefix。每个 list worker 取一个 prefix，带 delimiter 列举：对象发到 objCh，新 `CommonPrefixes` 回队列。用 atomic 计数器跟踪待处理任务，归零时关闭 objCh。
 
 列举出的结果放到 objCh（有界 channel）里，再用另外一组并发线程来进行校验。背压链：输出 channel 满 → writer 阻塞 → checker 阻塞 → objCh 满 → list worker 阻塞 → 整体自调节。
 
@@ -48,7 +47,6 @@ endpoints:              # ip:port 列表，至少 1 个
 scheme: http            # http 或 https（https 时忽略证书校验）；默认 http
 ak: <access-key>
 sk: <secret-key>
-list_type: 2            # 1=子目录+平铺 nextmarker, 2=递归 BFS delimiter
 list_concurrency: 8     # 列举并发度
 check_concurrency: 16   # 校验并发度
 output_dir: ./out       # 默认当前目录
@@ -98,5 +96,5 @@ progress_interval: 5000  # 进度打印阈值（约，性能优先）
 4. **进度打印**：stdout 每处理约 `progress_interval` 个对象打印一行，不要过多但得有。打印节奏不要求精确到 `progress_interval`，大约在这个数字就好，**以性能优先**（每 worker 本地计数器，避免 per-obj atomic 开销）。
 5. **S3 客户端**：用 `github.com/minio/minio-go/v7`（MinIO SDK v7，非 AWS SDK）。配置文件里指定 `scheme`（http/https，https 时 `InsecureSkipVerify=true` 忽略证书）。
 6. **性能优先但保持可读性**：关注长连接复用（minio-go 自带连接池，不要自建）、文件写入性能（`bufio.Writer` 包裹）、合理的 channel 容量、避免每对象分配。但**不要为了性能把代码变得过于复杂**——如果要写一段很复杂难读的代码（如手写内存池、unsafe、复杂 lock-free 结构），**需要提前向我请求确认**，不要直接写。可读性 > 微优化。
-7. **启动配置打印 + run.log**：进程启动后把所有配置项（ak/sk 屏蔽为 `***`）和 CLI 参数（bucket/prefix/nextmarker）打印到 stdout；同时 stdout 与 stderr 都 tee 到 `<output_dir>/run.log`（append 模式，支持断点续跑）。进度行、节点故障告警、最终 summary 都进 run.log，方便事后排查。
+7. **启动配置打印 + run.log**：进程启动后把所有配置项（ak/sk 屏蔽为 `***`）和 CLI 参数（bucket/prefix）打印到 stdout；同时 stdout 与 stderr 都 tee 到 `<output_dir>/run.log`（append 模式，支持断点续跑）。进度行、节点故障告警、最终 summary 都进 run.log，方便事后排查。
 8. **结果文件行格式**：所有结果/处理文件统一用 `\x1f`（ASCII Unit Separator）作字段分隔，server 字段（key/prefix/token）`url.QueryEscape` 转义。per-owner 结果文件（`corrupted_objects.txt`/`mp.txt`/`corrupted_mp.txt`/`ok_mp.txt`/`ok_objects.txt`）每行 `bucket\x1f<escaped-key>`（bucket 来自 CLI 不转义）；处理文件（`list_failed`/`check_failed`/`mp_check_failed` 的 .txt）同样用 `\x1f` 分隔，只存 key/prefix；.log 已含 `bucket` 字段。`corrupted_mp.txt` 在 mode=1/文件输入模式带真实 offsets（`bkt\x1fkey\x1fpartcnt\x1foff0\x1f...`）。

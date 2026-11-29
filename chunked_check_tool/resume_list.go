@@ -16,7 +16,7 @@ type resumeEntry struct {
 }
 
 // parseResumeListLine parses one line of list_failed.txt written by a prior
-// Mode 2 run. Format:
+// run. Format:
 //   - `` (empty line) — root prefix failed on its first page, no token
 //   - `prefix` (single field) — a non-root prefix failed on its first page
 //   - `prefix\x1ftoken` — a later page failed; token is the cursor to resume from

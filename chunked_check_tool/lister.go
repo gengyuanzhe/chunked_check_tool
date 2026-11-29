@@ -7,16 +7,10 @@ import (
 	"sync/atomic"
 )
 
-// Lister enumerates S3 objects under a set of prefixes. It supports two
-// modes selected by cfg.ListType:
-//
-//   - Mode 1 (flat): each queued prefix is listed without a delimiter, so
-//     every object key under it is returned in full (BFS collapses to a
-//     single level — sub-prefixes are NOT enqueued because delim()=false
-//     means the S3 ListPage returns no CommonPrefixes).
-//   - Mode 2 (BFS): each queued prefix is listed WITH a delimiter, so
-//     immediate object keys are returned and sub-prefixes are enqueued for
-//     later processing by any worker.
+// Lister enumerates S3 objects under a set of prefixes, breadth-first: each
+// queued prefix is listed WITH the "/" delimiter, so the immediate object
+// keys are returned and the sub-prefixes are enqueued for later processing
+// by any worker.
 //
 // Termination: inflight counts prefixes that have been pushed onto the
 // queue but not yet fully processed (Seed/Add in processPrefix balance the
@@ -34,8 +28,8 @@ type Lister struct {
 	stats    *Stats
 	cfg      *Config
 	inflight atomic.Int64
-	// journal tracks scan progress for kill -9 resume (Mode 2 S3 listing
-	// only; nil = off, every bookkeeping call is guarded by a nil check).
+	// journal tracks scan progress for kill -9 resume (S3 listing only;
+	// nil = off, every bookkeeping call is guarded by a nil check).
 	journal *JournalTracker
 	// listedPages holds the pages the killed run had listed without finishing
 	// their objects, keyed by prefix, start token and end token
@@ -158,12 +152,12 @@ func (l *Lister) recordListFailure(prefix, token string, err error) {
 }
 
 // processPrefix lists all pages under prefix, sending objects to objCh
-// (when IsCheck) or classifying them locally (when list-only). In Mode 2
-// (delim=true) it also enqueues discovered sub-prefixes, bumping inflight
-// for each so they are accounted for in the termination counter.
+// (when IsCheck) or classifying them locally (when list-only). It also
+// enqueues discovered sub-prefixes, bumping inflight for each so they are
+// accounted for in the termination counter.
 //
 // Counting rule: the lister bumps listed counters (IncrListedMp /
-// IncrListedObject) exactly once per S3-listed object in both modes —
+// IncrListedObject) exactly once per S3-listed object —
 // in check mode the bump happens before pushing the VerifyTask to objCh
 // (moved from Checker.Handle in Task 2), in list-only mode the bump is
 // the only effect since no check is performed.
@@ -175,7 +169,7 @@ func (l *Lister) recordListFailure(prefix, token string, err error) {
 func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyTask, s3 S3API, onObject func()) {
 	continuationToken := initialToken
 	for {
-		objs, prefixes, next, err := s3.ListPage(context.Background(), prefix, "", continuationToken, l.delim(), int(l.cfg.MaxKeys))
+		objs, prefixes, next, err := s3.ListPage(context.Background(), prefix, "", continuationToken, true, int(l.cfg.MaxKeys))
 		if err != nil {
 			l.recordListFailure(prefix, continuationToken, err)
 			return
@@ -222,7 +216,7 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 		//     have reported, so the resume token never crosses a page whose
 		//     results may not be on disk yet.
 		//  3. Only then are the objects pushed.
-		if l.cfg.ListType == 2 && !listed {
+		if !listed {
 			for _, p := range prefixes {
 				l.inflight.Add(1)
 				l.queue.Push(p)
@@ -281,20 +275,12 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 	}
 }
 
-// delim reports whether ListPage should be called with the "/" delimiter.
-// Mode 1 (flat): false — every key under the prefix is returned in full.
-// Mode 2 (BFS): true — CommonPrefixes are returned and enqueued.
-func (l *Lister) delim() bool {
-	return l.cfg.ListType == 2
-}
-
 // checkShortResponse warns when a truncated page returned fewer entries
 // (objects + common prefixes) than the requested max_keys — a contradictory
 // state that usually precedes a server pagination quirk. maxKeys <= 0
 // (config constructed without LoadConfig, e.g. tests) disables the check:
 // without knowing the requested page size, "fewer than requested" is
-// undecidable. Shared by the lister, the walker, and Mode 1's root loop —
-// every ListPage call site.
+// undecidable. Called at the lister's ListPage call site.
 func checkShortResponse(out *Output, prefix, token string, entries int, truncated bool, maxKeys int32) {
 	if maxKeys <= 0 || !truncated || entries >= int(maxKeys) {
 		return

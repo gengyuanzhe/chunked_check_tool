@@ -20,7 +20,7 @@ func writeJournal(t *testing.T, content string) string {
 
 func TestSeedFromJournalSeedsRowsInFileOrder(t *testing.T) {
 	journal := writeJournal(t, "discovered\x1fa%2F\ncursor\x1fb%2F\x1fT\nlisted\x1fb%2F\x1fT\x1fU\n")
-	l := NewLister(NewQueue(), nil, NewStats(), &Config{ListType: 2, IsCheck: true})
+	l := NewLister(NewQueue(), nil, NewStats(), &Config{IsCheck: true})
 	seeded, err := seedFromJournal(journal, l)
 	if err != nil || !seeded {
 		t.Fatalf("seedFromJournal = (%v, %v), want (true, nil)", seeded, err)
@@ -54,7 +54,7 @@ func TestSeedFromJournalRejectsUnusableFiles(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			l := NewLister(NewQueue(), nil, NewStats(), &Config{ListType: 2, IsCheck: true})
+			l := NewLister(NewQueue(), nil, NewStats(), &Config{IsCheck: true})
 			_, err := seedFromJournal(writeJournal(t, c.content), l)
 			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
 				t.Errorf("error = %v, want one containing %q", err, c.wantErr)
@@ -62,7 +62,7 @@ func TestSeedFromJournalRejectsUnusableFiles(t *testing.T) {
 		})
 	}
 	t.Run("missing file", func(t *testing.T) {
-		l := NewLister(NewQueue(), nil, NewStats(), &Config{ListType: 2, IsCheck: true})
+		l := NewLister(NewQueue(), nil, NewStats(), &Config{IsCheck: true})
 		_, err := seedFromJournal(filepath.Join(t.TempDir(), "nope.txt"), l)
 		if err == nil || !strings.Contains(err.Error(), "journal") {
 			t.Errorf("error = %v, want one that names the journal", err)
@@ -89,7 +89,7 @@ func TestJournalResumeRoundTrip(t *testing.T) {
 	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "listed\x1froot%2F\x1ftok2\x1ftok3\n") {
 		t.Errorf("the listed row does not carry the page's end token: %q (err=%v)", data, err)
 	}
-	l2 := NewLister(NewQueue(), nil, NewStats(), &Config{ListType: 2, IsCheck: true})
+	l2 := NewLister(NewQueue(), nil, NewStats(), &Config{IsCheck: true})
 	if seeded, err := seedFromJournal(path, l2); err != nil || !seeded {
 		t.Fatalf("seedFromJournal = (%v, %v), want (true, nil)", seeded, err)
 	}
@@ -123,7 +123,7 @@ func TestJournalResumeDoesNotEnqueueAListedSubprefixTwice(t *testing.T) {
 		"root/sub-new/":  {{nextToken: ""}},
 		"root/sub-late/": {{nextToken: ""}},
 	}}, calls: map[string]int{}}
-	cfg := &Config{OutputDir: t.TempDir(), ListType: 2, IsCheck: true}
+	cfg := &Config{OutputDir: t.TempDir(), IsCheck: true}
 	out, _ := NewOutput(cfg, "test-bkt", FileInputNone)
 	defer out.Close()
 	l := NewLister(NewQueue(), out, NewStats(), cfg)

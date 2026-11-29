@@ -18,7 +18,6 @@ endpoints:
 ak: ACCESSKEY
 sk: SECRETKEY
 max_keys: 1000
-list_type: 2
 list_concurrency: 4
 check_concurrency: 8
 output_dir: ./out
@@ -42,7 +41,7 @@ output_ch_capacity: 2048
 	if len(cfg.Endpoints) != 2 || cfg.Endpoints[1] != "10.0.0.2:9000" {
 		t.Errorf("endpoints = %v", cfg.Endpoints)
 	}
-	if cfg.ListType != 2 || cfg.ListConcurrency != 4 || cfg.CheckConcurrency != 8 {
+	if cfg.ListConcurrency != 4 || cfg.CheckConcurrency != 8 {
 		t.Errorf("concurrency fields wrong: %+v", cfg)
 	}
 	if !cfg.IsSuccessLog || cfg.ProgressInterval != 50000 {
@@ -581,6 +580,22 @@ func TestLoadConfig_JournalCheckpointIntervalSec(t *testing.T) {
 				t.Errorf("JournalCheckpointIntervalSec = %d, want %d", cfg.JournalCheckpointIntervalSec, tc.want)
 			}
 		})
+	}
+}
+
+// TestLoadConfig_RetiredListTypeIsIgnored — there is one listing mode and no
+// list_type setting any more. A config file written before that still
+// carries the key; the parser does not reject unknown keys, so the file
+// loads and the key has no effect. Pinned because AGENTS.md states it.
+func TestLoadConfig_RetiredListTypeIsIgnored(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cfg.yaml")
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nlist_type: 1\n")
+	if err := os.WriteFile(path, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err != nil {
+		t.Fatalf("a config that still carries list_type must load (the key is ignored): %v", err)
 	}
 }
 

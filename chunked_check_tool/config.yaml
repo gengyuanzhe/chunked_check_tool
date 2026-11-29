@@ -1,6 +1,6 @@
 # chunked_check_tool 配置模板
 # 用法:
-#   ./chunked_check_tool -c config.yaml -bkt <bucket> [-prefix <p>] [-nextmarker <key>]
+#   ./chunked_check_tool -c config.yaml -bkt <bucket> [-prefix <p>]
 #   ./chunked_check_tool -c config.yaml -bkt <bucket> -check-file <path>   # 重查失败对象（check_failed/mp_check_failed/mismatch）
 #   ./chunked_check_tool -c config.yaml -bkt <bucket> -backup-file <path>  # 损坏对象备份（不校验直接中转；需配 backup_bucket）
 
@@ -15,9 +15,6 @@ scheme: http
 # AK/SK
 ak: <access-key>
 sk: <secret-key>
-
-# 列举模式：1=子目录+平铺 nextmarker, 2=递归 BFS delimiter（默认）
-list_type: 2
 
 # ListObjects API 版本：1=V1（marker 分页，默认）, 2=V2（continuation token）
 list_api_version: 1
@@ -98,7 +95,7 @@ debug_log: false
 # 看不出当前批次的服务端健康度。
 latency_window_sec: 60
 
-# journal 快照的间隔（秒），默认 3600（1 小时）。list_type=2 扫描每隔这么久把
+# journal 快照的间隔（秒），默认 3600（1 小时）。扫描每隔这么久把
 # 扫描进度写一次 journal.txt；进程被 kill -9 后最多重做一个间隔的进度。
 # journal.txt 是覆盖式快照，只有还没做完的目录：每份快照把所有未完成的目录整体
 # 重写一遍并 fsync（整机断电也能续跑）。间隔越小，被杀后重做越少，写盘越多。
