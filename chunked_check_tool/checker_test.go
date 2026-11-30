@@ -289,7 +289,7 @@ func TestCheckerCheckFileZeroSizeMultipartIsCleanWithoutProbe(t *testing.T) {
 		FakeS3: &FakeS3{Heads: map[string]HeadInfo{"k": {ETag: "0123456789abcdef0123456789abcdef-1", Size: 0}}},
 		calls:  &calls,
 	}
-	NewChecker(worker, out, s, cfg).Handle(VerifyTask{Key: "k", IsMultipart: true, Offsets: []int64{0}, HeadFirst: true})
+	NewChecker(worker, out, s, cfg).Handle(VerifyTask{Key: "k", LineETag: "0123456789abcdef0123456789abcdef-1", IsMultipart: true, Offsets: []int64{0}, HeadFirst: true})
 	if calls != 0 {
 		t.Errorf("range requests = %d, want 0 (an empty object is not probed)", calls)
 	}
@@ -907,6 +907,7 @@ func TestCheckerMultipartProbeCountIsN(t *testing.T) {
 // multipart has no tail probe. The head opens with a chunk-size line (an
 // unsigned-trailer body), so the tail probe is what needs Size.
 func TestCheckerHeadFirstFillsSizeEnablesTailProbe(t *testing.T) {
+	_ = silenceLog(t) // the object was rewritten since its row: the run logs a line
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: true, MultipartCheckMode: MultipartCheckModeOffset, WholeObjectProbeThreshold: 0}
 	out, _ := NewOutput(cfg, "test-bkt", FileInputNone)
@@ -1021,6 +1022,7 @@ func TestCheckerHeadFirstHeadFailureRegularRoutesToCheckFailed(t *testing.T) {
 // the stale offsets are dropped and the object is probed head+tail as
 // regular, so corruption lands in corrupted_objects.txt (not corrupted_mp).
 func TestCheckerHeadFirstDriftToRegularProbesHeadTail(t *testing.T) {
+	_ = silenceLog(t) // the object was rewritten since its row: the run logs a line
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: true, MultipartCheckMode: MultipartCheckModeOffset, WholeObjectProbeThreshold: 0}
 	out, _ := NewOutput(cfg, "mybucket", FileInputCheckFile)
@@ -1057,6 +1059,7 @@ func TestCheckerHeadFirstDriftToRegularProbesHeadTail(t *testing.T) {
 // that keeps mp.txt open in -check-file mode even with
 // multipart_check_mode=0.
 func TestCheckerHeadFirstDriftToMultipartWritesMpTxt(t *testing.T) {
+	_ = silenceLog(t) // the object was rewritten since its row: the run logs a line
 	dir := t.TempDir()
 	// mode=0: without FileInputCheckFile the mp.txt writer would be disabled
 	// and the drifted object would vanish silently.
@@ -1094,6 +1097,7 @@ func TestCheckerHeadFirstDriftToMultipartWritesMpTxt(t *testing.T) {
 // HEAD carries no part offsets, so under -check-file the object is unverified
 // whatever the mode and must land in mp.txt.
 func TestCheckerCheckFileMultipartWithoutOffsetsAlwaysWritesMpTxt(t *testing.T) {
+	_ = silenceLog(t) // the object was rewritten since its row: the run logs a line
 	for _, mode := range []int{MultipartCheckModeOff, MultipartCheckModeOffset} {
 		dir := t.TempDir()
 		cfg := &Config{OutputDir: dir, IsCheck: true, MultipartCheckMode: mode}

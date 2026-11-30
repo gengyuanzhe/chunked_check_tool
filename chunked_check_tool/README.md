@@ -40,7 +40,7 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_tool-linux-arm64 .
 | `-bkt` | 是 | 桶名                                                               |
 | `-prefix` | 否 | 列举前缀，默认空（整个桶）                                         |
 | `-check-file` | 否 | 重查文件路径；mixed 格式（`bkt\x1fkey\x1f<etag>` 普通行 / `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff...` 多段行），即 check_failed.txt + mp_check_failed.txt + mismatch.txt 的统一重试载体；需 `is_check=true`（见 `## check-file 模式`） |
-| `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 判型 + 中转 + ETag 终验，**不探测损坏**；需配置 `backup_bucket`（见 `## backup-file 模式`） |
+| `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 之后先比 ETag + 中转 + ETag 终验，**不探测损坏**；需配置 `backup_bucket`（见 `## backup-file 模式`） |
 | `-resume-list` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1ftoken`（第一页失败时为单字段 `prefix`），工具按 `(prefix, token)` 重新 seed 进 BFS 队列，从失败页的 continuation token 续页，避免重复枚举已成功的前几页 |
 
 > **行分隔符**：工具内所有 `bkt|key|partcnt|off...` 形式的行格式都改用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。Server 字段（key/prefix/token/ETag）写入文件时按 `url.QueryEscape` 转义，读取侧 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。owner 非空时为 `[a-z0-9]+`，不编不解。
@@ -130,10 +130,9 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 行为 = **重新检查对象当前状态**：
 
-- 每行先 HEAD 填充 ETag/Size；**HEAD ETag 是权威判型**（输入行描述的是上一轮检查时的对象，期间可能被覆盖）：
-  - HEAD 普通 → 按 head+tail 探测（行内 offsets 忽略）→ `corrupted_objects.txt` / `ok_objects.txt` / `check_failed.txt`
-  - HEAD 多段 + 行有 offsets → 每 part offset 一次探测 → `corrupted_mp.txt`（带 offsets）/ `ok_mp.txt`（带 offsets）/ `mp_check_failed.txt`
-  - HEAD 多段 + 行无 offsets（普通行漂移成多段）→ 写 `mp.txt` 不认干净（无边界无法逐段验证）
+- 每行先 HEAD 取对象现在的 ETag 和 Size，**第一件事是拿这个 ETag 和行里的比**（行里的 ETag 是写这一行时对象的，此后对象可能被改写）：
+  - 一样：对象还是行写的那个，行里的 offsets 就是它的分段边界。普通对象按 head+tail 探测 → `corrupted_objects.txt` / `ok_objects.txt` / `check_failed.txt`；多段对象每个 offset 探测一次 → `corrupted_mp.txt`（带 offsets）/ `ok_mp.txt`（带 offsets）/ `mp_check_failed.txt`
+  - 不一样：对象在写这一行之后被改写过，按它现在的样子处理，行里的 offsets 不再用。现在是普通对象 → 照常按普通对象检查；现在是多段对象 → 没有属于它的 offsets，写 `mp.txt` 不认干净（无边界无法逐段验证），要检查得重新拿分段边界。run.log 里记一行（`rewritten since its row was written`，带 key 和两个 ETag）
 - HEAD 失败按**行声明的类型**分流：普通行 → `check_failed.txt`（`bkt\x1fkey\x1f<etag>`）；多段行 → `mp_check_failed.txt`（ETag 和 offsets 都保留）——两个文件都可再喂回本模式循环重试
 - 无 S3 LIST，无需配 `multipart_check_mode`（offsets 来自输入行）；结果文件落在 `_unknown/` 子目录（行内无 owner）
 - **成功和失败都记录**：`ok_objects.txt` / `ok_mp.txt` 恒写，不受 `is_success_log` / `is_multipart_success_log` 控制（两个开关只管主扫描），与失败文件、备份模式一致
@@ -156,8 +155,8 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 流程：
 
 1. 启动时先把输入列表文件**流式**上传到 `backup_bucket` 的 `.backup_lists/<原名>_<YYYYMMDD_HHMMSS>.txt`（磁盘直读、不进内存——损坏清单可能有数 GB；失败则中止，不处理任何对象）
-2. 逐对象 HEAD，以 ETag 判型（32 位小写 hex = 普通，其余 = 多段）
-3. 输入类型校验（mismatch）：输入行声明的对象类型（没有 offsets=普通，带 offsets=多段）与 HEAD 判型不一致（对象在检查后被改写）→ 原始行写入 `mismatch.txt`，结构化诊断写入 `mismatch.log`，跳过该对象。**mismatch 行可喂 `-check-file` 重查当前状态**。这是对输入列表的校验，与第 6 步 ETag 终验失败（`backup_failed.txt`，stage=etag）是两回事
+2. 逐对象 HEAD，取对象现在的 ETag 和 Size
+3. ETag 校验（mismatch）：HEAD 的 ETag 和行里的不一样 → 对象在写这一行之后被改写过，现在的不是检查判为损坏的那个。原始行写入 `mismatch.txt`，`mismatch.log` 记行里的 ETag、HEAD 的 ETag 和原因，不中转这个对象。类型对不上只是其中一种。**mismatch 行可喂 `-check-file` 重查当前状态**。这是对输入列表的校验，与第 6 步 ETag 终验失败（`backup_failed.txt`，stage=etag）是两回事
 4. 中转 = 客户端下载再上传（非服务端 copy）：
    - 普通对象：整对象流式 GET → 单次 PUT，流式转发不缓冲
    - 多段对象：按行内 offsets 分段，第 i 段 = `[offset_i, offset_{i+1})`，末段到对象末尾；逐段流式 GET → UploadPart，最后 CompleteMultipartUpload
@@ -268,8 +267,8 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 ├── backup_ok.txt               # 备份成功的原始输入行（-backup-file 模式）
 ├── backup_failed.txt           # 备份失败的原始输入行（-backup-file 模式；可自喂重试）
 ├── backup_failed.log           # 备份失败结构化错误（stage=head/upload/etag）
-├── mismatch.txt                # 输入类型校验失败：输入行声明的对象类型与 HEAD 判型不一致的原始行（-backup-file 模式；可直喂 -check-file 重查）
-├── mismatch.log                # 输入类型校验失败的结构化诊断：line_is_multipart/head_etag/head_size/reason（-backup-file 模式）
+├── mismatch.txt                # HEAD 的 ETag 和行里不一样的原始行：对象在写这一行之后被改写过（-backup-file 模式；不中转；可直喂 -check-file 重查）
+├── mismatch.log                # 上一行的结构化诊断：line_is_multipart/line_etag/head_etag/head_size/reason（-backup-file 模式）
 └── <ownerID>/                  # OwnerID 为空（含全部文件输入模式）时落到 _unknown/
     ├── corrupted_objects.txt   # 损坏普通对象：key + ETag（Range GET 命中 chunk-signature/trailer）
     ├── ok_objects.txt          # 正常普通对象：key + ETag（主扫描 is_success_log=true 时；-check-file 恒写）
@@ -290,7 +289,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 | `parse_failed.txt` | 输入文件解析失败（坏行/bkt 不匹配/whitespace-only 行/无效 %XX 转义） | 否 | 人工修输入文件后重跑 |
 | `check_failed.txt` | 普通对象 RangeGet 失败（状态未知） | 是 | `-check-file check_failed.txt` 重查；确认损坏后再 `-backup-file` |
 | `mp_check_failed.txt` | 多段对象分段 RangeGet 失败（状态未知） | 是 | `-check-file mp_check_failed.txt` 重查 |
-| `mismatch.txt` | 对象在检查后被改写（类型漂移），检查结果过期 | 是 | `-check-file mismatch.txt` 重查当前状态 |
+| `mismatch.txt` | 对象在写这一行之后被改写过（HEAD 的 ETag 和行里不一样），这一行已过期 | 是 | `-check-file mismatch.txt` 重查当前状态 |
 | `backup_failed.txt` | 备份中转失败 | 是 | `-backup-file backup_failed.txt` 自喂重试 |
 | `list_parse_failed.txt` | mode=offset 多段 ETag 解析失败（服务端未返回 `internal-list-mp-offset` 或 ETag 格式不合法） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file`（不补就直接喂 `-check-file`，这些行会进 `parse_failed.txt`：行里没有 offsets） |
 | `mp.txt` | 未验证多段（mode=0、`-check-file` 时普通行 HEAD 判多段的漂移对象） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file` |

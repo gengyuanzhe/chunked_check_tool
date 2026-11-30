@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log"
 	"regexp"
 
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
@@ -131,17 +132,20 @@ func (c *Checker) SetJournal(j *JournalTracker) {
 // its summary reports read instead of list_all.
 //
 // HeadFirst (set by the file-input sources) HEADs the object to fill ETag/Size
-// before probing — file input lines omit them, and Size is needed by
-// buildProbesStatic to compute the tail probe (@Size-128). The HEAD ETag is
-// also the authoritative object type: the line describes the object as it
-// was during a previous run, and it may have been overwritten since.
+// before probing — file input rows omit Size, and it is needed by
+// buildProbesStatic to compute the tail probe (@Size-128). The first thing
+// done with the HEAD is comparing its ETag with the row's (LineETag): the
+// row was written for the object as it was during a previous run, and it may
+// have been overwritten since.
 //   - HEAD failure routes by the LINE's declared type (all we have):
 //     regular → check_failed, multipart → mp_check_failed (offsets preserved
 //     for the -check-file retry).
-//   - drift to regular (line multipart, HEAD normal ETag): drop the stale
-//     offsets and probe head+tail as a regular object.
-//   - drift to multipart (line regular, HEAD multipart ETag): no offsets
-//     available → verify() routes to mp.txt unverified (never claim clean).
+//   - another ETag than the row's: the object was rewritten since the row
+//     was written. It is checked as what it is now, by the HEAD's ETag — a
+//     regular object is probed, a multipart one has no offsets that belong
+//     to it and is recorded unverified in mp.txt, never claimed clean — and
+//     run.log gets a line. (A row whose type disagrees with the HEAD is
+//     necessarily this case.)
 func (c *Checker) Handle(task VerifyTask) {
 	if c.journal != nil {
 		// Terminal AFTER the body pushed the result line into its output
@@ -170,11 +174,17 @@ func (c *Checker) Handle(task VerifyTask) {
 		}
 		task.ETag = etag
 		task.Size = size
-		if headIsMultipart := !isNormalETag(etag); headIsMultipart != task.IsMultipart {
-			task.IsMultipart = headIsMultipart
-			if !headIsMultipart {
-				task.Offsets = nil
-			}
+		// The row's offsets are part boundaries of the object the row was
+		// written for. They are this object's only while the HEAD gives the
+		// ETag the row carries. Another ETag means the object was rewritten
+		// since: what it is, is what the HEAD says, and the offsets belong to
+		// the earlier version. A multipart object is then recorded unverified
+		// (mp.txt), like one whose row never had offsets.
+		if etag != task.LineETag {
+			log.Printf("check-file: rewritten since its row was written, the row's offsets are not used: key=%q row_etag=%q head_etag=%q",
+				task.Key, task.LineETag, etag)
+			task.IsMultipart = !isNormalETag(etag)
+			task.Offsets = nil
 		}
 	}
 	// An empty object holds no bytes, so it cannot hold leftover upload

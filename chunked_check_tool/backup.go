@@ -28,7 +28,7 @@ import (
 //
 // Routing:
 //   - HEAD fails                         → backup_failed (stage=head)
-//   - line type != HEAD type             → mismatch (raw line), no relay
+//   - HEAD ETag != the row's ETag        → mismatch (raw line), no relay
 //   - relay error                        → backup_failed (stage=upload)
 //   - dst ETag != src ETag               → backup_failed (stage=etag);
 //     the bad copy stays in the backup
@@ -45,18 +45,20 @@ func NewBackupChecker(worker S3API, out *Output, stats *Stats, cfg *Config) *Bac
 }
 
 func (c *BackupChecker) Handle(task BackupTask) {
-	etag, size, err := c.worker.HeadObject(context.Background(), task.Key)
-	if err != nil {
+	if headETag, size, err := c.worker.HeadObject(context.Background(), task.Key); err != nil {
 		c.fail(task, "head", err)
-		return
-	}
-	if headIsMultipart := !isNormalETag(etag); headIsMultipart != task.IsMultipart {
+	} else if headETag != task.ETag {
+		// The row names, by its ETag, the object the check judged corrupt.
+		// Another ETag from the HEAD means the object was rewritten since the
+		// row was written: what is there now is not that object, and relaying
+		// it would put something else into the backup bucket under the corrupt
+		// object's name. Its type is the HEAD's, not the row's.
 		c.out.WriteMismatch(task.RawLine)
-		c.out.WriteMismatchLog(task.Key, task.IsMultipart, etag, size)
+		c.out.WriteMismatchLog(task.Key, task.IsMultipart, task.ETag, headETag, size)
 		c.stats.IncrBackupMismatch()
-		return
+	} else {
+		c.backup(task, headETag, size)
 	}
-	c.backup(task, etag, size)
 }
 
 // backup relays the object and verifies the destination ETag. The ETag

@@ -72,7 +72,7 @@ func TestBackupCheckerRegularRelaysAndMatchesETag(t *testing.T) {
 	}
 	c, dir, flush := newBackupTestEnv(t, f)
 
-	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1"})
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
 	flush()
 
 	if len(f.Puts) != 1 || f.Puts[0].Bucket != "dstbucket" || f.Puts[0].Key != "k1" {
@@ -100,7 +100,9 @@ func TestBackupCheckerRegularETagMismatch(t *testing.T) {
 	}
 	c, dir, flush := newBackupTestEnv(t, f)
 
-	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1"})
+	// The row carries the bogus source ETag, so the object is relayed; what
+	// the relay reproduces is then compared against it.
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: "00000000000000000000000000000000"})
 	flush()
 
 	if got := readBackupFile(t, dir, "backup_failed.txt"); got != "mybucket|k1\n" {
@@ -126,7 +128,7 @@ func TestBackupCheckerRegularZeroSize(t *testing.T) {
 	}
 	c, dir, flush := newBackupTestEnv(t, f)
 
-	c.Handle(BackupTask{Key: "empty", RawLine: "mybucket|empty"})
+	c.Handle(BackupTask{Key: "empty", RawLine: "mybucket|empty", ETag: md5Hex(nil)})
 	flush()
 
 	if len(f.Puts) != 1 || f.Puts[0].Content != "" {
@@ -150,7 +152,7 @@ func TestBackupCheckerMultipartCorruptRelaysByOffsets(t *testing.T) {
 	}
 	c, dir, flush := newBackupTestEnv(t, f)
 
-	c.Handle(BackupTask{Key: "mp1", RawLine: "mybucket|mp1|2|0|5", IsMultipart: true, Offsets: []int64{0, 5}})
+	c.Handle(BackupTask{Key: "mp1", RawLine: "mybucket|mp1|2|0|5", ETag: multipartETag(relayParts()), IsMultipart: true, Offsets: []int64{0, 5}})
 	flush()
 
 	if len(f.Completed) != 1 {
@@ -193,7 +195,7 @@ func TestBackupCheckerMultipartRelaysWithoutProbing(t *testing.T) {
 	}
 	c, dir, flush := newBackupTestEnv(t, f)
 
-	c.Handle(BackupTask{Key: "mp1", RawLine: "mybucket|mp1|2|0|5", IsMultipart: true, Offsets: []int64{0, 5}})
+	c.Handle(BackupTask{Key: "mp1", RawLine: "mybucket|mp1|2|0|5", ETag: multipartETag(relayParts()), IsMultipart: true, Offsets: []int64{0, 5}})
 	flush()
 
 	if probes != 0 {
@@ -217,7 +219,7 @@ func TestBackupCheckerMultipartETagMismatch(t *testing.T) {
 	}
 	c, dir, flush := newBackupTestEnv(t, f)
 
-	c.Handle(BackupTask{Key: "mp1", RawLine: "mybucket|mp1|2|0|5", IsMultipart: true, Offsets: []int64{0, 5}})
+	c.Handle(BackupTask{Key: "mp1", RawLine: "mybucket|mp1|2|0|5", ETag: "0123456789abcdef0123456789abcdef-2", IsMultipart: true, Offsets: []int64{0, 5}})
 	flush()
 
 	if got := readBackupFile(t, dir, "backup_failed.txt"); got != "mybucket|mp1|2|0|5\n" {
@@ -248,8 +250,8 @@ func TestBackupCheckerMismatchLogsHeadETag(t *testing.T) {
 	}}
 	c, dir, flush := newBackupTestEnv(t, f)
 
-	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1"})
-	c.Handle(BackupTask{Key: "k2", RawLine: "mybucket|k2|1|0", IsMultipart: true, Offsets: []int64{0}})
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: "0123456789abcdef0123456789abcdef"})
+	c.Handle(BackupTask{Key: "k2", RawLine: "mybucket|k2|1|0", ETag: "0123456789abcdef0123456789abcdef-1", IsMultipart: true, Offsets: []int64{0}})
 	flush()
 
 	if got := readBackupFile(t, dir, "mismatch.txt"); got != "mybucket|k1\nmybucket|k2|1|0\n" {
@@ -310,7 +312,7 @@ func TestBackupCheckerUploadPartErrorAborts(t *testing.T) {
 	}
 	c, dir, flush := newBackupTestEnv(t, f)
 
-	c.Handle(BackupTask{Key: "mp1", RawLine: "mybucket|mp1|2|0|5", IsMultipart: true, Offsets: []int64{0, 5}})
+	c.Handle(BackupTask{Key: "mp1", RawLine: "mybucket|mp1|2|0|5", ETag: "0123456789abcdef0123456789abcdef-2", IsMultipart: true, Offsets: []int64{0, 5}})
 	flush()
 
 	if got := readBackupFile(t, dir, "backup_failed.txt"); got != "mybucket|mp1|2|0|5\n" {
@@ -336,7 +338,7 @@ func TestBackupCheckerDownloadErrorAborts(t *testing.T) {
 	}
 	c, dir, flush := newBackupTestEnv(t, f)
 
-	c.Handle(BackupTask{Key: "mp1", RawLine: "mybucket|mp1|2|0|5", IsMultipart: true, Offsets: []int64{0, 5}})
+	c.Handle(BackupTask{Key: "mp1", RawLine: "mybucket|mp1|2|0|5", ETag: "0123456789abcdef0123456789abcdef-2", IsMultipart: true, Offsets: []int64{0, 5}})
 	flush()
 
 	if got := readBackupFile(t, dir, "backup_failed.txt"); got != "mybucket|mp1|2|0|5\n" {
@@ -354,8 +356,8 @@ func TestBackupCheckerMismatchBothDirections(t *testing.T) {
 	}}
 	c, dir, flush := newBackupTestEnv(t, f)
 
-	c.Handle(BackupTask{Key: "reg-line-mp-head", RawLine: "mybucket|reg-line-mp-head"})
-	c.Handle(BackupTask{Key: "mp-line-reg-head", RawLine: "mybucket|mp-line-reg-head|1|0", IsMultipart: true, Offsets: []int64{0}})
+	c.Handle(BackupTask{Key: "reg-line-mp-head", RawLine: "mybucket|reg-line-mp-head", ETag: "0123456789abcdef0123456789abcdef"})
+	c.Handle(BackupTask{Key: "mp-line-reg-head", RawLine: "mybucket|mp-line-reg-head|1|0", ETag: "0123456789abcdef0123456789abcdef-1", IsMultipart: true, Offsets: []int64{0}})
 	flush()
 
 	if len(f.Puts) != 0 || len(f.Completed) != 0 {
@@ -383,8 +385,8 @@ func TestBackupCheckerStatsSnapshot(t *testing.T) {
 	}
 	c, _, _ := newBackupTestEnv(t, f)
 
-	c.Handle(BackupTask{Key: "ok-reg", RawLine: "mybucket|ok-reg"})
-	c.Handle(BackupTask{Key: "ok-mp", RawLine: "mybucket|ok-mp|2|0|5", IsMultipart: true, Offsets: []int64{0, 5}})
+	c.Handle(BackupTask{Key: "ok-reg", RawLine: "mybucket|ok-reg", ETag: md5Hex(regContent)})
+	c.Handle(BackupTask{Key: "ok-mp", RawLine: "mybucket|ok-mp|2|0|5", ETag: multipartETag(relayParts()), IsMultipart: true, Offsets: []int64{0, 5}})
 	c.Handle(BackupTask{Key: "mm", RawLine: "mybucket|mm"})
 
 	snap := c.stats.Snapshot()

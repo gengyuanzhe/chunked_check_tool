@@ -236,8 +236,11 @@ func assertRows(t *testing.T, dir, name string, want ...string) {
 // -check-file takes the multipart rows (once their part offsets are added)
 // and writes rows of its own, and -backup-file relays from the rows the two
 // wrote before, each copy verified against the ETag on its row. Every row
-// that goes from one step to the next is a row the previous step wrote;
-// nothing is written by hand.
+// that goes from one step to the next is a row the previous step wrote,
+// except two rows for objects that were "rewritten" — rows whose ETag is not
+// the object's — which check how each mode treats an object that changed
+// since its row was written: -check-file checks it as what it is now,
+// -backup-file does not relay it.
 func TestRowsFeedBackRealS3(t *testing.T) {
 	// The scan logs each journal snapshot; keep the test output clean.
 	var logs bytes.Buffer
@@ -297,36 +300,53 @@ func TestRowsFeedBackRealS3(t *testing.T) {
 	assertRows(t, scanDir, "mp.txt", row("mp-corrupt"), row("mp-clean"))
 
 	// 2. -check-file on the multipart objects. mp.txt rows carry no offsets,
-	// so the part offsets are added here, as an operator would.
+	// so the part offsets are added here, as an operator would. A third row
+	// is for an object that was rewritten since: reg-clean is a regular
+	// object, its row says multipart with the ETag of an earlier version.
+	const staleETag = "00000000000000000000000000000000-2"
 	checkDir := t.TempDir()
 	var input []string
 	for _, r := range rowsOf(t, scanDir, "mp.txt") {
 		input = append(input, r+"\x1f0\x1f"+strconv.Itoa(partSize))
 	}
+	input = append(input, srcBkt+"\x1freg-clean\x1f"+staleETag+"\x1f0\x1f"+strconv.Itoa(partSize))
 	cfg = env.config()
 	cfg.OutputDir, cfg.IsCheck = checkDir, true
 	buf.Reset()
 	if err := run(cfg, srcBkt, "", writeList(input...), "", "", "", &buf); err != nil {
 		t.Fatalf("-check-file: %v\n%s", err, buf.String())
 	}
-	if out := buf.String(); !strings.Contains(out, "ok_mp: 1 corrupt_mp: 1 check_failed: 0 mp_check_failed: 0 parse_failed: 0") {
+	if out := buf.String(); !strings.Contains(out, "ok_obj: 1 corrupt_obj: 0 ok_mp: 1 corrupt_mp: 1 check_failed: 0 mp_check_failed: 0 parse_failed: 0") {
 		t.Fatalf("-check-file did not end as expected:\n%s", buf.String())
 	}
 	assertRows(t, checkDir, "corrupted_mp.txt", row("mp-corrupt", 0, partSize))
 	assertRows(t, checkDir, "ok_mp.txt", row("mp-clean", 0, partSize))
+	// The rewritten object was checked as the regular object it is, and
+	// run.log says it was rewritten.
+	assertRows(t, checkDir, "ok_objects.txt", row("reg-clean"))
+	if line := logs.String(); !strings.Contains(line, "rewritten") || !strings.Contains(line, `key="reg-clean" row_etag="`+staleETag+`"`) {
+		t.Errorf("run.log does not say that reg-clean was rewritten: %q", line)
+	}
 
 	// 3. -backup-file on the corrupt objects, from the rows steps 1 and 2
-	// wrote.
+	// wrote, and on a row for mp-clean with a stale ETag: that object was
+	// "rewritten", and what is there now is not what the check judged.
 	backupDir := t.TempDir()
-	list := writeList(append(rowsOf(t, scanDir, "corrupted_objects.txt"), rowsOf(t, checkDir, "corrupted_mp.txt")...)...)
+	staleRow := srcBkt + "\x1fmp-clean\x1f" + staleETag + "\x1f0\x1f" + strconv.Itoa(partSize)
+	list := writeList(append(rowsOf(t, scanDir, "corrupted_objects.txt"), append(rowsOf(t, checkDir, "corrupted_mp.txt"), staleRow)...)...)
 	cfg = env.config()
 	cfg.OutputDir, cfg.BackupOutputDir, cfg.BackupBucket = backupDir, backupDir, dstBkt
 	buf.Reset()
 	if err := run(cfg, srcBkt, "", "", list, "", "", &buf); err != nil {
 		t.Fatalf("-backup-file: %v\n%s", err, buf.String())
 	}
-	if out := buf.String(); !strings.Contains(out, "backup_ok: 2 backup_failed: 0 backup_mismatch: 0 parse_failed: 0") {
+	if out := buf.String(); !strings.Contains(out, "backup_ok: 2 backup_failed: 0 backup_mismatch: 1 parse_failed: 0") {
 		t.Fatalf("-backup-file did not end as expected:\n%s", buf.String())
+	}
+	assertRows(t, backupDir, "mismatch.txt", staleRow)
+	mismatchLog, err := os.ReadFile(filepath.Join(backupDir, "mismatch.log"))
+	if err != nil || !strings.Contains(string(mismatchLog), "line_etag="+staleETag) || !strings.Contains(string(mismatchLog), "head_etag="+env.headETag(t, srcBkt, "mp-clean")) {
+		t.Errorf("mismatch.log does not carry both ETags of mp-clean (err=%v):\n%s", err, mismatchLog)
 	}
 	for _, key := range []string{"reg-corrupt", "mp-corrupt"} {
 		if got := env.headETag(t, dstBkt, key); got != env.headETag(t, srcBkt, key) {

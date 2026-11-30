@@ -693,7 +693,7 @@ func (o *Output) openBackupFailedLog() error {
 // *slog.Logger. Each WriteMismatchLog call becomes one structured record
 // explaining WHY the input line disagreed with the HEAD:
 //
-//	time=... level=WARN msg="backup mismatch" bucket=... key=... line_is_multipart=false head_etag=... head_size=... reason=...
+//	time=... level=WARN msg="backup mismatch" bucket=... key=... line_is_multipart=false line_etag=... head_etag=... head_size=... reason=...
 func (o *Output) openMismatchLog() error {
 	f, err := os.OpenFile(filepath.Join(o.dir, "mismatch.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
@@ -919,26 +919,27 @@ func (o *Output) WriteMismatch(rawLine string) {
 	}
 }
 
-// WriteMismatchLog records why an input line disagreed with the HEAD: the
-// line's declared type, the HEAD ETag/size, and an actionable reason.
-// mismatch.txt alone carries only the raw line, which made all-mismatch
-// runs undiagnosable.
-func (o *Output) WriteMismatchLog(key string, lineIsMultipart bool, headETag string, headSize int64) {
+// WriteMismatchLog records why an input row disagreed with the HEAD: the
+// row's ETag, the HEAD ETag/size, and an actionable reason.
+func (o *Output) WriteMismatchLog(key string, lineIsMultipart bool, lineETag, headETag string, headSize int64) {
 	if !o.backupEnabled || o.mismatchLogger == nil {
 		return
 	}
 	headIsMultipart := !isNormalETag(headETag)
-	reason := "input line and HEAD ETag disagree on object type"
+	var reason string
 	switch {
 	case !lineIsMultipart && headIsMultipart:
 		reason = "line is regular (no offsets) but HEAD ETag is multipart-style: a multipart object's row is bkt\\x1fkey\\x1f<md5>-<partcnt>\\x1foffset0\\x1f..."
 	case lineIsMultipart && !headIsMultipart:
 		reason = "line declares multipart (offsets present) but HEAD ETag is a plain MD5: object type changed since the check run"
+	default:
+		reason = "object rewritten since the row was written: the row's ETag is that of the earlier version"
 	}
 	attrs := []any{
 		slog.String("bucket", orDash(o.bucket)),
 		slog.String("key", key),
 		slog.Bool("line_is_multipart", lineIsMultipart),
+		slog.String("line_etag", orDash(lineETag)),
 		slog.String("head_etag", orDash(headETag)),
 		slog.Int64("head_size", headSize),
 		slog.String("reason", reason),
