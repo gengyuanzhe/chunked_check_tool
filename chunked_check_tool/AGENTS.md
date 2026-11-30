@@ -507,6 +507,15 @@ EOF
 - 目标桶三对象 `mc stat` ETag 与源一致（多段 `-2` 形式 = 分段边界保真）；`mc cat local/testbucket/<k> | cmp -s - <(mc cat local/backupbucket/<k>)` 字节级相同
 - `.backup_lists/backup-input_<时间戳>.txt` 归档存在
 
+**同一条链路的 Go 测试**：`TestBackupRelayRealS3`（`backup_smoke_test.go`）对着真实 S3 把上面的中转流程跑一遍，核对每个备份对象在备份桶里的 ETag 和字节都与源一致、类型对不上的行进了 `mismatch.txt`、坏行进了 `parse_failed.txt`。它不在默认的 `go test ./...` 里：没有设 `S3_ENDPOINT` 时直接跳过，要单独跑：
+
+```bash
+S3_ENDPOINT=127.0.0.1:9100 S3_AK=minioadmin S3_SK=minioadmin123 \
+  go test . -run TestBackupRelayRealS3 -v
+```
+
+桶名默认 `verify-src`、`verify-dst`（不存在时测试自己建），可以用 `S3_BUCKET`、`S3_BACKUP_BUCKET` 换。改了行格式或中转逻辑之后跑一次。2026-11-30 发现它是坏的：行格式 11-24 从 `|` 改成 `\x1f`（`bf90354`）时它的输入清单没跟着改，6 行全部进 `parse_failed.txt`；因为没人单独跑它，一直没被发现。已修（输入行和期望行都改成用 `rowSep` 和 `QueryEscape` 拼），并在本地 minio 上跑通。
+
 ### 7.3 LIST 失败后的 -resume-list 闭环
 
 工具不拦截信号（不变量 19），所以没有“中断轮”：`-resume-list` 的输入只来自运行中真正失败的页（节点故障、5xx、超时）。复用 7.1 的环境，让一部分 LIST 失败就能验证闭环。下面的步骤由早先的信号中断版本改写而来，**改写后没有重新实跑**；闭环断言本身曾在信号中断场景实跑通过。

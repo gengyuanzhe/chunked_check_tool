@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -147,13 +149,27 @@ func TestBackupRelayRealS3(t *testing.T) {
 	// probe — reg-clean and mp-clean are relayed like the corrupt ones.
 	dir := t.TempDir()
 	backupPath := filepath.Join(dir, "list.txt")
-	list := fmt.Sprintf("%s|reg-corrupt\n"+
-		"%s|reg-clean\n"+
-		"%s|mp-corrupt|2|0|%d\n"+
-		"%s|mp-clean|2|0|%d\n"+
-		"%s|mp-clean\n"+ // regular line for a multipart object → mismatch
-		"%s|bad|1|100\n", // malformed → parse_failed
-		srcBkt, srcBkt, srcBkt, partSize, srcBkt, partSize, srcBkt, srcBkt)
+	// Rows are written the way the tool writes its result files (which is
+	// what -backup-file reads): fields joined by \x1f, the key QueryEscape'd.
+	// These keys have nothing to escape. The format changed from | to \x1f
+	// once and this list was left behind: every row went to parse_failed, and
+	// nobody noticed because the test runs only against a real endpoint.
+	reg := func(key string) string { return srcBkt + rowSep + url.QueryEscape(key) }
+	mp := func(key string, offsets ...int64) string {
+		fields := []string{srcBkt, url.QueryEscape(key), strconv.FormatInt(int64(len(offsets)), 10)}
+		for _, off := range offsets {
+			fields = append(fields, strconv.FormatInt(off, 10))
+		}
+		return strings.Join(fields, rowSep)
+	}
+	list := strings.Join([]string{
+		reg("reg-corrupt"),
+		reg("reg-clean"),
+		mp("mp-corrupt", 0, partSize),
+		mp("mp-clean", 0, partSize),
+		reg("mp-clean"), // a regular row for a multipart object → mismatch
+		mp("bad", 100),  // malformed: the first offset must be 0 → parse_failed
+	}, "\n") + "\n"
 	if err := os.WriteFile(backupPath, []byte(list), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -203,13 +219,12 @@ func TestBackupRelayRealS3(t *testing.T) {
 			t.Errorf("%s = %v, want %v (order-insensitive run)", name, got, want)
 		}
 	}
-	assertLines("backup_ok.txt", srcBkt+"|reg-corrupt", srcBkt+"|reg-clean",
-		fmt.Sprintf("%s|mp-corrupt|2|0|%d", srcBkt, partSize),
-		fmt.Sprintf("%s|mp-clean|2|0|%d", srcBkt, partSize))
-	assertLines("mismatch.txt", srcBkt+"|mp-clean")
+	assertLines("backup_ok.txt", reg("reg-corrupt"), reg("reg-clean"),
+		mp("mp-corrupt", 0, partSize), mp("mp-clean", 0, partSize))
+	assertLines("mismatch.txt", reg("mp-clean"))
 	// Malformed input lines route to parse_failed (invariant 4a), not
 	// list_failed (S3 LIST failures).
-	assertLines("parse_failed.txt", srcBkt+"|bad|1|100")
+	assertLines("parse_failed.txt", mp("bad", 100))
 	if data, err := os.ReadFile(filepath.Join(dir, "backup_failed.txt")); err == nil && len(data) > 0 {
 		dumpResults()
 		t.Errorf("backup_failed.txt not empty: %s", data)
