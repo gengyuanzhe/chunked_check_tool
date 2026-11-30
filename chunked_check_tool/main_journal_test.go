@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -194,10 +195,14 @@ func TestRunResumeJournalListsOnlyWhatTheSnapshotSays(t *testing.T) {
 	if err := run(listingConfig(f, dir), "srcbucket", "", "", "", "", journal, &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
+	// A result row is the bucket, the escaped key, and the object's ETag.
+	row := func(key, body string) string {
+		return "srcbucket\x1f" + url.QueryEscape(key) + "\x1f" + md5Hex([]byte(body)) + "\n"
+	}
 	if data, err := os.ReadFile(filepath.Join(dir, "_unknown", "ok_objects.txt")); err != nil ||
-		!strings.Contains(string(data), "srcbucket\x1fa%2Fx\n") ||
-		!strings.Contains(string(data), "srcbucket\x1fb%2Fy\n") ||
-		!strings.Contains(string(data), "srcbucket\x1fb%2Fsub%2Fz\n") ||
+		!strings.Contains(string(data), row("a/x", "x body")) ||
+		!strings.Contains(string(data), row("b/y", "y body")) ||
+		!strings.Contains(string(data), row("b/sub/z", "z body")) ||
 		strings.Count(string(data), "\n") != 3 {
 		t.Errorf("ok_objects.txt = %q (err=%v), want exactly a/x, b/y and b/sub/z", data, err)
 	}

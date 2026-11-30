@@ -269,12 +269,21 @@ func TestRunBackupFileEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The list holds the rows a check run writes: the object's ETag after
+	// the key, <md5>-<partcnt> before the offsets of a multipart object.
+	// mm1's row is a regular one, as if the object were regular when the row
+	// was written; its HEAD says multipart.
 	backupPath := filepath.Join(dir, "list.txt")
-	content := "srcbucket\x1freg1\n" +
-		fmt.Sprintf("srcbucket\x1fmp1\x1f2\x1f0\x1f%d\n", len(corruptBody)) +
-		"srcbucket\x1fmpclean\x1f1\x1f0\n" +
-		"srcbucket\x1fmm1\n" +
-		"srcbucket\x1fbad\x1f1\x1f100\n"
+	reg1Row := "srcbucket\x1freg1\x1f" + f.objects["reg1"].ETag
+	mp1Row := fmt.Sprintf("srcbucket\x1fmp1\x1f%s\x1f0\x1f%d", f.objects["mp1"].ETag, len(corruptBody))
+	mpcleanRow := "srcbucket\x1fmpclean\x1f" + f.objects["mpclean"].ETag + "\x1f0"
+	mm1Row := "srcbucket\x1fmm1\x1f" + md5Hex([]byte("the regular body this key had when the row was written"))
+	badRow := fmt.Sprintf("srcbucket\x1fbad\x1f%s\x1f100", f.objects["mpclean"].ETag) // the first offset must be 0
+	content := reg1Row + "\n" +
+		mp1Row + "\n" +
+		mpcleanRow + "\n" +
+		mm1Row + "\n" +
+		badRow + "\n"
 	if err := os.WriteFile(backupPath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -302,9 +311,9 @@ func TestRunBackupFileEndToEnd(t *testing.T) {
 	// timestamp suffix (default-on output_dir_timestamp), which runBackup
 	// created.
 	assertFileContentUnordered(t, cfg.OutputDir, "backup_ok.txt",
-		"srcbucket\x1freg1\n"+fmt.Sprintf("srcbucket\x1fmp1\x1f2\x1f0\x1f%d\n", len(corruptBody))+"srcbucket\x1fmpclean\x1f1\x1f0\n")
-	assertFileContent(t, cfg.OutputDir, "mismatch.txt", "srcbucket\x1fmm1\n")
-	assertFileContent(t, cfg.OutputDir, "parse_failed.txt", "srcbucket\x1fbad\x1f1\x1f100\n")
+		reg1Row+"\n"+mp1Row+"\n"+mpcleanRow+"\n")
+	assertFileContent(t, cfg.OutputDir, "mismatch.txt", mm1Row+"\n")
+	assertFileContent(t, cfg.OutputDir, "parse_failed.txt", badRow+"\n")
 
 	// Remote side: the list archive landed under .backup_lists/ with a
 	// timestamp suffix.
@@ -355,7 +364,8 @@ func TestRunBackupFileInputReadErrorFailsTheRun(t *testing.T) {
 		ListAPIVersion:   2,
 	}
 	backupPath := filepath.Join(dir, "list.txt")
-	content := "srcbucket\x1freg1\n" +
+	reg1Row := "srcbucket\x1freg1\x1f" + md5Hex(regContent)
+	content := reg1Row + "\n" +
 		"srcbucket\x1f" + strings.Repeat("k", 1<<20) + "\n" // line 2: over the limit
 	if err := os.WriteFile(backupPath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
@@ -366,7 +376,7 @@ func TestRunBackupFileInputReadErrorFailsTheRun(t *testing.T) {
 		t.Fatalf("run error = %v, want a read error naming line 2", err)
 	}
 	// Line 1 was relayed and the summary was printed before the error.
-	assertFileContent(t, dir, "backup_ok.txt", "srcbucket\x1freg1\n")
+	assertFileContent(t, dir, "backup_ok.txt", reg1Row+"\n")
 	if !strings.Contains(buf.String(), "backup_ok: 1") {
 		t.Errorf("summary missing backup_ok: 1\nfull:\n%s", buf.String())
 	}
@@ -397,7 +407,7 @@ func TestRunBackupFileETagMismatchEndToEnd(t *testing.T) {
 		ListAPIVersion:   2,
 	}
 	backupPath := filepath.Join(dir, "list.txt")
-	content := fmt.Sprintf("srcbucket\x1fmpbad\x1f2\x1f0\x1f%d\n", len(corruptBody))
+	content := fmt.Sprintf("srcbucket\x1fmpbad\x1f%s\x1f0\x1f%d\n", f.objects["mpbad"].ETag, len(corruptBody))
 	if err := os.WriteFile(backupPath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +417,7 @@ func TestRunBackupFileETagMismatchEndToEnd(t *testing.T) {
 		t.Fatalf("run returned err: %v", err)
 	}
 
-	assertFileContent(t, dir, "backup_failed.txt", fmt.Sprintf("srcbucket\x1fmpbad\x1f2\x1f0\x1f%d\n", len(corruptBody)))
+	assertFileContent(t, dir, "backup_failed.txt", fmt.Sprintf("srcbucket\x1fmpbad\x1f%s\x1f0\x1f%d\n", f.objects["mpbad"].ETag, len(corruptBody)))
 	logData, err := os.ReadFile(filepath.Join(dir, "backup_failed.log"))
 	if err != nil {
 		t.Fatal(err)
@@ -440,7 +450,7 @@ func TestRunBackupListUploadFailure(t *testing.T) {
 		BackupBucket:     "dstbucket",
 	}
 	backupPath := filepath.Join(dir, "list.txt")
-	if err := os.WriteFile(backupPath, []byte("srcbucket\x1fk1\n"), 0644); err != nil {
+	if err := os.WriteFile(backupPath, []byte("srcbucket\x1fk1\x1f0123456789abcdef0123456789abcdef\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
@@ -474,7 +484,7 @@ func TestRunBackupProgressLine(t *testing.T) {
 		ListAPIVersion:   2,
 	}
 	backupPath := filepath.Join(dir, "list.txt")
-	if err := os.WriteFile(backupPath, []byte("srcbucket\x1freg1\nsrcbucket\x1freg2\n"), 0644); err != nil {
+	if err := os.WriteFile(backupPath, []byte("srcbucket\x1freg1\x1f"+md5Hex(regContent)+"\nsrcbucket\x1freg2\x1f0123456789abcdef0123456789abcdef\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer

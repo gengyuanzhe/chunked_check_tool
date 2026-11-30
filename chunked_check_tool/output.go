@@ -24,18 +24,21 @@ import (
 // \x1f and unescapes exactly once.
 const rowSep = "\x1f"
 
-// ownerLine pairs the ownerID (drives per-owner output routing) with the
-// object key and, for corrupted_mp and ok_mp lines in offset mode and the
-// file-input mode, the object's part offsets (nil → render via renderLineFmt).
+// ownerLine is one row of a per-owner result file: the ownerID (drives the
+// per-owner output routing), the object key, its ETag, and — for
+// corrupted_mp and ok_mp lines — the object's part offsets (nil → render via
+// renderLineFmt).
 type ownerLine struct {
 	ownerID string
 	key     string
+	etag    string
 	offsets []int64
 }
 
 // ownerRenderer renders one ownerLine to w. Per-owner result files use
-// renderLineFmt (bucket\x1f<escaped-key>); corrupted_mp and ok_mp in offset
-// mode and the file-input mode use renderMultipartOffsets (bucket\x1fkey\x1fpartcnt\x1foff0|...).
+// renderLineFmt (bucket\x1f<escaped-key>\x1f<escaped-etag>); corrupted_mp
+// and ok_mp use renderMultipartOffsets
+// (bucket\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1foff1...).
 type ownerRenderer func(w io.Writer, bucket string, ol ownerLine)
 
 // FileInputMode tells NewOutput which file-input mode (if any) is running,
@@ -206,7 +209,7 @@ func NewOutput(cfg *Config, bucket string, fileInput FileInputMode) (*Output, er
 			return nil, err
 		}
 	}
-	// corrupted_mp and ok_mp lines carry partcnt+offsets. Both files are only
+	// corrupted_mp and ok_mp lines carry the ETag followed by the offsets. Both files are only
 	// opened in offset mode (ETag-derived boundaries) and the file-input mode
 	// (the input line's boundaries), so the offsets are always real part
 	// boundaries.
@@ -551,24 +554,38 @@ func (o *Output) WriteShortResponseWarning(prefix, token string, returned, maxKe
 		slog.Int("max_keys", maxKeys))
 }
 
-// renderLineFmt writes bucket\x1f<escaped-key> — the per-owner result-file
-// line shape. key is QueryEscape'd (server field; may contain \x1f, |, \n);
-// bucket comes from the CLI and stays raw. Same separator and escape rule as
-// the process files (invariant 23) and renderMultipartOffsets, so all
-// per-owner result files share one line shape that survives hostile keys.
+// renderLineFmt writes bucket\x1f<escaped-key>\x1f<escaped-etag> — the
+// line shape of the per-owner result files (corrupted_objects, ok_objects,
+// mp) and of check_failed.txt / list_parse_failed.txt. key and etag are
+// server fields and are QueryEscape'd (the key may contain \x1f, |, \n; so
+// may an ETag the server garbled); bucket comes from the CLI and stays raw.
+// Same separator and escape rule as the other record files (invariant 22)
+// and renderMultipartOffsets, so every row survives hostile keys.
+//
+// etag is the object's ETag as this run saw it: the MD5 of a regular
+// object; <md5>-<partcnt> of a multipart one; for mp.txt and
+// list_parse_failed.txt whatever the server returned.
 func (o *Output) renderLineFmt(w io.Writer, bucket string, ol ownerLine) {
 	w.Write([]byte(bucket))
 	w.Write([]byte(rowSep))
 	w.Write([]byte(url.QueryEscape(ol.key)))
+	w.Write([]byte(rowSep))
+	w.Write([]byte(url.QueryEscape(ol.etag)))
 }
 
-// renderMultipartOffsets writes bucket\x1fkey\x1fpartcnt\x1foff0\x1foff1... —
-// the exact -backup-file input shape, so corrupted_mp.txt can
-// be fed straight back for re-check or backup. The key is QueryEscape'd
-// (server field); bucket and offsets are tool-safe and raw. strconv.AppendInt
-// into a per-call stack buffer keeps it allocation-free apart from growth.
-// Lines with no offsets (should not happen — corrupted implies probed) fall
-// back to the plain format rather than emitting a malformed partcnt=0 line.
+// renderMultipartOffsets writes
+// bucket\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1foff1... — the exact -backup-file
+// input shape, so corrupted_mp.txt, ok_mp.txt and mp_check_failed.txt can be
+// fed straight back for re-check or backup. The part count is the one in the
+// ETag: a multipart object's ETag is <md5>-<N> with N its number of parts,
+// which is the number of offsets on the row. The key and the ETag are
+// QueryEscape'd (server fields); bucket and offsets are tool-safe and raw.
+// strconv.AppendInt into a per-call stack buffer keeps it allocation-free
+// apart from growth.
+//
+// Lines with no offsets (should not happen — every multipart result implies
+// offsets) fall back to the regular shape rather than emitting a row whose
+// offsets are missing.
 func (o *Output) renderMultipartOffsets(w io.Writer, bucket string, ol ownerLine) {
 	if len(ol.offsets) == 0 {
 		o.renderLineFmt(w, bucket, ol)
@@ -578,9 +595,9 @@ func (o *Output) renderMultipartOffsets(w io.Writer, bucket string, ol ownerLine
 	w.Write([]byte(bucket))
 	w.Write(sep)
 	w.Write([]byte(url.QueryEscape(ol.key)))
-	var buf [20]byte
 	w.Write(sep)
-	w.Write(strconv.AppendInt(buf[:0], int64(len(ol.offsets)), 10))
+	w.Write([]byte(url.QueryEscape(ol.etag)))
+	var buf [20]byte
 	for _, off := range ol.offsets {
 		w.Write(sep)
 		w.Write(strconv.AppendInt(buf[:0], off, 10))
@@ -688,38 +705,38 @@ func (o *Output) openMismatchLog() error {
 	return nil
 }
 
-func (o *Output) WriteCorrupted(ownerID, key string) {
+func (o *Output) WriteCorrupted(ownerID, key, etag string) {
 	if o.corruptedEnabled {
-		o.corruptedCh <- ownerLine{ownerID, key, nil}
+		o.corruptedCh <- ownerLine{ownerID, key, etag, nil}
 	}
 }
 
-// WriteCorruptedMultipart records a corrupted multipart object. offsets are
-// the real part boundaries the probes ran at, written on the line in the
-// -backup-file input shape so the file can be fed straight back for
-// re-check or backup.
-func (o *Output) WriteCorruptedMultipart(ownerID, key string, offsets []int64) {
+// WriteCorruptedMultipart records a corrupted multipart object. The line
+// carries the object's ETag (<md5>-<partcnt>) followed by offsets, the real
+// part boundaries the probes ran at, in the -backup-file input shape so the
+// file can be fed straight back for re-check or backup.
+func (o *Output) WriteCorruptedMultipart(ownerID, key, etag string, offsets []int64) {
 	if o.corruptedMultipartEnabled {
-		o.corruptedMultipartCh <- ownerLine{ownerID, key, offsets}
+		o.corruptedMultipartCh <- ownerLine{ownerID, key, etag, offsets}
 	}
 }
-func (o *Output) WriteMultipartAll(ownerID, key string) {
+func (o *Output) WriteMultipartAll(ownerID, key, etag string) {
 	if o.multipartAllEnabled {
-		o.multipartAllCh <- ownerLine{ownerID, key, nil}
+		o.multipartAllCh <- ownerLine{ownerID, key, etag, nil}
 	}
 }
 
 // WriteMultipartOk records a multipart object that passed its per-part
-// check. offsets are the real part boundaries the probes ran at, written on
-// the line in the same shape as corrupted_mp.txt.
-func (o *Output) WriteMultipartOk(ownerID, key string, offsets []int64) {
+// check: the same line shape as corrupted_mp.txt (ETag, then the real part
+// boundaries the probes ran at).
+func (o *Output) WriteMultipartOk(ownerID, key, etag string, offsets []int64) {
 	if o.multipartOkEnabled {
-		o.multipartOkCh <- ownerLine{ownerID, key, offsets}
+		o.multipartOkCh <- ownerLine{ownerID, key, etag, offsets}
 	}
 }
-func (o *Output) WriteSuccess(ownerID, key string) {
+func (o *Output) WriteSuccess(ownerID, key, etag string) {
 	if o.successEnabled {
-		o.successCh <- ownerLine{ownerID, key, nil}
+		o.successCh <- ownerLine{ownerID, key, etag, nil}
 	}
 }
 
@@ -769,7 +786,7 @@ func (o *Output) WriteListFailedLog(prefix string, statusCode int, s3Code, reqID
 }
 
 // WriteParseFailed records a malformed input line from -check-file / -backup-file
-// (e.g. too few fields, bucket mismatch, non-integer partcnt). Lines go to
+// (e.g. too few fields, bucket mismatch, non-integer offset). Lines go to
 // parse_failed.txt — distinct from list_failed.txt (which is for S3 LIST
 // failures and is -resume-list compatible). parse_failed lines are not
 // auto-resumable; they signal a bad input file needing manual fixing.
@@ -799,24 +816,22 @@ func (o *Output) WriteListParseFailedLog(key, ownerID string, size int64, etag s
 // not parse in mode=offset. Routed to root-level list_parse_failed.txt —
 // distinct from mp.txt (which is for mode=off / type drift) and from
 // parse_failed.txt (which is for malformed -check-file / -backup-file input
-// lines). Line format `bucket\x1fkey` (key QueryEscape'd), aligned with
-// check_failed.txt / mp_check_failed.txt so the file can be fed back to
-// -check-file for retry (the retry HEADs the object and re-derives offsets
-// from the ETag).
-func (o *Output) WriteListParseFailed(key string) {
+// lines). Line format `bucket\x1fkey\x1f<etag>`, the same shape as
+// check_failed.txt: etag is the ETag exactly as the server returned it, the
+// one that did not parse. Both are server fields and are QueryEscape'd.
+func (o *Output) WriteListParseFailed(key, etag string) {
 	if o.listParseFailedEnabled {
-		o.listParseFailedCh <- o.bucket + rowSep + url.QueryEscape(key)
+		o.listParseFailedCh <- o.bucket + rowSep + url.QueryEscape(key) + rowSep + url.QueryEscape(etag)
 	}
 }
 
-// WriteCheckFailed records a failed RangeGet on a regular object. Line format
-// `bkt\x1fkey` (key QueryEscape'd) — aligned with -backup-file's regular-object
-// input, so the file can be fed straight back for backup retry. ETag/Size
-// are NOT included: backup retry HEADs the object to re-obtain them, and
-// including them would break -backup-file's 2-field regular-object shape.
-func (o *Output) WriteCheckFailed(key string) {
+// WriteCheckFailed records a failed RangeGet on a regular object. Line
+// format `bkt\x1fkey\x1f<etag>` — the shape of every regular-object row, so
+// the file can be fed straight back to -check-file or -backup-file. Size is
+// not on the row: the retry HEADs the object for it.
+func (o *Output) WriteCheckFailed(key, etag string) {
 	if o.checkEnabled {
-		o.checkFailedCh <- o.bucket + rowSep + url.QueryEscape(key)
+		o.checkFailedCh <- o.bucket + rowSep + url.QueryEscape(key) + rowSep + url.QueryEscape(etag)
 	}
 }
 func (o *Output) WriteCheckFailedLog(key string, statusCode int, s3Code, reqID string, err error) {
@@ -838,11 +853,11 @@ func (o *Output) WriteCheckFailedLog(key string, statusCode int, s3Code, reqID s
 }
 
 // WriteMpCheckFailed records a failed RangeGet on a multipart object's probe.
-// Line format `bkt\x1fkey\x1fpartcnt\x1foff0\x1foff1...` (key QueryEscape'd,
-// numbers raw) — aligned with corrupted_mp.txt (mode=1 offset / file-input
-// mode) and -backup-file multipart input, so the file can be fed straight
-// back for backup or re-check.
-func (o *Output) WriteMpCheckFailed(key string, offsets []int64) {
+// Line format `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1foff1...` (key and
+// ETag QueryEscape'd, offsets raw) — aligned with corrupted_mp.txt and
+// -backup-file multipart input, so the file can be fed straight back for
+// backup or re-check.
+func (o *Output) WriteMpCheckFailed(key, etag string, offsets []int64) {
 	if !o.mpCheckFailedEnabled {
 		return
 	}
@@ -851,7 +866,7 @@ func (o *Output) WriteMpCheckFailed(key string, offsets []int64) {
 	b = append(b, rowSep...)
 	b = append(b, url.QueryEscape(key)...)
 	b = append(b, rowSep...)
-	b = strconv.AppendInt(b, int64(len(offsets)), 10)
+	b = append(b, url.QueryEscape(etag)...)
 	for _, off := range offsets {
 		b = append(b, rowSep...)
 		b = strconv.AppendInt(b, off, 10)
@@ -916,9 +931,9 @@ func (o *Output) WriteMismatchLog(key string, lineIsMultipart bool, headETag str
 	reason := "input line and HEAD ETag disagree on object type"
 	switch {
 	case !lineIsMultipart && headIsMultipart:
-		reason = "line is regular (bkt|key) but HEAD ETag is multipart-style: use bkt|key|partcnt|offset0|... lines for multipart objects"
+		reason = "line is regular (no offsets) but HEAD ETag is multipart-style: a multipart object's row is bkt\\x1fkey\\x1f<md5>-<partcnt>\\x1foffset0\\x1f..."
 	case lineIsMultipart && !headIsMultipart:
-		reason = "line declares multipart (partcnt present) but HEAD ETag is a plain MD5: object type changed since the check run"
+		reason = "line declares multipart (offsets present) but HEAD ETag is a plain MD5: object type changed since the check run"
 	}
 	attrs := []any{
 		slog.String("bucket", orDash(o.bucket)),

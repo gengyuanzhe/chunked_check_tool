@@ -19,8 +19,8 @@ import (
 // mode's job is only to preserve the bytes.
 //
 // The three result .txt files (backup_ok / backup_failed / mismatch) all
-// carry the task's raw input line verbatim (bkt|key or
-// bkt|key|partcnt|offsets...) — the outputs stay shape-compatible with the
+// carry the task's raw input line verbatim (bkt\x1fkey\x1f<etag> or
+// bkt\x1fkey\x1f<etag>\x1foffsets...) — the outputs stay shape-compatible with the
 // input, so backup_failed.txt can be fed straight back into -backup-file
 // for a retry (it carries the offsets), and mismatch.txt into -check-file
 // (the object changed since the check run — re-check its current state).

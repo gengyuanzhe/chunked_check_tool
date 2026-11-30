@@ -14,41 +14,46 @@ import (
 // task with the line's offsets. Malformed cases are inherited from
 // parseMixedLine/parseMultipartLine via delegation.
 func TestParseCheckFileLine(t *testing.T) {
-	const bkt = "mybucket"
+	const (
+		bkt = "mybucket"
+		md5 = "0123456789abcdef0123456789abcdef"
+	)
 	cases := []struct {
 		name     string
 		line     string
 		wantKey  string
+		wantETag string
 		wantMp   bool
 		wantOffs []int64
 		wantErr  string
 	}{
 		{
-			name:    "regular line",
-			line:    "mybucket\x1fk1",
-			wantKey: "k1",
-			wantMp:  false,
+			name:     "regular line",
+			line:     "mybucket\x1fk1\x1f" + md5,
+			wantKey:  "k1",
+			wantETag: md5,
 		},
 		{
 			name:     "multipart line",
-			line:     "mybucket\x1fmp1\x1f2\x1f0\x1f5242880",
+			line:     "mybucket\x1fmp1\x1f" + md5 + "-2\x1f0\x1f5242880",
 			wantKey:  "mp1",
+			wantETag: md5 + "-2",
 			wantMp:   true,
 			wantOffs: []int64{0, 5242880},
 		},
 		{
 			name:    "bucket mismatch regular",
-			line:    "other\x1fk1",
+			line:    "other\x1fk1\x1f" + md5,
 			wantErr: "bucket mismatch",
 		},
 		{
 			name:    "bucket mismatch multipart",
-			line:    "other\x1fk\x1f1\x1f0",
+			line:    "other\x1fk\x1f" + md5 + "-1\x1f0",
 			wantErr: "bucket mismatch",
 		},
 		{
 			name:    "empty key regular",
-			line:    "mybucket\x1f",
+			line:    "mybucket\x1f\x1f" + md5,
 			wantErr: "empty key",
 		},
 		{
@@ -57,14 +62,20 @@ func TestParseCheckFileLine(t *testing.T) {
 			wantErr: "too few fields",
 		},
 		{
+			// A row without an ETag is what an earlier version wrote.
+			name:    "regular line without an etag",
+			line:    "mybucket\x1fk1",
+			wantErr: "too few fields",
+		},
+		{
 			// Delegated multipart validation.
 			name:    "offset0 not zero",
-			line:    "mybucket\x1fk\x1f1\x1f100",
+			line:    "mybucket\x1fk\x1f" + md5 + "-1\x1f100",
 			wantErr: "offset0 must be 0",
 		},
 		{
-			name:    "offset count mismatch",
-			line:    "mybucket\x1fk\x1f3\x1f0\x1f5",
+			name:    "offset count differs from the etag's part count",
+			line:    "mybucket\x1fk\x1f" + md5 + "-3\x1f0\x1f5",
 			wantErr: "offset count != partcnt",
 		},
 		{
@@ -94,6 +105,9 @@ func TestParseCheckFileLine(t *testing.T) {
 			}
 			if task.Key != c.wantKey {
 				t.Errorf("Key=%q want %q", task.Key, c.wantKey)
+			}
+			if task.LineETag != c.wantETag {
+				t.Errorf("LineETag=%q want %q", task.LineETag, c.wantETag)
 			}
 			if task.IsMultipart != c.wantMp {
 				t.Errorf("IsMultipart=%v want %v", task.IsMultipart, c.wantMp)
@@ -130,10 +144,11 @@ func TestCheckFileSourceRunEndToEnd(t *testing.T) {
 	}
 	stats := NewStats()
 
-	content := "mybucket\x1freg1\n" +
-		"mybucket\x1fmp1\x1f2\x1f0\x1f5242880\n" +
-		"mybucket\x1fbad\x1f1\x1f100\n" +
-		"mybucket\x1freg2\n"
+	const md5 = "0123456789abcdef0123456789abcdef"
+	content := "mybucket\x1freg1\x1f" + md5 + "\n" +
+		"mybucket\x1fmp1\x1f" + md5 + "-2\x1f0\x1f5242880\n" +
+		"mybucket\x1fbad\x1f" + md5 + "-1\x1f100\n" + // offset0 must be 0
+		"mybucket\x1freg2\x1f" + md5 + "\n"
 	filePath := filepath.Join(dir, "check.txt")
 	if err := os.WriteFile(filePath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
@@ -183,7 +198,7 @@ func TestCheckFileSourceRunEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "mybucket\x1fbad\x1f1\x1f100") {
-		t.Errorf("parse_failed.txt = %q, want substring %q", string(data), "mybucket\x1fbad\x1f1\x1f100")
+	if !strings.Contains(string(data), "mybucket\x1fbad\x1f"+md5+"-1\x1f100") {
+		t.Errorf("parse_failed.txt = %q, want the malformed line", string(data))
 	}
 }

@@ -261,11 +261,11 @@ func TestBackupCheckerMismatchLogsHeadETag(t *testing.T) {
 		"line_is_multipart=false",
 		"head_etag=0123456789abcdef0123456789abcdef-2",
 		"head_size=10",
-		"line is regular (bkt|key) but HEAD ETag is multipart-style",
+		"line is regular (no offsets) but HEAD ETag is multipart-style",
 		"key=k2",
 		"line_is_multipart=true",
 		"head_etag=0123456789abcdef0123456789abcdef",
-		"line declares multipart (partcnt present) but HEAD ETag is a plain MD5",
+		"line declares multipart (offsets present) but HEAD ETag is a plain MD5",
 	} {
 		if !strings.Contains(logContent, want) {
 			t.Errorf("mismatch.log missing %q:\n%s", want, logContent)

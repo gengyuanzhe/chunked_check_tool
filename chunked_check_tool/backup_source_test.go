@@ -11,50 +11,63 @@ import (
 )
 
 func TestParseBackupFileLine(t *testing.T) {
-	const bkt = "mybucket"
+	const (
+		bkt = "mybucket"
+		md5 = "0123456789abcdef0123456789abcdef"
+	)
 	cases := []struct {
 		name     string
 		line     string
 		wantKey  string
+		wantETag string
 		wantMP   bool
 		wantOffs []int64
 		wantErr  string // empty means no error; substring match on Reason
 	}{
 		{
-			name:    "regular two fields",
-			line:    "mybucket\x1fk1",
-			wantKey: "k1",
-			wantMP:  false,
+			name:     "regular",
+			line:     "mybucket\x1fk1\x1f" + md5,
+			wantKey:  "k1",
+			wantETag: md5,
 		},
 		{
-			name:    "regular key with path",
-			line:    "mybucket\x1fdir/sub/obj.bin",
-			wantKey: "dir/sub/obj.bin",
-			wantMP:  false,
+			name:     "regular key with path",
+			line:     "mybucket\x1fdir/sub/obj.bin\x1f" + md5,
+			wantKey:  "dir/sub/obj.bin",
+			wantETag: md5,
 		},
 		{
 			name:     "multipart single part",
-			line:     "mybucket\x1fk1\x1f1\x1f0",
+			line:     "mybucket\x1fk1\x1f" + md5 + "-1\x1f0",
 			wantKey:  "k1",
+			wantETag: md5 + "-1",
 			wantMP:   true,
 			wantOffs: []int64{0},
 		},
 		{
 			name:     "multipart three parts increasing",
-			line:     "mybucket\x1fpath/obj\x1f3\x1f0\x1f5242880\x1f10485760",
+			line:     "mybucket\x1fpath/obj\x1f" + md5 + "-3\x1f0\x1f5242880\x1f10485760",
 			wantKey:  "path/obj",
+			wantETag: md5 + "-3",
 			wantMP:   true,
 			wantOffs: []int64{0, 5242880, 10485760},
 		},
 		{
 			name:    "regular bucket mismatch",
-			line:    "other\x1fk",
+			line:    "other\x1fk\x1f" + md5,
 			wantErr: "bucket mismatch",
 		},
 		{
 			name:    "multipart bucket mismatch",
-			line:    "other\x1fk\x1f1\x1f0",
+			line:    "other\x1fk\x1f" + md5 + "-1\x1f0",
 			wantErr: "bucket mismatch",
+		},
+		{
+			// Rows without an ETag are what an earlier version wrote. They
+			// are not read: files from that version go through its binary.
+			name:    "regular row without an etag",
+			line:    "mybucket\x1fk1",
+			wantErr: "too few fields",
 		},
 		{
 			name:    "single field",
@@ -68,42 +81,56 @@ func TestParseBackupFileLine(t *testing.T) {
 		},
 		{
 			name:    "regular empty key",
-			line:    "mybucket\x1f",
+			line:    "mybucket\x1f\x1f" + md5,
 			wantErr: "empty key",
 		},
-		// multipart validation errors are delegated to parseMultipartLine —
-		// spot-check the main rules to lock the delegation in place.
+		{
+			// A multipart ETag on a row without offsets: the offsets are
+			// missing, the object cannot be checked or relayed by parts.
+			name:    "regular row with a multipart etag",
+			line:    "mybucket\x1fk\x1f" + md5 + "-2",
+			wantErr: "not a regular ETag",
+		},
+		{
+			// The multipart row an earlier version wrote: a bare part count
+			// where the ETag goes.
+			name:    "multipart row with a bare part count",
+			line:    "mybucket\x1fk\x1f1\x1f0",
+			wantErr: "not a multipart ETag",
+		},
+		{
+			name:    "multipart row whose etag has no part count",
+			line:    "mybucket\x1fk\x1f" + md5 + "\x1f0",
+			wantErr: "not a multipart ETag",
+		},
+		// The multipart rules are parseMultipartLine's — spot-check the
+		// main ones to lock the delegation in place.
 		{
 			// The delegation must carry the empty-key rule too — a
 			// multipart line with an empty key previously leaked through to
 			// per-object HEAD/GET failures.
 			name:    "multipart empty key",
-			line:    "mybucket\x1f\x1f1\x1f0",
+			line:    "mybucket\x1f\x1f" + md5 + "-1\x1f0",
 			wantErr: "empty key",
 		},
 		{
-			name:    "partcnt not integer",
-			line:    "mybucket\x1fk\x1fx\x1f0",
-			wantErr: "partcnt not an integer",
+			name:    "etag invalid escape",
+			line:    "mybucket\x1fk\x1fabc%ZZ-1\x1f0",
+			wantErr: "etag invalid escape",
 		},
 		{
-			name:    "partcnt zero",
-			line:    "mybucket\x1fk\x1f0",
-			wantErr: "partcnt must be >= 1",
-		},
-		{
-			name:    "offset count mismatch",
-			line:    "mybucket\x1fk\x1f3\x1f0\x1f5242880",
+			name:    "offset count differs from the etag's part count",
+			line:    "mybucket\x1fk\x1f" + md5 + "-3\x1f0\x1f5242880",
 			wantErr: "offset count != partcnt",
 		},
 		{
 			name:    "offset0 not zero",
-			line:    "mybucket\x1fk\x1f1\x1f100",
+			line:    "mybucket\x1fk\x1f" + md5 + "-1\x1f100",
 			wantErr: "offset0 must be 0",
 		},
 		{
 			name:    "offsets not strictly increasing",
-			line:    "mybucket\x1fk\x1f2\x1f0\x1f0",
+			line:    "mybucket\x1fk\x1f" + md5 + "-2\x1f0\x1f0",
 			wantErr: "offsets must be strictly increasing",
 		},
 	}
@@ -116,6 +143,9 @@ func TestParseBackupFileLine(t *testing.T) {
 				}
 				if task.Key != c.wantKey {
 					t.Errorf("Key=%q want %q", task.Key, c.wantKey)
+				}
+				if task.ETag != c.wantETag {
+					t.Errorf("ETag=%q want %q", task.ETag, c.wantETag)
 				}
 				if task.IsMultipart != c.wantMP {
 					t.Errorf("IsMultipart=%v want %v", task.IsMultipart, c.wantMP)
@@ -156,12 +186,13 @@ func TestBackupSourceRunEndToEnd(t *testing.T) {
 	stats := NewStats()
 
 	// Mixed file: 2 regular + 2 multipart valid, 1 malformed each kind.
-	content := "mybucket\x1freg1\n" +
-		"mybucket\x1fmp1\x1f1\x1f0\n" +
-		"mybucket\x1fdir%2Freg2.bin\n" +
-		"mybucket\x1fmp2\x1f3\x1f0\x1f5242880\x1f10485760\n" +
-		"mybucket\x1fbad\x1f1\x1f100\n" +
-		"otherbucket|reg3\n"
+	const md5 = "0123456789abcdef0123456789abcdef"
+	content := "mybucket\x1freg1\x1f" + md5 + "\n" +
+		"mybucket\x1fmp1\x1f" + md5 + "-1\x1f0\n" +
+		"mybucket\x1fdir%2Freg2.bin\x1f" + md5 + "\n" +
+		"mybucket\x1fmp2\x1f" + md5 + "-3\x1f0\x1f5242880\x1f10485760\n" +
+		"mybucket\x1fbad\x1f" + md5 + "-1\x1f100\n" + // offset0 must be 0
+		"otherbucket\x1freg3\x1f" + md5 + "\n" // bucket mismatch
 	filePath := filepath.Join(dir, "backup.txt")
 	if err := os.WriteFile(filePath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
@@ -197,8 +228,14 @@ func TestBackupSourceRunEndToEnd(t *testing.T) {
 		t.Errorf("task3 = %+v, want mp2 multipart 3 offsets", got[3])
 	}
 	// RawLine preserved verbatim for mismatch output.
-	if got[3].RawLine != "mybucket\x1fmp2\x1f3\x1f0\x1f5242880\x1f10485760" {
+	const mp2Row = "mybucket\x1fmp2\x1f" + md5 + "-3\x1f0\x1f5242880\x1f10485760"
+	if got[3].RawLine != mp2Row {
 		t.Errorf("RawLine = %q, want original line", got[3].RawLine)
+	}
+	// The ETag field is carried through: it is what the row says the
+	// object's ETag was when the run that wrote it saw the object.
+	if got[3].ETag != md5+"-3" {
+		t.Errorf("ETag = %q, want %q", got[3].ETag, md5+"-3")
 	}
 	// Malformed lines → parse_failed + IncrParseFailed (2 of them).
 	if got := stats.Snapshot().ParseFailed; got != 2 {
@@ -216,10 +253,10 @@ func TestBackupSourceRunEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(failedContent), "mybucket\x1fbad\x1f1\x1f100") {
+	if !strings.Contains(string(failedContent), "mybucket\x1fbad\x1f"+md5+"-1\x1f100") {
 		t.Errorf("parse_failed.txt missing malformed multipart line: %q", failedContent)
 	}
-	if !strings.Contains(string(failedContent), "otherbucket|reg3") {
+	if !strings.Contains(string(failedContent), "otherbucket\x1freg3\x1f"+md5) {
 		t.Errorf("parse_failed.txt missing bucket-mismatch line: %q", failedContent)
 	}
 }

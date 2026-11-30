@@ -74,7 +74,7 @@ func TestRunCheckFileDispatch(t *testing.T) {
 	}
 
 	checkPath := filepath.Join(dir, "check.txt")
-	if err := os.WriteFile(checkPath, []byte("wrongbucket|k\n"), 0644); err != nil {
+	if err := os.WriteFile(checkPath, []byte("wrongbucket\x1fk\x1f0123456789abcdef0123456789abcdef\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -98,8 +98,9 @@ func TestRunCheckFileDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read parse_failed.txt: %v", err)
 	}
-	if !strings.Contains(string(content), "wrongbucket|k") {
-		t.Errorf("parse_failed.txt = %q, want substring %q", string(content), "wrongbucket|k")
+	const wrongBucketRow = "wrongbucket\x1fk\x1f0123456789abcdef0123456789abcdef"
+	if !strings.Contains(string(content), wrongBucketRow) {
+		t.Errorf("parse_failed.txt = %q, want substring %q", string(content), wrongBucketRow)
 	}
 }
 
@@ -132,13 +133,22 @@ func TestRunCheckFileEndToEnd(t *testing.T) {
 		ListConcurrency:    2,
 		ListAPIVersion:     2,
 	}
+	// The rows are what a check run writes: the object's ETag after the
+	// key, <md5>-<partcnt> before the offsets of a multipart object.
+	// driftreg's row was written while that object was still multipart and
+	// driftmp's while it was still regular; both were rewritten since.
+	const mpETag1 = "0123456789abcdef0123456789abcdef-1"
+	regcorruptRow := "srcbucket\x1fregcorrupt\x1f" + md5Hex([]byte(corruptBody))
+	mpcorruptRow := "srcbucket\x1fmpcorrupt\x1f" + mpETag1 + "\x1f0"
+	mpcleanRow := "srcbucket\x1fmpclean\x1f" + mpETag1 + "\x1f0"
+	badRow := "srcbucket\x1fbad\x1f" + mpETag1 + "\x1f100" // the first offset must be 0
 	checkPath := filepath.Join(dir, "check.txt")
-	content := "srcbucket\x1fregcorrupt\n" +
-		"srcbucket\x1fmpcorrupt\x1f1\x1f0\n" +
-		"srcbucket\x1fmpclean\x1f1\x1f0\n" +
-		"srcbucket\x1fdriftreg\x1f1\x1f0\n" +
-		"srcbucket\x1fdriftmp\n" +
-		"srcbucket\x1fbad\x1f1\x1f100\n"
+	content := regcorruptRow + "\n" +
+		mpcorruptRow + "\n" +
+		mpcleanRow + "\n" +
+		"srcbucket\x1fdriftreg\x1f" + mpETag1 + "\x1f0\n" +
+		"srcbucket\x1fdriftmp\x1f" + md5Hex([]byte("the regular body this key had when the row was written")) + "\n" +
+		badRow + "\n"
 	if err := os.WriteFile(checkPath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -147,12 +157,29 @@ func TestRunCheckFileEndToEnd(t *testing.T) {
 		t.Fatalf("run returned err: %v", err)
 	}
 
-	assertFileContent(t, dir, filepath.Join("_unknown", "corrupted_objects.txt"), "srcbucket\x1fregcorrupt\n")
-	assertFileContent(t, dir, filepath.Join("_unknown", "corrupted_mp.txt"), "srcbucket\x1fmpcorrupt\x1f1\x1f0\n")
-	assertFileContent(t, dir, filepath.Join("_unknown", "ok_mp.txt"), "srcbucket\x1fmpclean\x1f1\x1f0\n")
-	assertFileContent(t, dir, filepath.Join("_unknown", "ok_objects.txt"), "srcbucket\x1fdriftreg\n")
-	assertFileContent(t, dir, filepath.Join("_unknown", "mp.txt"), "srcbucket\x1fdriftmp\n")
-	assertFileContent(t, dir, "parse_failed.txt", "srcbucket\x1fbad\x1f1\x1f100\n")
+	// The rows of the drifted objects carry the ETag of what the object is
+	// now, which only the HEAD knows.
+	driftregRow := "srcbucket\x1fdriftreg\x1f" + md5Hex([]byte("now a regular object"))
+	driftmpRow := "srcbucket\x1fdriftmp\x1f0123456789abcdef0123456789abcdef-2"
+	assertFileContent(t, dir, filepath.Join("_unknown", "corrupted_objects.txt"), regcorruptRow+"\n")
+	assertFileContent(t, dir, filepath.Join("_unknown", "corrupted_mp.txt"), mpcorruptRow+"\n")
+	assertFileContent(t, dir, filepath.Join("_unknown", "ok_mp.txt"), mpcleanRow+"\n")
+	assertFileContent(t, dir, filepath.Join("_unknown", "ok_objects.txt"), driftregRow+"\n")
+	assertFileContent(t, dir, filepath.Join("_unknown", "mp.txt"), driftmpRow+"\n")
+	assertFileContent(t, dir, "parse_failed.txt", badRow+"\n")
+
+	// Every row the run wrote is one -check-file reads back: these files are
+	// the retry input. The one exception is mp.txt: its rows carry a
+	// multipart ETag and no offsets, so there is nothing to check. The reader
+	// says so instead of taking the object round to mp.txt again.
+	for _, row := range []string{regcorruptRow, mpcorruptRow, mpcleanRow, driftregRow} {
+		if _, err := parseCheckFileLine(row, "srcbucket", 1); err != nil {
+			t.Errorf("the tool cannot read back the row it wrote, %q: %v", row, err)
+		}
+	}
+	if _, err := parseCheckFileLine(driftmpRow, "srcbucket", 1); err == nil || !strings.Contains(err.Error(), "part offsets") {
+		t.Errorf("the mp.txt row %q reads back with err %v, want a malformed-line error naming the missing part offsets", driftmpRow, err)
+	}
 
 	out := buf.String()
 	for _, want := range []string{
@@ -200,9 +227,10 @@ func TestRunCheckFileInputReadErrorFailsTheRun(t *testing.T) {
 	cfg := &Config{Endpoints: []string{host}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir, IsCheck: true,
 		CheckConcurrency: 2, ListConcurrency: 2, ListAPIVersion: 2}
 	checkPath := filepath.Join(dir, "check.txt")
-	content := "srcbucket\x1freg1\n" +
+	reg1Row := "srcbucket\x1freg1\x1f" + md5Hex([]byte("clean"))
+	content := reg1Row + "\n" +
 		"srcbucket\x1f" + strings.Repeat("k", 1<<20) + "\n" + // line 2: over the limit
-		"srcbucket\x1freg1\n" // line 3: never reached
+		reg1Row + "\n" // line 3: never reached
 	if err := os.WriteFile(checkPath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +240,7 @@ func TestRunCheckFileInputReadErrorFailsTheRun(t *testing.T) {
 		t.Fatalf("run error = %v, want a read error naming line 2", err)
 	}
 	// Line 1 was processed; line 3 was not.
-	assertFileContent(t, dir, filepath.Join("_unknown", "ok_objects.txt"), "srcbucket\x1freg1\n")
+	assertFileContent(t, dir, filepath.Join("_unknown", "ok_objects.txt"), reg1Row+"\n")
 	if !strings.Contains(buf.String(), "read: 1") {
 		t.Errorf("summary missing read: 1\nfull:\n%s", buf.String())
 	}
@@ -247,8 +275,8 @@ func TestRunCheckFileProgressLine(t *testing.T) {
 		ListAPIVersion:   2,
 	}
 	checkPath := filepath.Join(dir, "check.txt")
-	content := "srcbucket\x1fmp1\x1f1\x1f0\n" +
-		"srcbucket\x1fmpclean\x1f1\x1f0\n"
+	content := "srcbucket\x1fmp1\x1f0123456789abcdef0123456789abcdef-1\x1f0\n" +
+		"srcbucket\x1fmpclean\x1f0123456789abcdef0123456789abcdef-1\x1f0\n"
 	if err := os.WriteFile(checkPath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}

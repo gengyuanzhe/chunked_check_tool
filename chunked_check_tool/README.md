@@ -39,11 +39,18 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_tool-linux-arm64 .
 | `-c` | 是 | 配置文件路径                                                       |
 | `-bkt` | 是 | 桶名                                                               |
 | `-prefix` | 否 | 列举前缀，默认空（整个桶）                                         |
-| `-check-file` | 否 | 重查文件路径；mixed 格式（`bkt\x1fkey` 普通行 / `bkt\x1fkey\x1fpartcnt\x1foff...` 多段行），即 check_failed.txt + mp_check_failed.txt + mismatch.txt 的统一重试载体；需 `is_check=true`（见 `## check-file 模式`） |
+| `-check-file` | 否 | 重查文件路径；mixed 格式（`bkt\x1fkey\x1f<etag>` 普通行 / `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff...` 多段行），即 check_failed.txt + mp_check_failed.txt + mismatch.txt 的统一重试载体；需 `is_check=true`（见 `## check-file 模式`） |
 | `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 判型 + 中转 + ETag 终验，**不探测损坏**；需配置 `backup_bucket`（见 `## backup-file 模式`） |
 | `-resume-list` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1ftoken`（第一页失败时为单字段 `prefix`），工具按 `(prefix, token)` 重新 seed 进 BFS 队列，从失败页的 continuation token 续页，避免重复枚举已成功的前几页 |
 
-> **行分隔符**：工具内所有 `bkt|key|partcnt|off...` 形式的行格式都改用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。Server 字段（key/prefix/token）写入文件时按 `url.QueryEscape` 转义，读取侧 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。owner 非空时为 `[a-z0-9]+`，不编不解。
+> **行分隔符**：工具内所有 `bkt|key|partcnt|off...` 形式的行格式都改用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。Server 字段（key/prefix/token/ETag）写入文件时按 `url.QueryEscape` 转义，读取侧 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。owner 非空时为 `[a-z0-9]+`，不编不解。
+
+> **每个对象行都带 ETag**（2026-11-30 起）：第三个字段是对象的 ETag，普通对象是它的 MD5，多段对象是 `<md5>-<partcnt>`（分段数在 ETag 里）；多段行在 ETag 后面是各段的 offsets。
+>
+>     bkt\x1fkey\x1f<md5>                                    # 普通对象
+>     bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1foff1\x1f...   # 多段对象
+>
+> 行尾没有 ETag 的对象行是旧版本写的，新版本不读：喂给 `-check-file` / `-backup-file` 会进 `parse_failed.txt`。要处理旧文件，用旧版本的二进制。
 
 ## 配置
 
@@ -114,10 +121,12 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 `-check-file <path>` 是 check 失败对象的统一重试入口（也是任意外部清单的检查入口）。输入是 **mixed 格式**（与 `-backup-file` 完全一致，按字段数自描述，字段分隔符 `\x1f`）：
 
-    bkt\x1fkey                          # 普通对象（check_failed.txt 的行格式）
-    bkt\x1fkey\x1fpartcnt\x1foffset0\x1foffset1\x1f...  # 多段对象（mp_check_failed.txt / corrupted_mp.txt 的行格式）
+    bkt\x1fkey\x1f<md5>                                          # 普通对象（check_failed.txt 的行格式）
+    bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset0\x1foffset1\x1f...   # 多段对象（mp_check_failed.txt / corrupted_mp.txt 的行格式）
 
 典型输入 = 上一轮（或多轮）运行产出的 `check_failed.txt` + `mp_check_failed.txt` + `mismatch.txt` 的并集。
+
+读入时检查每一行：普通行的 ETag 必须是 32 位小写 hex；多段行的 ETag 必须是 `<md5>-<partcnt>`，offsets 的个数必须等于 partcnt。不满足的行进 `parse_failed.txt`。所以 `mp.txt` 的行要先补上 offsets 才能喂进来。
 
 行为 = **重新检查对象当前状态**：
 
@@ -125,7 +134,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
   - HEAD 普通 → 按 head+tail 探测（行内 offsets 忽略）→ `corrupted_objects.txt` / `ok_objects.txt` / `check_failed.txt`
   - HEAD 多段 + 行有 offsets → 每 part offset 一次探测 → `corrupted_mp.txt`（带 offsets）/ `ok_mp.txt`（带 offsets）/ `mp_check_failed.txt`
   - HEAD 多段 + 行无 offsets（普通行漂移成多段）→ 写 `mp.txt` 不认干净（无边界无法逐段验证）
-- HEAD 失败按**行声明的类型**分流：普通行 → `check_failed.txt`（`bkt\x1fkey`）；多段行 → `mp_check_failed.txt`（保留 offsets）——两个文件都可再喂回本模式循环重试
+- HEAD 失败按**行声明的类型**分流：普通行 → `check_failed.txt`（`bkt\x1fkey\x1f<etag>`）；多段行 → `mp_check_failed.txt`（ETag 和 offsets 都保留）——两个文件都可再喂回本模式循环重试
 - 无 S3 LIST，无需配 `multipart_check_mode`（offsets 来自输入行）；结果文件落在 `_unknown/` 子目录（行内无 owner）
 - **成功和失败都记录**：`ok_objects.txt` / `ok_mp.txt` 恒写，不受 `is_success_log` / `is_multipart_success_log` 控制（两个开关只管主扫描），与失败文件、备份模式一致
 - **输入文件读不出来时，进程以退出码 1 结束**：文件打不开，或读取中途出错（例如某一行超过 1 MiB 的长度上限）时，已读入的行照常处理、汇总照常打印，然后报错退出，错误信息带文件路径和出错的行号。坏行不属于这种情况：坏行写 `parse_failed.txt` 后继续
@@ -139,8 +148,8 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 `-backup-file <path>` 把输入列表里的对象**原样中转**到 `backup_bucket`（客户端下载再上传，并做 ETag 终验）。输入文件每行格式（两种可混排，与 `-check-file` 相同，字段分隔符 `\x1f`）：
 
-    bkt\x1fkey                          # 普通对象（即上一轮 <ownerID>/corrupted_objects.txt 的行）
-    bkt\x1fkey\x1fpartcnt\x1foffset0\x1foffset1\x1f...  # 多段对象（corrupted_mp.txt 的行，自带真实 part 边界）
+    bkt\x1fkey\x1f<md5>                                          # 普通对象（即上一轮 <ownerID>/corrupted_objects.txt 的行）
+    bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset0\x1foffset1\x1f...   # 多段对象（corrupted_mp.txt 的行，自带真实 part 边界）
 
 **本模式不做损坏探测**：输入列表是检查阶段的产物（`corrupted_objects.txt` + `corrupted_mp.txt` 跨轮并集），对象是否损坏已在检查阶段判定，备份的职责只是保字节。普通行与多段行一视同仁直接中转。
 
@@ -148,7 +157,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 1. 启动时先把输入列表文件**流式**上传到 `backup_bucket` 的 `.backup_lists/<原名>_<YYYYMMDD_HHMMSS>.txt`（磁盘直读、不进内存——损坏清单可能有数 GB；失败则中止，不处理任何对象）
 2. 逐对象 HEAD，以 ETag 判型（32 位小写 hex = 普通，其余 = 多段）
-3. 输入类型校验（mismatch）：输入行声明的对象类型（2 字段=普通，带 partcnt=多段）与 HEAD 判型不一致（对象在检查后被改写）→ 原始行写入 `mismatch.txt`，结构化诊断写入 `mismatch.log`，跳过该对象。**mismatch 行可喂 `-check-file` 重查当前状态**。这是对输入列表的校验，与第 6 步 ETag 终验失败（`backup_failed.txt`，stage=etag）是两回事
+3. 输入类型校验（mismatch）：输入行声明的对象类型（没有 offsets=普通，带 offsets=多段）与 HEAD 判型不一致（对象在检查后被改写）→ 原始行写入 `mismatch.txt`，结构化诊断写入 `mismatch.log`，跳过该对象。**mismatch 行可喂 `-check-file` 重查当前状态**。这是对输入列表的校验，与第 6 步 ETag 终验失败（`backup_failed.txt`，stage=etag）是两回事
 4. 中转 = 客户端下载再上传（非服务端 copy）：
    - 普通对象：整对象流式 GET → 单次 PUT，流式转发不缓冲
    - 多段对象：按行内 offsets 分段，第 i 段 = `[offset_i, offset_{i+1})`，末段到对象末尾；逐段流式 GET → UploadPart，最后 CompleteMultipartUpload
@@ -158,13 +167,13 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 约束与说明：
 
 - 四个文件 flag（`-check-file`/`-backup-file`/`-resume-list`/`-resume-journal`）互斥；配置必须含非空 `backup_bucket` 与 `backup_output_dir`
-- 三个备份结果文件（`backup_ok.txt`/`backup_failed.txt`/`mismatch.txt`）均写入**原始输入行**（`bkt\x1fkey` 或 `bkt\x1fkey\x1fpartcnt\x1foffset…`），与输入文件同构：`backup_failed.txt` 可直接作为 `-backup-file` 输入重试失败对象（行内自带 offsets）；`.log` 文件保持结构化（key + 错误详情）
+- 三个备份结果文件（`backup_ok.txt`/`backup_failed.txt`/`mismatch.txt`）均写入**原始输入行**（`bkt\x1fkey\x1f<etag>` 或 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset…`），与输入文件同构：`backup_failed.txt` 可直接作为 `-backup-file` 输入重试失败对象（行内自带 offsets）；`.log` 文件保持结构化（key + 错误详情）
 - HEAD/中转失败 → 原始输入行写入 `backup_failed.txt`，`backup_failed.log` 记录失败阶段（head/upload/etag）与错误；多段中转失败会 AbortMultipartUpload 清理未完成分片
 - 坏行（格式错误/bkt 不匹配）与文件模式一致：写入 `parse_failed.txt` 并跳过
 - **输入文件读不出来时，进程以退出码 1 结束**：读取中途出错（例如某一行超过 1 MiB）时，已读入的行照常备份、汇总照常打印，然后报错退出，错误信息带行号。文件不存在时更早失败，因为归档上传那一步会先打开它
 - 复用 `check_concurrency` 作为备份 worker 数；节点故障轮询仅覆盖请求发起阶段——流式中转一旦开始，中途故障不重试（流不可重放），整对象记为失败
 - S3 多段约束：非末段必须 ≥5MB。输入行语义是原始 part 边界（原上传本来合规）；喂入非末段小于 5MB 的行会被 S3 拒绝（EntityTooSmall）→ `backup_failed`
-- `mp.txt`（mode=0 未验证多段、`-check-file` 时普通行 HEAD 判多段的漂移对象）**无 offsets，无法自动中转**（ETag 终验对不上），需人工补 part 边界后走 `-check-file`/`-backup-file`。mode=1 ETag 解析失败的对象落到根目录 `list_parse_failed.txt`（同样无 offsets，无法自动中转）
+- `mp.txt`（mode=0 未验证多段、`-check-file` 时普通行 HEAD 判多段的漂移对象）**无 offsets，无法自动中转**（ETag 终验对不上），需人工补 part 边界后走 `-check-file`/`-backup-file`；不补直接喂进去，这些行会进 `parse_failed.txt`。mode=1 ETag 解析失败的对象落到根目录 `list_parse_failed.txt`（同样无 offsets，无法自动中转）
 - 观测指标（无 S3 LIST，不显示 `list_*`）：进度行 `[progress] read=X list_failed=… backup_ok=… backup_failed=… backup_mismatch=… get_calls=… get_avg_ms=… (backed=N) q=obj:… lf:… bok:… bfail:… mm:…`；汇总 `read: X` + `list_failed` + `get_calls` + `backup_ok: N backup_failed: N backup_mismatch: N`
 - **中断恢复**：进程不拦截信号，Ctrl-C / kill 都是立即退出；重跑同一输入文件即可（探测/中转幂等，重复中转 = 覆盖写）。输入很大时用差集只重跑没备份成功的对象，见下方「kill -9 后的续跑」
 
@@ -250,11 +259,11 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 ├── list_failed.txt             # 列举失败 `prefix\x1ftoken`；token 是失败页的 continuationToken（第一页失败/未启动时为单字段 prefix）。未配 `-prefix` 时根 prefix 失败写空行（合法条目，可喂 `-resume-list` 续跑）
 ├── list_failed.log             # 列举失败结构化错误
 ├── parse_failed.txt            # -check-file / -backup-file / -resume-list 输入解析失败的原始行（坏行、bkt 不匹配、whitespace-only 行、无效 %XX 转义）；不可自动续跑，需人工修输入文件
-├── check_failed.txt            # 普通对象 RangeGet 失败 `bkt\x1fkey`（可直喂 -check-file / -backup-file 普通对象输入）
+├── check_failed.txt            # 普通对象 RangeGet 失败 `bkt\x1fkey\x1f<md5>`（可直喂 -check-file / -backup-file 普通对象输入）
 ├── check_failed.log            # 普通对象 RangeGet 失败结构化错误
-├── mp_check_failed.txt         # 多段分段 RangeGet 失败 `bkt\x1fkey\x1fpartcnt\x1foff0\x1f...`（可直喂 -check-file / -backup-file 多段输入）
+├── mp_check_failed.txt         # 多段分段 RangeGet 失败 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1f...`（可直喂 -check-file / -backup-file 多段输入）
 ├── mp_check_failed.log         # 多段分段 RangeGet 失败结构化错误
-├── list_parse_failed.txt       # mode=offset 多段 ETag 解析失败 `bkt\x1fkey`（无 offsets，无法自动中转；喂回 -check-file 只会落到 mp.txt，要检查需人工补 part 边界）
+├── list_parse_failed.txt       # mode=offset 多段 ETag 解析失败 `bkt\x1fkey\x1f<服务端返回的原始 ETag>`（无 offsets，无法自动中转；直接喂回 -check-file 会进 parse_failed.txt，要检查需人工补 part 边界）
 ├── list_parse_failed.log       # mode=offset 多段 ETag 解析失败结构化诊断（key/owner/size/原始 ETag，不截断）
 ├── backup_ok.txt               # 备份成功的原始输入行（-backup-file 模式）
 ├── backup_failed.txt           # 备份失败的原始输入行（-backup-file 模式；可自喂重试）
@@ -262,14 +271,14 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 ├── mismatch.txt                # 输入类型校验失败：输入行声明的对象类型与 HEAD 判型不一致的原始行（-backup-file 模式；可直喂 -check-file 重查）
 ├── mismatch.log                # 输入类型校验失败的结构化诊断：line_is_multipart/head_etag/head_size/reason（-backup-file 模式）
 └── <ownerID>/                  # OwnerID 为空（含全部文件输入模式）时落到 _unknown/
-    ├── corrupted_objects.txt   # 损坏普通对象 key（Range GET 命中 chunk-signature/trailer）
-    ├── ok_objects.txt          # 正常普通对象 key（主扫描 is_success_log=true 时；-check-file 恒写）
-    ├── mp.txt                  # 多段对象 key（multipart_check_mode=0 时全部多段；-check-file 时普通行 HEAD 判多段的漂移对象）
-    ├── corrupted_mp.txt        # 损坏多段对象 key（分段检查命中）
-    └── ok_mp.txt               # 干净多段对象（主扫描 is_multipart_success_log=true 时；-check-file 恒写）；行格式同 corrupted_mp.txt：multipart_check_mode=1 与 -check-file 带 partcnt+offsets
+    ├── corrupted_objects.txt   # 损坏普通对象：key + ETag（Range GET 命中 chunk-signature/trailer）
+    ├── ok_objects.txt          # 正常普通对象：key + ETag（主扫描 is_success_log=true 时；-check-file 恒写）
+    ├── mp.txt                  # 多段对象：key + ETag `<md5>-<partcnt>`，无 offsets（multipart_check_mode=0 时全部多段；-check-file 时普通行 HEAD 判多段的漂移对象）
+    ├── corrupted_mp.txt        # 损坏多段对象：key + ETag + offsets（分段检查命中）
+    └── ok_mp.txt               # 干净多段对象（主扫描 is_multipart_success_log=true 时；-check-file 恒写）；行格式同 corrupted_mp.txt：multipart_check_mode=1 与 -check-file 都是 ETag + offsets
 ```
 
-> **行分隔与转义**：所有 `bkt|key|partcnt|off...` 形式的行格式实际用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会静默错切。Server 字段（key/prefix/token）写入文件时 `url.QueryEscape` 转义，读取侧 `QueryUnescape` 还原；含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。bucket 字段来自 CLI，不转义；partcnt 与 offsets 是纯数字，不转义；owner 非空时为 `[a-z0-9]+`，不转义。
+> **行分隔与转义**：所有 `bkt|key|partcnt|off...` 形式的行格式实际用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会静默错切。Server 字段（key/prefix/token/ETag）写入文件时 `url.QueryEscape` 转义，读取侧 `QueryUnescape` 还原；含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。bucket 字段来自 CLI，不转义；offsets 是纯数字，不转义（分段数在 ETag 里）；owner 非空时为 `[a-z0-9]+`，不转义。
 
 ### 失败分类与补跑链路
 
@@ -283,7 +292,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 | `mp_check_failed.txt` | 多段对象分段 RangeGet 失败（状态未知） | 是 | `-check-file mp_check_failed.txt` 重查 |
 | `mismatch.txt` | 对象在检查后被改写（类型漂移），检查结果过期 | 是 | `-check-file mismatch.txt` 重查当前状态 |
 | `backup_failed.txt` | 备份中转失败 | 是 | `-backup-file backup_failed.txt` 自喂重试 |
-| `list_parse_failed.txt` | mode=offset 多段 ETag 解析失败（服务端未返回 `internal-list-mp-offset` 或 ETag 格式不合法） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file`（直喂 `-check-file` 只会落到 `mp.txt`：HEAD 不带分段边界，不会真正检查） |
+| `list_parse_failed.txt` | mode=offset 多段 ETag 解析失败（服务端未返回 `internal-list-mp-offset` 或 ETag 格式不合法） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file`（不补就直接喂 `-check-file`，这些行会进 `parse_failed.txt`：行里没有 offsets） |
 | `mp.txt` | 未验证多段（mode=0、`-check-file` 时普通行 HEAD 判多段的漂移对象） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file` |
 
 `list_failed.txt` 行格式 `prefix\x1ftoken`：token 是失败页的 continuationToken（V1 是上一页最后一个 key，V2 是服务端返回的不透明 token）。第一页就失败时 token 为空，整行就是单字段 `prefix`。补跑时 `-resume-list` 读这些行，把 `(prefix, token)` 作为初始状态 seed 进 BFS 队列，`processPrefix` 从该 token 续页，避免重复枚举已成功的前几页。

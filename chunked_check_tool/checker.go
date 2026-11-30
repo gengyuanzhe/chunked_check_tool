@@ -155,11 +155,14 @@ func (c *Checker) Handle(task VerifyTask) {
 		etag, size, err := c.worker.HeadObject(context.Background(), task.Key)
 		if err != nil {
 			if task.IsMultipart {
-				c.out.WriteMpCheckFailed(task.Key, task.Offsets)
+				// The row carries the ETag of the input row: the HEAD that
+				// would give the object's current one is what failed. Without
+				// it the row would not be in the shape -check-file reads.
+				c.out.WriteMpCheckFailed(task.Key, task.LineETag, task.Offsets)
 				c.out.WriteMpCheckFailedLog(task.Key, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 				c.stats.IncrMpCheckFailed()
 			} else {
-				c.out.WriteCheckFailed(task.Key)
+				c.out.WriteCheckFailed(task.Key, task.LineETag)
 				c.out.WriteCheckFailedLog(task.Key, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 				c.stats.IncrCheckFailed()
 			}
@@ -181,10 +184,10 @@ func (c *Checker) Handle(task VerifyTask) {
 	// records it unverified, so it stays on that path.
 	if task.Size == 0 && (!task.IsMultipart || len(task.Offsets) > 0) {
 		if task.IsMultipart {
-			c.out.WriteMultipartOk(task.OwnerID, task.Key, task.Offsets)
+			c.out.WriteMultipartOk(task.OwnerID, task.Key, task.ETag, task.Offsets)
 			c.stats.IncrOkMp()
 		} else {
-			c.out.WriteSuccess(task.OwnerID, task.Key) // Output gates it on the success-log switch
+			c.out.WriteSuccess(task.OwnerID, task.Key, task.ETag) // Output gates it on the success-log switch
 			c.stats.IncrOkObjects()
 		}
 		return
@@ -206,10 +209,10 @@ func (c *Checker) verify(task VerifyTask) {
 	if task.IsMultipart && len(task.Offsets) == 0 {
 		if c.out.listParseFailedEnabled {
 			c.out.WriteListParseFailedLog(task.Key, task.OwnerID, task.Size, task.ETag)
-			c.out.WriteListParseFailed(task.Key)
+			c.out.WriteListParseFailed(task.Key, task.ETag)
 			c.stats.IncrListParseFailed()
 		} else {
-			c.out.WriteMultipartAll(task.OwnerID, task.Key)
+			c.out.WriteMultipartAll(task.OwnerID, task.Key, task.ETag)
 		}
 		return
 	}
@@ -217,19 +220,19 @@ func (c *Checker) verify(task VerifyTask) {
 	switch result {
 	case probeCorrupted:
 		if task.IsMultipart {
-			c.out.WriteCorruptedMultipart(task.OwnerID, task.Key, task.Offsets)
+			c.out.WriteCorruptedMultipart(task.OwnerID, task.Key, task.ETag, task.Offsets)
 			c.stats.IncrCorruptedMp()
 		} else {
-			c.out.WriteCorrupted(task.OwnerID, task.Key)
+			c.out.WriteCorrupted(task.OwnerID, task.Key, task.ETag)
 			c.stats.IncrCorruptedObjects()
 		}
 	case probeFailed:
 		if task.IsMultipart {
-			c.out.WriteMpCheckFailed(task.Key, task.Offsets)
+			c.out.WriteMpCheckFailed(task.Key, task.ETag, task.Offsets)
 			c.out.WriteMpCheckFailedLog(task.Key, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 			c.stats.IncrMpCheckFailed()
 		} else {
-			c.out.WriteCheckFailed(task.Key)
+			c.out.WriteCheckFailed(task.Key, task.ETag)
 			c.out.WriteCheckFailedLog(task.Key, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 			c.stats.IncrCheckFailed()
 		}
@@ -238,10 +241,10 @@ func (c *Checker) verify(task VerifyTask) {
 		// honours is_success_log / is_multipart_success_log, -check-file
 		// always records them.
 		if task.IsMultipart {
-			c.out.WriteMultipartOk(task.OwnerID, task.Key, task.Offsets)
+			c.out.WriteMultipartOk(task.OwnerID, task.Key, task.ETag, task.Offsets)
 			c.stats.IncrOkMp()
 		} else {
-			c.out.WriteSuccess(task.OwnerID, task.Key)
+			c.out.WriteSuccess(task.OwnerID, task.Key, task.ETag)
 			c.stats.IncrOkObjects()
 		}
 	}

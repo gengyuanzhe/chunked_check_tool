@@ -1,0 +1,336 @@
+// real_s3_test.go — what the smoke tests that run against a real S3 endpoint
+// share, and the end-to-end test of the result rows on one.
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+)
+
+// realS3 is a real S3 endpoint for the smoke tests that need one. They skip
+// unless S3_ENDPOINT is set:
+//
+//	S3_ENDPOINT=127.0.0.1:9100 S3_AK=minioadmin S3_SK=minioadmin123 \
+//	  go test . -run RealS3 -v
+type realS3 struct {
+	endpoint, ak, sk string
+	client           *s3.Client
+}
+
+func realS3OrSkip(t *testing.T) realS3 {
+	t.Helper()
+	endpoint := os.Getenv("S3_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("set S3_ENDPOINT to run the real-S3 smoke tests")
+	}
+	ak, sk := envOr("S3_AK", "testak"), envOr("S3_SK", "testsk123")
+	client, err := NewAWSClient(endpoint, ak, sk, false, 0, 0)
+	if err != nil {
+		t.Fatalf("aws client: %v", err)
+	}
+	return realS3{endpoint: endpoint, ak: ak, sk: sk, client: client}
+}
+
+// config is a Config for run() against this endpoint. The caller sets what
+// its mode needs: OutputDir, and BackupOutputDir and BackupBucket for
+// -backup-file.
+func (e realS3) config() *Config {
+	return &Config{
+		Endpoints:        []string{e.endpoint},
+		Scheme:           "http",
+		AK:               e.ak,
+		SK:               e.sk,
+		CheckConcurrency: 4,
+		ListConcurrency:  2,
+		ListAPIVersion:   2,
+		MaxKeys:          1000,
+		ProgressInterval: 100,
+	}
+}
+
+// ensureBucket creates bucket, or accepts that it is there already.
+func (e realS3) ensureBucket(t *testing.T, bucket string) {
+	t.Helper()
+	_, err := e.client.CreateBucket(context.Background(), &s3.CreateBucketInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		var ae smithy.APIError
+		if !errors.As(err, &ae) || ae.ErrorCode() != "BucketAlreadyOwnedByYou" {
+			t.Fatalf("make bucket %s: %v", bucket, err)
+		}
+	}
+}
+
+// putRegular seeds one object with a single PUT.
+func (e realS3) putRegular(t *testing.T, bucket, key string, content []byte) {
+	t.Helper()
+	_, err := e.client.PutObject(context.Background(), &s3.PutObjectInput{
+		Bucket:        aws.String(bucket),
+		Key:           aws.String(key),
+		Body:          bytes.NewReader(content),
+		ContentLength: aws.Int64(int64(len(content))),
+	})
+	if err != nil {
+		t.Fatalf("put %s/%s: %v", bucket, key, err)
+	}
+}
+
+// putMultipart seeds one object uploaded in the given parts, so that its
+// ETag is <md5>-<len(parts)>.
+func (e realS3) putMultipart(t *testing.T, bucket, key string, parts ...[]byte) {
+	t.Helper()
+	ctx := context.Background()
+	uploadID, err := e.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		t.Fatalf("initiate %s/%s: %v", bucket, key, err)
+	}
+	var completed []types.CompletedPart
+	for i, p := range parts {
+		op, err := e.client.UploadPart(ctx, &s3.UploadPartInput{
+			Bucket:        aws.String(bucket),
+			Key:           aws.String(key),
+			UploadId:      uploadID.UploadId,
+			PartNumber:    aws.Int32(int32(i + 1)),
+			Body:          bytes.NewReader(p),
+			ContentLength: aws.Int64(int64(len(p))),
+		})
+		if err != nil {
+			t.Fatalf("part %d of %s/%s: %v", i+1, bucket, key, err)
+		}
+		// Trim to mirror the tool's own CompleteMultipart path (it re-wraps
+		// UploadPart's trimmed etag).
+		completed = append(completed, types.CompletedPart{
+			PartNumber: aws.Int32(int32(i + 1)),
+			ETag:       aws.String(trimETagQuotes(aws.ToString(op.ETag))),
+		})
+	}
+	if _, err := e.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:          aws.String(bucket),
+		Key:             aws.String(key),
+		UploadId:        uploadID.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: completed},
+	}); err != nil {
+		t.Fatalf("complete %s/%s: %v", bucket, key, err)
+	}
+}
+
+// headETag returns the object's ETag with the quotes stripped.
+func (e realS3) headETag(t *testing.T, bucket, key string) string {
+	t.Helper()
+	out, err := e.client.HeadObject(context.Background(), &s3.HeadObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		t.Fatalf("stat %s/%s: %v", bucket, key, err)
+	}
+	return trimETagQuotes(aws.ToString(out.ETag))
+}
+
+// getObject returns the object's whole body.
+func (e realS3) getObject(t *testing.T, bucket, key string) []byte {
+	t.Helper()
+	out, err := e.client.GetObject(context.Background(), &s3.GetObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		t.Fatalf("get %s/%s: %v", bucket, key, err)
+	}
+	defer out.Body.Close()
+	b, err := io.ReadAll(out.Body)
+	if err != nil {
+		t.Fatalf("read %s/%s: %v", bucket, key, err)
+	}
+	return b
+}
+
+// countObjects returns how many objects under prefix the bucket holds.
+func (e realS3) countObjects(t *testing.T, bucket, prefix string) int {
+	t.Helper()
+	n := 0
+	input := &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(prefix)}
+	for {
+		out, err := e.client.ListObjectsV2(context.Background(), input)
+		if err != nil {
+			t.Fatalf("list %s/%s: %v", bucket, prefix, err)
+		}
+		n += len(out.Contents)
+		if !aws.ToBool(out.IsTruncated) {
+			return n
+		}
+		input.ContinuationToken = out.NextContinuationToken
+	}
+}
+
+// chunkSigHeader opens the body of a corrupted regular object, or of a
+// corrupted part: what a signed streaming upload leaves behind when the
+// server stores the framing.
+func chunkSigHeader() string {
+	return "100000;chunk-signature=" + strings.Repeat("ab", 32) + "\r\n"
+}
+
+// filler is a deterministic body of n bytes.
+func filler(n int, seed byte) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i)%251 + seed
+	}
+	return b
+}
+
+// rowsOf returns the rows of a result file a run wrote into dir. The file
+// is at the root of dir (mp_check_failed.txt, ...) or in the owner directory
+// the run created under it (<ownerID>/corrupted_objects.txt, ...).
+func rowsOf(t *testing.T, dir, name string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if os.IsNotExist(err) {
+		matches, globErr := filepath.Glob(filepath.Join(dir, "*", name))
+		if globErr != nil || len(matches) != 1 {
+			t.Fatalf("%d files named %s under %s (err %v), want exactly one", len(matches), name, dir, globErr)
+		}
+		data, err = os.ReadFile(matches[0])
+	}
+	if err != nil {
+		t.Fatalf("read %s in %s: %v", name, dir, err)
+	}
+	if s := strings.TrimRight(string(data), "\n"); s != "" {
+		return strings.Split(s, "\n")
+	}
+	return nil
+}
+
+// assertRows fails unless the rows of name in dir are exactly want, in any
+// order: check workers finish concurrently.
+func assertRows(t *testing.T, dir, name string, want ...string) {
+	t.Helper()
+	got := rowsOf(t, dir, name)
+	sort.Strings(got)
+	sort.Strings(want)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("%s = %q, want %q", name, got, want)
+	}
+}
+
+// TestRowsFeedBackRealS3 — on a real endpoint the result rows a scan writes
+// carry the objects' real ETags, and they are what the next steps read:
+// -check-file takes the multipart rows (once their part offsets are added)
+// and writes rows of its own, and -backup-file relays from the rows the two
+// wrote before, each copy verified against the ETag on its row. Every row
+// that goes from one step to the next is a row the previous step wrote;
+// nothing is written by hand.
+func TestRowsFeedBackRealS3(t *testing.T) {
+	// The scan logs each journal snapshot; keep the test output clean.
+	var logs bytes.Buffer
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(oldWriter); log.SetFlags(oldFlags) })
+
+	env := realS3OrSkip(t)
+	srcBkt := envOr("S3_ROWS_BUCKET", "rows-src")
+	dstBkt := envOr("S3_ROWS_BACKUP_BUCKET", "rows-dst")
+	env.ensureBucket(t, srcBkt)
+	env.ensureBucket(t, dstBkt)
+
+	// Four objects, two of them multipart with two parts of 5 MiB and 1 MiB.
+	const partSize = 5 << 20
+	env.putRegular(t, srcBkt, "reg-corrupt", append([]byte(chunkSigHeader()), filler(1<<20, 1)...))
+	env.putRegular(t, srcBkt, "reg-clean", filler(1<<20, 2))
+	env.putMultipart(t, srcBkt, "mp-corrupt",
+		append([]byte(chunkSigHeader()), filler(partSize-len(chunkSigHeader()), 3)...), filler(1<<20, 5))
+	env.putMultipart(t, srcBkt, "mp-clean", filler(partSize, 4), filler(1<<20, 5))
+
+	// row is what every step writes for key: the bucket, the escaped key, the
+	// object's ETag as the endpoint reports it, then the part offsets.
+	row := func(key string, offsets ...int64) string {
+		fields := []string{srcBkt, url.QueryEscape(key), env.headETag(t, srcBkt, key)}
+		for _, off := range offsets {
+			fields = append(fields, strconv.FormatInt(off, 10))
+		}
+		return strings.Join(fields, rowSep)
+	}
+	writeList := func(rows ...string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "list.txt")
+		if err := os.WriteFile(path, []byte(strings.Join(rows, "\n")+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	var buf bytes.Buffer
+
+	// 1. The scan, multipart check off: the regular objects are probed, the
+	// multipart ones are recorded unverified.
+	scanDir := t.TempDir()
+	cfg := env.config()
+	cfg.OutputDir, cfg.IsCheck, cfg.IsSuccessLog = scanDir, true, true
+	buf.Reset()
+	if err := run(cfg, srcBkt, "", "", "", "", "", &buf); err != nil {
+		t.Fatalf("scan: %v\n%s", err, buf.String())
+	}
+	if out := buf.String(); !strings.Contains(out, "list_mp: 2") || !strings.Contains(out, "ok_obj: 1 corrupt_obj: 1") ||
+		!strings.Contains(out, "list_failed: 0") {
+		t.Fatalf("the scan did not end as expected:\n%s", buf.String())
+	}
+	assertRows(t, scanDir, "corrupted_objects.txt", row("reg-corrupt"))
+	assertRows(t, scanDir, "ok_objects.txt", row("reg-clean"))
+	assertRows(t, scanDir, "mp.txt", row("mp-corrupt"), row("mp-clean"))
+
+	// 2. -check-file on the multipart objects. mp.txt rows carry no offsets,
+	// so the part offsets are added here, as an operator would.
+	checkDir := t.TempDir()
+	var input []string
+	for _, r := range rowsOf(t, scanDir, "mp.txt") {
+		input = append(input, r+"\x1f0\x1f"+strconv.Itoa(partSize))
+	}
+	cfg = env.config()
+	cfg.OutputDir, cfg.IsCheck = checkDir, true
+	buf.Reset()
+	if err := run(cfg, srcBkt, "", writeList(input...), "", "", "", &buf); err != nil {
+		t.Fatalf("-check-file: %v\n%s", err, buf.String())
+	}
+	if out := buf.String(); !strings.Contains(out, "ok_mp: 1 corrupt_mp: 1 check_failed: 0 mp_check_failed: 0 parse_failed: 0") {
+		t.Fatalf("-check-file did not end as expected:\n%s", buf.String())
+	}
+	assertRows(t, checkDir, "corrupted_mp.txt", row("mp-corrupt", 0, partSize))
+	assertRows(t, checkDir, "ok_mp.txt", row("mp-clean", 0, partSize))
+
+	// 3. -backup-file on the corrupt objects, from the rows steps 1 and 2
+	// wrote.
+	backupDir := t.TempDir()
+	list := writeList(append(rowsOf(t, scanDir, "corrupted_objects.txt"), rowsOf(t, checkDir, "corrupted_mp.txt")...)...)
+	cfg = env.config()
+	cfg.OutputDir, cfg.BackupOutputDir, cfg.BackupBucket = backupDir, backupDir, dstBkt
+	buf.Reset()
+	if err := run(cfg, srcBkt, "", "", list, "", "", &buf); err != nil {
+		t.Fatalf("-backup-file: %v\n%s", err, buf.String())
+	}
+	if out := buf.String(); !strings.Contains(out, "backup_ok: 2 backup_failed: 0 backup_mismatch: 0 parse_failed: 0") {
+		t.Fatalf("-backup-file did not end as expected:\n%s", buf.String())
+	}
+	for _, key := range []string{"reg-corrupt", "mp-corrupt"} {
+		if got := env.headETag(t, dstBkt, key); got != env.headETag(t, srcBkt, key) {
+			t.Errorf("the backup of %s has etag %q, the source %q", key, got, env.headETag(t, srcBkt, key))
+		}
+	}
+}

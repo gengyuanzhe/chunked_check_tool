@@ -49,6 +49,16 @@ func withMpOffsetListHeader(o *s3.Options) {
 	})
 }
 
+// multipartETagWithoutOffsets turns the ETag the offset mode's LIST returns,
+// <md5>-<partcnt>-<off0>|<off1>|..., into <md5>-<partcnt>: the ETag as every
+// other mode sees it, and the one a result row carries — the offsets are on
+// the row themselves. etag must be one parseMultipartOffsetETag accepted.
+func multipartETagWithoutOffsets(etag string) string {
+	md5, rest, _ := strings.Cut(etag, "-")
+	partcnt, _, _ := strings.Cut(rest, "-")
+	return md5 + "-" + partcnt
+}
+
 // parseMultipartOffsetETag parses the offset-carrying multipart ETag
 // <32hex-md5>-<partcnt>-<off0>|<off1>|... into its part offsets. Validation
 // mirrors parseMultipartLine's rules so both offset sources are

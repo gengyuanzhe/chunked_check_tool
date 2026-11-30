@@ -8,57 +8,49 @@ import (
 	"strings"
 )
 
-// parseMultipartLine parses one multipart manifest line:
+// parseMultipartLine parses one multipart object row:
 //
-//	bkt\x1fkey\x1fpartcnt\x1foffset0\x1foffset1\x1f...
+//	bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset0\x1foffset1\x1f...
 //
-// (key URL-escaped at the write boundary; plain keys without special
-// characters are their own escape form, so handwritten lines keep working).
+// (key and ETag URL-escaped at the write boundary; plain values without
+// special characters are their own escape form, so handwritten rows keep
+// working).
 //
-// Semantic rules:
-//   - bkt must equal expectedBucket (CLI-provided, never escaped)
-//   - partcnt >= 1 and integer
+// Semantic rules, on top of the rules every object row shares
+// (splitObjectRow):
+//   - the ETag is a multipart ETag, <md5>-<partcnt>: a 32-char lowercase
+//     hex md5, then a part count >= 1
 //   - exactly partcnt offsets follow
 //   - all offsets >= 0, strictly increasing
 //   - offset0 must be 0
 //
+// The part count comes from the ETag, where S3 puts it. A row whose ETag and
+// offsets disagree does not describe one object and is rejected — which is
+// also what rejects the rows an earlier version wrote, with a bare part
+// count in the ETag's place.
+//
 // On success returns a VerifyTask with IsMultipart=true and Offsets from the
-// line, ETag="" and Size=0 (the line does not carry them) and HeadFirst=true
-// (the checker HEADs the object to fill them in before probing).
+// row. LineETag is the row's ETag; ETag and Size stay empty (the object may
+// have changed since the row was written) and HeadFirst is true, so the
+// checker HEADs the object to fill them in before probing.
 func parseMultipartLine(line, expectedBucket string, lineNum int) (VerifyTask, error) {
-	if strings.TrimSpace(line) == "" {
-		return VerifyTask{}, &MalformedLineError{Line: line, LineNum: lineNum, Reason: "empty line"}
-	}
-	parts := strings.Split(line, rowSep)
-	if len(parts) < 3 {
-		return VerifyTask{}, &MalformedLineError{Line: line, LineNum: lineNum, Reason: "too few fields (want bkt\\x1fkey\\x1fpartcnt\\x1foffsets...)"}
-	}
-	bkt, key, partcntStr := parts[0], parts[1], parts[2]
-	if bkt != expectedBucket {
-		return VerifyTask{}, &MalformedLineError{Line: line, LineNum: lineNum, Reason: fmt.Sprintf("bucket mismatch: got %q want %q", bkt, expectedBucket)}
-	}
-	// Reject whitespace-only keys at parse time (the aws SDK does no
-	// client-side name validation, so this is our own input hygiene).
-	if strings.TrimSpace(key) == "" {
-		return VerifyTask{}, &MalformedLineError{Line: line, LineNum: lineNum, Reason: "empty key"}
-	}
-	key, err := unescapeKey(key, line, lineNum)
+	key, etag, fields, err := splitObjectRow(line, expectedBucket, lineNum)
 	if err != nil {
 		return VerifyTask{}, err
 	}
-	partcnt, err := strconv.Atoi(partcntStr)
-	if err != nil {
-		return VerifyTask{}, &MalformedLineError{Line: line, LineNum: lineNum, Reason: fmt.Sprintf("partcnt not an integer: %q", partcntStr)}
+	if len(fields) == 0 {
+		return VerifyTask{}, &MalformedLineError{Line: line, LineNum: lineNum, Reason: "too few fields (want bkt\\x1fkey\\x1f<etag>\\x1foffsets...)"}
 	}
-	if partcnt < 1 {
-		return VerifyTask{}, &MalformedLineError{Line: line, LineNum: lineNum, Reason: fmt.Sprintf("partcnt must be >= 1, got %d", partcnt)}
+	md5, partcntStr, found := strings.Cut(etag, "-")
+	partcnt, atoiErr := strconv.Atoi(partcntStr)
+	if !found || !isNormalETag(md5) || atoiErr != nil || partcnt < 1 {
+		return VerifyTask{}, &MalformedLineError{Line: line, LineNum: lineNum, Reason: fmt.Sprintf("etag %q is not a multipart ETag (<md5>-<partcnt>)", etag)}
 	}
-	if len(parts) != 3+partcnt {
-		return VerifyTask{}, &MalformedLineError{Line: line, LineNum: lineNum, Reason: fmt.Sprintf("offset count != partcnt: got %d offsets, partcnt=%d", len(parts)-3, partcnt)}
+	if len(fields) != partcnt {
+		return VerifyTask{}, &MalformedLineError{Line: line, LineNum: lineNum, Reason: fmt.Sprintf("offset count != partcnt: got %d offsets, the etag says %d parts", len(fields), partcnt)}
 	}
 	offs := make([]int64, 0, partcnt)
-	for i := 0; i < partcnt; i++ {
-		s := parts[3+i]
+	for _, s := range fields {
 		v, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
 			return VerifyTask{}, &MalformedLineError{Line: line, LineNum: lineNum, Reason: fmt.Sprintf("offset not an integer: %q", s)}
@@ -80,6 +72,7 @@ func parseMultipartLine(line, expectedBucket string, lineNum int) (VerifyTask, e
 		Key:         key,
 		IsMultipart: true,
 		Offsets:     offs,
-		HeadFirst:   true, // manifest lines omit ETag/Size — the checker HEADs to fill them in
+		LineETag:    etag,
+		HeadFirst:   true, // the row does not carry the object's current ETag/Size — the checker HEADs to fill them in
 	}, nil
 }

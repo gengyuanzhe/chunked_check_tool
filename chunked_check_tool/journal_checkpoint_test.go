@@ -465,7 +465,7 @@ func TestCheckpointOrderAndDurability(t *testing.T) {
 	path, o, stop := startJournalLoop(t, dir, q, tr, 10*time.Millisecond)
 	defer stop()
 
-	o.WriteCheckFailed("obj/k1") // the result row goes out before the terminal report
+	o.WriteCheckFailed("obj/k1", md5Hex([]byte("obj/k1"))) // the result row goes out before the terminal report
 	tr.Terminal("p", 0)
 
 	deadline := time.Now().Add(2 * time.Second)

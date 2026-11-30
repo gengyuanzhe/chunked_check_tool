@@ -144,19 +144,19 @@ func TestCheckerHandleCheckFailedLogsStructured(t *testing.T) {
 	s := NewStats()
 	worker := &FakeS3{Err: fakeS3Err(416, "InvalidRange", "The requested range is not satisfiable", "REQ-1234-ABCD")}
 	c := NewChecker(worker, out, s, cfg)
-	c.Handle(VerifyTask{Key: "path/obj", Size: 1, IsMultipart: false, Offsets: nil})
+	c.Handle(VerifyTask{Key: "path/obj", ETag: "0123456789abcdef0123456789abcdef", Size: 1, IsMultipart: false, Offsets: nil})
 	if err := out.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 
-	// check_failed.txt keeps only the key — the .log next to it carries
-	// the structured error info.
+	// check_failed.txt carries the key and the ETag, nothing else — the .log
+	// next to it carries the structured error info.
 	cfBytes, err := os.ReadFile(filepath.Join(dir, "check_failed.txt"))
 	if err != nil {
 		t.Fatalf("read check_failed.txt: %v", err)
 	}
-	if line := strings.TrimSpace(string(cfBytes)); line != "test-bkt\x1fpath%2Fobj" {
-		t.Errorf("check_failed.txt = %q, want %q", line, "test-bkt\x1fpath%2Fobj")
+	if line := strings.TrimSpace(string(cfBytes)); line != "test-bkt\x1fpath%2Fobj\x1f0123456789abcdef0123456789abcdef" {
+		t.Errorf("check_failed.txt = %q, want %q", line, "test-bkt\x1fpath%2Fobj\x1f0123456789abcdef0123456789abcdef")
 	}
 
 	// check_failed.log is slog text-handler output. req_id must appear
@@ -206,7 +206,7 @@ func TestCheckerOffsetModeCleanMultipartWritesOkMp(t *testing.T) {
 		return []byte("clean part body, no signature"), nil
 	}}
 	c := NewChecker(worker, out, s, cfg)
-	c.Handle(VerifyTask{Key: "k", OwnerID: "owner-A", IsMultipart: true, Size: 10 * 1024 * 1024, Offsets: []int64{0, 5242880}})
+	c.Handle(VerifyTask{Key: "k", OwnerID: "owner-A", ETag: "0123456789abcdef0123456789abcdef-2", IsMultipart: true, Size: 10 * 1024 * 1024, Offsets: []int64{0, 5242880}})
 	if got := s.Snapshot().CorruptedMp; got != 0 {
 		t.Errorf("corrupted_mp=%d want 0", got)
 	}
@@ -220,8 +220,8 @@ func TestCheckerOffsetModeCleanMultipartWritesOkMp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ok_mp: %v", err)
 	}
-	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk\x1f2\x1f0\x1f5242880" {
-		t.Errorf("ok_mp.txt = %q, want %q (bucket\x1fkey\x1fpartcnt\x1foffsets)", line, "test-bkt\x1fk\x1f2\x1f0\x1f5242880")
+	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1f0\x1f5242880" {
+		t.Errorf("ok_mp.txt = %q, want %q (bucket\x1fkey\x1f<md5>-<partcnt>\x1foffsets)", line, "test-bkt\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1f0\x1f5242880")
 	}
 }
 
@@ -270,7 +270,7 @@ func TestCheckerOffsetModeZeroSizeMultipartIsCleanWithoutProbe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ok_mp.txt: %v", err)
 	}
-	if got, want := string(data), "test-bkt\x1fempty\x1f1\x1f0\n"; got != want {
+	if got, want := string(data), "test-bkt\x1fempty\x1f0123456789abcdef0123456789abcdef-1\x1f0\n"; got != want {
 		t.Errorf("ok_mp.txt = %q, want %q", got, want)
 	}
 }
@@ -303,7 +303,7 @@ func TestCheckerCheckFileZeroSizeMultipartIsCleanWithoutProbe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ok_mp.txt: %v", err)
 	}
-	if got, want := string(data), "mybucket\x1fk\x1f1\x1f0\n"; got != want {
+	if got, want := string(data), "mybucket\x1fk\x1f0123456789abcdef0123456789abcdef-1\x1f0\n"; got != want {
 		t.Errorf("ok_mp.txt = %q, want %q", got, want)
 	}
 }
@@ -319,7 +319,7 @@ func TestCheckerOffsetModeRangeErrorRoutesToMpCheckFailed(t *testing.T) {
 	s := NewStats()
 	worker := &FakeS3{Err: context.DeadlineExceeded}
 	c := NewChecker(worker, out, s, cfg)
-	c.Handle(VerifyTask{Key: "k", OwnerID: "owner-A", IsMultipart: true, Size: 10 * 1024 * 1024, Offsets: []int64{0, 5242880}})
+	c.Handle(VerifyTask{Key: "k", OwnerID: "owner-A", ETag: "0123456789abcdef0123456789abcdef-2", IsMultipart: true, Size: 10 * 1024 * 1024, Offsets: []int64{0, 5242880}})
 	if got := s.Snapshot().MpCheckFailed; got != 1 {
 		t.Errorf("mp_check_failed=%d want 1 (part RangeGet error should bump MpCheckFailed)", got)
 	}
@@ -337,14 +337,14 @@ func TestCheckerOffsetModeRangeErrorRoutesToMpCheckFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read mp_check_failed: %v", err)
 	}
-	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk\x1f2\x1f0\x1f5242880" {
-		t.Errorf("mp_check_failed.txt = %q, want %q", line, "test-bkt\x1fk\x1f2\x1f0\x1f5242880")
+	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1f0\x1f5242880" {
+		t.Errorf("mp_check_failed.txt = %q, want %q", line, "test-bkt\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1f0\x1f5242880")
 	}
 }
 
 // TestCheckerOffsetModeCorruptedCarriesOffsets — offset mode: a corrupt
 // multipart lands in corrupted_mp.txt with the etag-derived partcnt+offsets
-// appended (bkt|key|partcnt|off0|off1|...), ready to feed -backup-file.
+// appended (bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1foff1\x1f...), ready to feed -backup-file.
 // The boundary probe at [off-128, off+128] straddles part 0's tail and
 // part 1's head; the handler returns a chunkSig body for that boundary
 // window and clean bytes otherwise.
@@ -362,7 +362,7 @@ func TestCheckerOffsetModeCorruptedCarriesOffsets(t *testing.T) {
 		return []byte("clean part body, no signature"), nil
 	}}
 	c := NewChecker(worker, out, s, cfg)
-	c.Handle(VerifyTask{Key: "k", OwnerID: "owner-A", IsMultipart: true, Size: 10 * 1024 * 1024, Offsets: []int64{0, 5242880}})
+	c.Handle(VerifyTask{Key: "k", OwnerID: "owner-A", ETag: "0123456789abcdef0123456789abcdef-2", IsMultipart: true, Size: 10 * 1024 * 1024, Offsets: []int64{0, 5242880}})
 	if got := s.Snapshot().CorruptedMp; got != 1 {
 		t.Errorf("corrupted_mp=%d want 1", got)
 	}
@@ -376,8 +376,8 @@ func TestCheckerOffsetModeCorruptedCarriesOffsets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read corrupted_mp: %v", err)
 	}
-	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk\x1f2\x1f0\x1f5242880" {
-		t.Errorf("corrupted_mp.txt = %q, want %q", line, "test-bkt\x1fk\x1f2\x1f0\x1f5242880")
+	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1f0\x1f5242880" {
+		t.Errorf("corrupted_mp.txt = %q, want %q", line, "test-bkt\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1f0\x1f5242880")
 	}
 }
 
@@ -406,8 +406,8 @@ func TestCheckerOffsetModeFallbackWritesListParseFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read list_parse_failed.txt: %v", err)
 	}
-	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk" {
-		t.Errorf("list_parse_failed.txt = %q, want %q", line, "test-bkt\x1fk")
+	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk\x1fabc-def-ghi" {
+		t.Errorf("list_parse_failed.txt = %q, want %q (key, then the ETag that did not parse)", line, "test-bkt\x1fk\x1fabc-def-ghi")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "owner-A", "mp.txt")); !os.IsNotExist(err) {
 		t.Errorf("mp.txt should not exist in mode=offset; stat err=%v", err)
@@ -430,7 +430,8 @@ func TestCheckerOffsetModeFallbackWritesListParseFailed(t *testing.T) {
 }
 
 // TestCheckerMultipartCheckOffWritesMpTxt: multipart check off → all
-// multipart objects go to <owner>/mp.txt (key only, no etag), unverified.
+// multipart objects go to <owner>/mp.txt (key and ETag, no offsets),
+// unverified.
 func TestCheckerMultipartCheckOffWritesMpTxt(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: true, MultipartCheckMode: MultipartCheckModeOff}
@@ -438,7 +439,7 @@ func TestCheckerMultipartCheckOffWritesMpTxt(t *testing.T) {
 	s := NewStats()
 	worker := &FakeS3{Body: chunkSigBody} // would match if we checked — but we don't
 	c := NewChecker(worker, out, s, cfg)
-	c.Handle(VerifyTask{Key: "k", OwnerID: "owner-A", IsMultipart: true, Offsets: nil})
+	c.Handle(VerifyTask{Key: "k", OwnerID: "owner-A", ETag: "0123456789abcdef0123456789abcdef-2", IsMultipart: true, Offsets: nil})
 	if got := s.Snapshot().CorruptedMp; got != 0 {
 		t.Errorf("corrupt_mp=%d want 0 (switch off)", got)
 	}
@@ -452,8 +453,8 @@ func TestCheckerMultipartCheckOffWritesMpTxt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read mp: %v", err)
 	}
-	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk" {
-		t.Errorf("mp.txt = %q, want %q (bucket\x1fkey)", line, "test-bkt\x1fk")
+	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk\x1f0123456789abcdef0123456789abcdef-2" {
+		t.Errorf("mp.txt = %q, want %q (bucket\x1fkey\x1f<md5>-<partcnt>)", line, "test-bkt\x1fk\x1f0123456789abcdef0123456789abcdef-2")
 	}
 }
 
@@ -955,7 +956,7 @@ func TestCheckerHeadFirstHeadFailureRoutesToMpCheckFailed(t *testing.T) {
 
 	worker := &FakeS3{HeadErr: fakeS3Err(404, "NoSuchKey", "", "")}
 	c := NewChecker(worker, out, s, cfg)
-	c.Handle(VerifyTask{Key: "k", IsMultipart: true, Offsets: []int64{0, 5242880}, HeadFirst: true})
+	c.Handle(VerifyTask{Key: "k", LineETag: "0123456789abcdef0123456789abcdef-2", IsMultipart: true, Offsets: []int64{0, 5242880}, HeadFirst: true})
 
 	if got := s.Snapshot().MpCheckFailed; got != 1 {
 		t.Errorf("MpCheckFailed=%d want 1", got)
@@ -968,8 +969,10 @@ func TestCheckerHeadFirstHeadFailureRoutesToMpCheckFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read mp_check_failed.txt: %v", err)
 	}
-	// Line shape = bkt|key|partcnt|off0|off1, feedable back into -check-file.
-	wantLine := "mybucket\x1fk\x1f2\x1f0\x1f5242880"
+	// Line shape = bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1foff1, feedable back
+	// into -check-file. The ETag is the input row's: the HEAD that would give
+	// the object's current one is what failed.
+	wantLine := "mybucket\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1f0\x1f5242880"
 	if !strings.Contains(string(data), wantLine) {
 		t.Errorf("mp_check_failed.txt = %q, want substring %q", string(data), wantLine)
 	}
@@ -983,8 +986,8 @@ func TestCheckerHeadFirstHeadFailureRoutesToMpCheckFailed(t *testing.T) {
 }
 
 // TestCheckerHeadFirstHeadFailureRegularRoutesToCheckFailed — the same HEAD
-// failure for a regular -check-file line (bkt|key, no offsets) routes to
-// check_failed.txt in the bkt|key shape, not mp_check_failed.
+// failure for a regular -check-file line (bkt\x1fkey\x1f<etag>, no offsets)
+// routes to check_failed.txt in the regular-row shape, not mp_check_failed.
 func TestCheckerHeadFirstHeadFailureRegularRoutesToCheckFailed(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: true, MultipartCheckMode: MultipartCheckModeOffset}
@@ -993,7 +996,7 @@ func TestCheckerHeadFirstHeadFailureRegularRoutesToCheckFailed(t *testing.T) {
 
 	worker := &FakeS3{HeadErr: fakeS3Err(404, "NoSuchKey", "", "")}
 	c := NewChecker(worker, out, s, cfg)
-	c.Handle(VerifyTask{Key: "k", HeadFirst: true})
+	c.Handle(VerifyTask{Key: "k", LineETag: "0123456789abcdef0123456789abcdef", HeadFirst: true})
 
 	if got := s.Snapshot().CheckFailed; got != 1 {
 		t.Errorf("CheckFailed=%d want 1", got)
@@ -1005,7 +1008,9 @@ func TestCheckerHeadFirstHeadFailureRegularRoutesToCheckFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read check_failed.txt: %v", err)
 	}
-	if got, want := string(data), "mybucket\x1fk\n"; got != want {
+	// The row carries the ETag of the input row (the HEAD failed), so it
+	// stays in the shape -check-file reads.
+	if got, want := string(data), "mybucket\x1fk\x1f0123456789abcdef0123456789abcdef\n"; got != want {
 		t.Errorf("check_failed.txt = %q, want %q", got, want)
 	}
 }
@@ -1040,13 +1045,13 @@ func TestCheckerHeadFirstDriftToRegularProbesHeadTail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read corrupted_objects.txt: %v", err)
 	}
-	if got, want := string(data), "mybucket\x1fk\n"; got != want {
-		t.Errorf("corrupted_objects.txt = %q, want %q", got, want)
+	if got, want := string(data), "mybucket\x1fk\x1f"+md5Hex(corrupt)+"\n"; got != want {
+		t.Errorf("corrupted_objects.txt = %q, want %q (the ETag is the HEAD's)", got, want)
 	}
 }
 
 // TestCheckerHeadFirstDriftToMultipartWritesMpTxt — the reverse drift: a
-// regular line (bkt|key, no offsets) whose HEAD reveals a multipart object.
+// regular line (bkt\x1fkey\x1f<etag>, no offsets) whose HEAD reveals a multipart object.
 // No offsets are available, so the object lands unverified in mp.txt —
 // never ok_mp ("unverified must not be claimed clean"). This is the path
 // that keeps mp.txt open in -check-file mode even with
@@ -1077,7 +1082,7 @@ func TestCheckerHeadFirstDriftToMultipartWritesMpTxt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read mp.txt: %v", err)
 	}
-	if got, want := string(data), "mybucket\x1fk\n"; got != want {
+	if got, want := string(data), "mybucket\x1fk\x1f0123456789abcdef0123456789abcdef-2\n"; got != want {
 		t.Errorf("mp.txt = %q, want %q", got, want)
 	}
 }
@@ -1103,7 +1108,7 @@ func TestCheckerCheckFileMultipartWithoutOffsetsAlwaysWritesMpTxt(t *testing.T) 
 			t.Errorf("mode=%d: the line is in no result file (mp.txt missing): %v", mode, err)
 			continue
 		}
-		if got, want := strings.TrimSpace(string(data)), "mybucket\x1fk"; got != want {
+		if got, want := strings.TrimSpace(string(data)), "mybucket\x1fk\x1f0123456789abcdef0123456789abcdef-2"; got != want {
 			t.Errorf("mode=%d: mp.txt = %q, want %q", mode, got, want)
 		}
 		// Nothing failed to parse here (a manifest line simply has no

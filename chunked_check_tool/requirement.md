@@ -16,7 +16,7 @@
 
 - 如果是多段对象：
   - 若 `multipart_check_mode=1`：LIST 带 `internal-list-mp-offset: true` header 取真实 part 边界，对每个 part offset `[off_i, off_i+128]` 做 Range GET 匹配 `;chunk-signature=`；解析不出 offsets 的对象回落 `list_parse_failed.txt`。
-  - 否则（`multipart_check_mode=0`）直接写入 `<ownerID>/mp.txt`（仅 key，不带 ETag），**不做 Range GET**。
+  - 否则（`multipart_check_mode=0`）直接写入 `<ownerID>/mp.txt`（key 和 ETag `<md5>-<分段数>`，不带 offsets），**不做 Range GET**。
 - 如果是普通对象，通过 Range GET 读前 128 字节，检查是否以 `length;chunk-signature=xxx\n` 格式开头；命中则视为损坏，写入 `<ownerID>/corrupted_objects.txt`。
 
 **ETag 区分（严格）**
@@ -28,7 +28,7 @@
 
 **多段输出格式**
 
-所有结果 .txt 文件（包括 `mp.txt`）每行 `bucket\x1f<escaped-key>`（`\x1f` 分隔，key `url.QueryEscape` 转义），不带 ETag。处理文件（`list_failed.txt`/`check_failed.txt`/`mp_check_failed.txt`）同样用 `\x1f` 分隔，只存 key/prefix（错误原因在对应 .log 里，.log 已含 bucket 字段）。
+所有结果 .txt 文件（包括 `mp.txt`）每行 `bucket\x1f<escaped-key>\x1f<etag>`（`\x1f` 分隔，key 和 ETag `url.QueryEscape` 转义）：第三个字段是对象的 ETag，普通对象是它的 MD5，多段对象是 `<md5>-<partcnt>`（2026-11-30 起要求）。做过分段检查的多段对象（`corrupted_mp.txt`、`ok_mp.txt`、`mp_check_failed.txt`）在 ETag 后面再跟各段的 offsets。处理文件（`list_failed.txt`/`check_failed.txt`/`mp_check_failed.txt`）同样用 `\x1f` 分隔，只存 key/prefix/ETag（错误原因在对应 .log 里，.log 已含 bucket 字段）。
 
 **列举模式**
 
@@ -65,11 +65,11 @@ progress_interval: 5000  # 进度打印阈值（约，性能优先）
 
 | 文件 | 内容 | 何时写 |
 |---|---|---|
-| `corrupted_objects.txt` | 损坏的普通对象 key | Range GET 命中 chunk-signature（`is_check=true`） |
-| `mp.txt` | 多段对象 key（仅 key，不带 ETag） | `multipart_check_mode=0` 时所有多段对象 |
-| `corrupted_mp.txt` | 损坏的多段对象 key | `multipart_check_mode=1` 时分段检查命中 |
-| `ok_mp.txt` | 干净的多段对象 key | `multipart_check_mode=1` 且 `is_multipart_success_log=true` |
-| `ok_objects.txt` | 正常普通对象 key | `is_success_log=true` |
+| `corrupted_objects.txt` | 损坏的普通对象 key + ETag | Range GET 命中 chunk-signature（`is_check=true`） |
+| `mp.txt` | 多段对象 key + ETag（`<md5>-<partcnt>`，无 offsets） | `multipart_check_mode=0` 时所有多段对象 |
+| `corrupted_mp.txt` | 损坏的多段对象 key + ETag + offsets | `multipart_check_mode=1` 时分段检查命中 |
+| `ok_mp.txt` | 干净的多段对象 key + ETag + offsets | `multipart_check_mode=1` 且 `is_multipart_success_log=true` |
+| `ok_objects.txt` | 正常普通对象 key + ETag | `is_success_log=true` |
 
 **处理文件**（全局，根目录 `<output_dir>/<filename>`）：
 
@@ -77,14 +77,14 @@ progress_interval: 5000  # 进度打印阈值（约，性能优先）
 |---|---|
 | `list_failed.txt` | 列举失败的 prefix（仅 prefix） |
 | `list_failed.log` | 列举失败的结构化错误信息（slog text，含 req_id/http_code/s3_code/err） |
-| `check_failed.txt` | 校验失败的普通对象 key（仅 key） |
+| `check_failed.txt` | 校验失败的普通对象 key + ETag |
 | `check_failed.log` | 校验失败的结构化错误信息（slog text，含 req_id/http_code/s3_code/err） |
-| `mp_check_failed.txt` | 多段分段检查失败的对象 key（仅 key） |
+| `mp_check_failed.txt` | 多段分段检查失败的对象 key + ETag + offsets |
 | `mp_check_failed.log` | 多段分段检查失败的结构化错误信息（slog text，含 req_id/http_code/s3_code/err） |
 
 计时与计数随进度行 + `=== summary ===` 写入 `run.log`。
 
-`.txt` 与对应 `.log` 通过对象名/prefix 关联：`.txt` 只存 key/prefix 作关联键，错误原因在 `.log` 里。`.log` 字段顺序：`time level msg req_id key/prefix http_code s3_code err`（slog text handler，key=value 形式）。
+`.txt` 与对应 `.log` 通过对象名/prefix 关联：`.txt` 只存 key/prefix（和 ETag）作关联键，错误原因在 `.log` 里。`.log` 字段顺序：`time level msg req_id key/prefix http_code s3_code err`（slog text handler，key=value 形式）。
 
 **统计**需要包含：`list_all`（对象总数=list_obj+list_mp，与程序执行总耗时同一行）、`list_obj`（列举的普通对象数）、`list_mp`（列举的多段对象数）、`ok_obj`（干净普通对象）、`corrupt_obj`（损坏普通对象）、`ok_mp`（干净多段，**仅** `multipart_check_mode!=0` 时通过分段检查的才算，mode=0 时为 0——未校验不能谎称干净）、`corrupt_mp`（损坏多段）、list 总次数、list 平均耗时、list 总耗时、get 总次数、get 平均耗时、get 总耗时、`list_failed` 数、`check_failed` 数（普通对象 RangeGet 失败）、`mp_check_failed` 数。
 
@@ -97,4 +97,4 @@ progress_interval: 5000  # 进度打印阈值（约，性能优先）
 5. **S3 客户端**：用 `github.com/minio/minio-go/v7`（MinIO SDK v7，非 AWS SDK）。配置文件里指定 `scheme`（http/https，https 时 `InsecureSkipVerify=true` 忽略证书）。
 6. **性能优先但保持可读性**：关注长连接复用（minio-go 自带连接池，不要自建）、文件写入性能（`bufio.Writer` 包裹）、合理的 channel 容量、避免每对象分配。但**不要为了性能把代码变得过于复杂**——如果要写一段很复杂难读的代码（如手写内存池、unsafe、复杂 lock-free 结构），**需要提前向我请求确认**，不要直接写。可读性 > 微优化。
 7. **启动配置打印 + run.log**：进程启动后把所有配置项（ak/sk 屏蔽为 `***`）和 CLI 参数（bucket/prefix）打印到 stdout；同时 stdout 与 stderr 都 tee 到 `<output_dir>/run.log`（append 模式，支持断点续跑）。进度行、节点故障告警、最终 summary 都进 run.log，方便事后排查。
-8. **结果文件行格式**：所有结果/处理文件统一用 `\x1f`（ASCII Unit Separator）作字段分隔，server 字段（key/prefix/token）`url.QueryEscape` 转义。per-owner 结果文件（`corrupted_objects.txt`/`mp.txt`/`corrupted_mp.txt`/`ok_mp.txt`/`ok_objects.txt`）每行 `bucket\x1f<escaped-key>`（bucket 来自 CLI 不转义）；处理文件（`list_failed`/`check_failed`/`mp_check_failed` 的 .txt）同样用 `\x1f` 分隔，只存 key/prefix；.log 已含 `bucket` 字段。`corrupted_mp.txt` 在 mode=1/文件输入模式带真实 offsets（`bkt\x1fkey\x1fpartcnt\x1foff0\x1f...`）。
+8. **结果文件行格式**：所有结果/处理文件统一用 `\x1f`（ASCII Unit Separator）作字段分隔，server 字段（key/prefix/token/ETag）`url.QueryEscape` 转义。per-owner 结果文件（`corrupted_objects.txt`/`mp.txt`/`corrupted_mp.txt`/`ok_mp.txt`/`ok_objects.txt`）每行 `bucket\x1f<escaped-key>\x1f<escaped-etag>`（第三个字段是对象的 ETag：普通对象 `<md5>`，多段对象 `<md5>-<partcnt>`）（bucket 来自 CLI 不转义）；处理文件（`list_failed`/`check_failed`/`mp_check_failed` 的 .txt）同样用 `\x1f` 分隔，只存 key/prefix/ETag；.log 已含 `bucket` 字段。`corrupted_mp.txt` 在 mode=1/文件输入模式带真实 offsets（`bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1f...`）。
