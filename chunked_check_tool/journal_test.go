@@ -29,15 +29,15 @@ func TestParseJournalLineDiscoveredPrefix(t *testing.T) {
 	if ev.Prefix != "data|2026" {
 		t.Errorf("prefix = %q, want %q (pipe must stay in the prefix)", ev.Prefix, "data|2026")
 	}
-	if ev.Token != "" {
-		t.Errorf("token = %q, want empty", ev.Token)
+	if ev.Marker != "" {
+		t.Errorf("marker = %q, want empty", ev.Marker)
 	}
 }
 
 // TestParseJournalLineCursorSplitsOnSeparator — escaped fields can never
-// contain \x1f, so the split is unambiguous for any prefix/token.
+// contain \x1f, so the split is unambiguous for any prefix/marker.
 func TestParseJournalLineCursorSplitsOnSeparator(t *testing.T) {
-	ev, err := parseJournalLine("cursor\x1fa%7Cb\x1fTOKEN")
+	ev, err := parseJournalLine("cursor\x1fa%7Cb\x1fMARKER")
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -47,13 +47,13 @@ func TestParseJournalLineCursorSplitsOnSeparator(t *testing.T) {
 	if ev.Prefix != "a|b" {
 		t.Errorf("prefix = %q, want %q", ev.Prefix, "a|b")
 	}
-	if ev.Token != "TOKEN" {
-		t.Errorf("token = %q, want %q", ev.Token, "TOKEN")
+	if ev.Marker != "MARKER" {
+		t.Errorf("marker = %q, want %q", ev.Marker, "MARKER")
 	}
 }
 
 // TestParseJournalLineEmptyPrefix — the root prefix renders as an empty
-// field; cursor with empty prefix + token stays parseable.
+// field; cursor with empty prefix + marker stays parseable.
 func TestParseJournalLineEmptyPrefix(t *testing.T) {
 	ev, err := parseJournalLine("discovered\x1f")
 	if err != nil {
@@ -66,23 +66,23 @@ func TestParseJournalLineEmptyPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse cursor||T: %v", err)
 	}
-	if ev.Prefix != "" || ev.Token != "T" {
-		t.Errorf("cursor empty-prefix = (%q, %q), want (%q, %q)", ev.Prefix, ev.Token, "", "T")
+	if ev.Prefix != "" || ev.Marker != "T" {
+		t.Errorf("cursor empty-prefix = (%q, %q), want (%q, %q)", ev.Prefix, ev.Marker, "", "T")
 	}
 }
 
 // TestParseJournalLineMalformed — unknown verbs, a discovered row with a
-// second field, a cursor without its token or with a third field, listed
-// without its end token or with a fourth field, and lines without any
+// second field, a cursor without its marker or with a third field, listed
+// without its end marker or with a fourth field, and lines without any
 // separator are all rejected.
 func TestParseJournalLineMalformed(t *testing.T) {
 	for _, line := range []string{
 		"unknown|x",
 		"discovered\x1fa\x1fb", // a second field
-		"cursor\x1fonlytoken",
+		"cursor\x1fonlymarker",
 		"cursor\x1fp\x1fT\x1fU", // a third field
-		"listed\x1fonlytoken",
-		"listed\x1fa\x1fT",           // no end token
+		"listed\x1fonlymarker",
+		"listed\x1fa\x1fT",           // no end marker
 		"listed\x1fa\x1fT\x1fU\x1fV", // a fourth field
 		"done\x1fp",
 		"discovered", // no verb separator
@@ -95,25 +95,25 @@ func TestParseJournalLineMalformed(t *testing.T) {
 }
 
 // TestParseJournalLineListed — a listed row carries three fields after the
-// verb, each unescaped: the prefix, the token the page started from and the
-// token it returned.
+// verb, each unescaped: the prefix, the marker the page started from and the
+// marker it returned.
 func TestParseJournalLineListed(t *testing.T) {
 	ev, err := parseJournalLine("listed\x1fa%7Cb%1FB%7Cc\x1fSTART%7Cx\x1fEND%0Anl")
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if ev.Kind != journalEventListed || ev.Prefix != "a|b\x1fB|c" || ev.Token != "START|x" || ev.Next != "END\nnl" {
-		t.Errorf("listed line = (%v, %q, %q, %q), want (listed, 'a|b\\x1fB|c', 'START|x', 'END\\nnl')", ev.Kind, ev.Prefix, ev.Token, ev.Next)
+	if ev.Kind != journalEventListed || ev.Prefix != "a|b\x1fB|c" || ev.Marker != "START|x" || ev.Next != "END\nnl" {
+		t.Errorf("listed line = (%v, %q, %q, %q), want (listed, 'a|b\\x1fB|c', 'START|x', 'END\\nnl')", ev.Kind, ev.Prefix, ev.Marker, ev.Next)
 	}
-	// The last page returns no token: its end field is empty, but present.
+	// The last page returns no marker: its end field is empty, but present.
 	ev, err = parseJournalLine("listed\x1fp\x1fSTART\x1f")
-	if err != nil || ev.Prefix != "p" || ev.Token != "START" || ev.Next != "" {
-		t.Errorf("last page = (%q, %q, %q, %v), want (p, START, '', nil)", ev.Prefix, ev.Token, ev.Next, err)
+	if err != nil || ev.Prefix != "p" || ev.Marker != "START" || ev.Next != "" {
+		t.Errorf("last page = (%q, %q, %q, %v), want (p, START, '', nil)", ev.Prefix, ev.Marker, ev.Next, err)
 	}
 	// All fields empty: the root prefix's only page, listed from the top.
 	ev, err = parseJournalLine("listed\x1f\x1f\x1f")
-	if err != nil || ev.Prefix != "" || ev.Token != "" || ev.Next != "" {
-		t.Errorf("listed with empty fields = (%q, %q, %q, %v), want all empty", ev.Prefix, ev.Token, ev.Next, err)
+	if err != nil || ev.Prefix != "" || ev.Marker != "" || ev.Next != "" {
+		t.Errorf("listed with empty fields = (%q, %q, %q, %v), want all empty", ev.Prefix, ev.Marker, ev.Next, err)
 	}
 }
 
@@ -127,30 +127,30 @@ func TestParseJournalLineRejectsDone(t *testing.T) {
 }
 
 // TestFormatJournalEvent — rendering is the inverse of parsing for all
-// three event kinds, including pipe-containing prefixes and the two tokens
+// three event kinds, including pipe-containing prefixes and the two markers
 // of a listed row.
 func TestFormatJournalEvent(t *testing.T) {
 	cases := []struct {
 		kind   journalEventKind
 		prefix string
-		token  string
+		marker string
 		next   string
 		want   string
 	}{
 		{journalEventDiscovered, "data|2026", "", "", "discovered\x1fdata%7C2026"},
-		{journalEventCursor, "a|b", "TOKEN", "", "cursor\x1fa%7Cb\x1fTOKEN"},
+		{journalEventCursor, "a|b", "MARKER", "", "cursor\x1fa%7Cb\x1fMARKER"},
 		{journalEventCursor, "", "T", "", "cursor\x1f\x1fT"},
 		{journalEventListed, "p", "T", "U|v", "listed\x1fp\x1fT\x1fU%7Cv"},
 		{journalEventListed, "", "", "", "listed\x1f\x1f\x1f"},
 	}
 	for _, c := range cases {
-		got := formatJournalEvent(c.prefix, c.token, c.next, c.kind)
+		got := formatJournalEvent(c.prefix, c.marker, c.next, c.kind)
 		if got != c.want {
-			t.Errorf("formatJournalEvent(%v, %q, %q, %q) = %q, want %q", c.kind, c.prefix, c.token, c.next, got, c.want)
+			t.Errorf("formatJournalEvent(%v, %q, %q, %q) = %q, want %q", c.kind, c.prefix, c.marker, c.next, got, c.want)
 		}
 		back, err := parseJournalLine(got)
-		if err != nil || back.Kind != c.kind || back.Prefix != c.prefix || back.Token != c.token || back.Next != c.next {
-			t.Errorf("round-trip %q = (%v, %q, %q, %q, err=%v), want (%v, %q, %q, %q)", got, back.Kind, back.Prefix, back.Token, back.Next, err, c.kind, c.prefix, c.token, c.next)
+		if err != nil || back.Kind != c.kind || back.Prefix != c.prefix || back.Marker != c.marker || back.Next != c.next {
+			t.Errorf("round-trip %q = (%v, %q, %q, %q, err=%v), want (%v, %q, %q, %q)", got, back.Kind, back.Prefix, back.Marker, back.Next, err, c.kind, c.prefix, c.marker, c.next)
 		}
 	}
 }
@@ -205,14 +205,14 @@ func TestTrackerKeepsPrefixWhoseListingFailed(t *testing.T) {
 	tr.RegisterPage("p", "", 1, "T1")
 	tr.Terminal("p", 0)
 	e := findInFlight(tr.Snapshot(), "p")
-	want := journalInFlight{Prefix: "p", Token: "T1"}
+	want := journalInFlight{Prefix: "p", Marker: "T1"}
 	if e == nil || !reflect.DeepEqual(*e, want) {
 		t.Errorf("row = %+v, want %+v", e, want)
 	}
 }
 
 // TestTrackerListedPagesFollowTheCursor — the row carries every listed page
-// that is not complete, in page order, each with the token it returned.
+// that is not complete, in page order, each with the marker it returned.
 // Pages the cursor has passed are complete and left out.
 func TestTrackerListedPagesFollowTheCursor(t *testing.T) {
 	tr := NewJournalTracker()
@@ -220,24 +220,24 @@ func TestTrackerListedPagesFollowTheCursor(t *testing.T) {
 	tr.RegisterPage("c/", "", 0, "T1")   // page 0 has no objects: complete at once
 	tr.RegisterPage("c/", "T1", 1, "T2") // page 1 starts at T1
 	tr.RegisterPage("c/", "T2", 1, "T3") // page 2 starts at T2
-	want := journalInFlight{Prefix: "c/", Token: "T1", Listed: []journalListedPage{{Start: "T1", Next: "T2"}, {Start: "T2", Next: "T3"}}}
+	want := journalInFlight{Prefix: "c/", Marker: "T1", Listed: []journalListedPage{{Start: "T1", Next: "T2"}, {Start: "T2", Next: "T3"}}}
 	if e := findInFlight(tr.Snapshot(), "c/"); e == nil || !reflect.DeepEqual(*e, want) {
 		t.Errorf("row = %+v, want %+v", e, want)
 	}
 	tr.Terminal("c/", 1) // page 1 completes
-	want = journalInFlight{Prefix: "c/", Token: "T2", Listed: []journalListedPage{{Start: "T2", Next: "T3"}}}
+	want = journalInFlight{Prefix: "c/", Marker: "T2", Listed: []journalListedPage{{Start: "T2", Next: "T3"}}}
 	if e := findInFlight(tr.Snapshot(), "c/"); e == nil || !reflect.DeepEqual(*e, want) {
 		t.Errorf("row after page 1 completed = %+v, want %+v", e, want)
 	}
 }
 
-// TestTrackerPageStartsWithTheStartToken — a prefix taken with a token
-// lists its first page from that token.
-func TestTrackerPageStartsWithTheStartToken(t *testing.T) {
+// TestTrackerPageStartsWithTheStartMarker — a prefix taken with a marker
+// lists its first page from that marker.
+func TestTrackerPageStartsWithTheStartMarker(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.StartPrefix("p", "S")
 	tr.RegisterPage("p", "S", 1, "T1")
-	want := journalInFlight{Prefix: "p", Token: "S", Listed: []journalListedPage{{Start: "S", Next: "T1"}}}
+	want := journalInFlight{Prefix: "p", Marker: "S", Listed: []journalListedPage{{Start: "S", Next: "T1"}}}
 	if e := findInFlight(tr.Snapshot(), "p"); e == nil || !reflect.DeepEqual(*e, want) {
 		t.Errorf("row = %+v, want %+v", e, want)
 	}
@@ -248,7 +248,7 @@ func TestTrackerPageStartsWithTheStartToken(t *testing.T) {
 // on a later page, or a resume queues the sub-directories of a page whose
 // boundary moved and some of them already have a row of their own. The queue
 // then holds "s\x00U1" and plain "s", two workers list s, and their pages
-// land on one seq line, interleaved. Each page must keep the start token it
+// land on one seq line, interleaved. Each page must keep the start marker it
 // was requested with: a listed row whose start is derived from the previous
 // page's end would name a page that was never listed, and a later resume
 // could skip sub-directories it never saw.
@@ -260,17 +260,17 @@ func TestTrackerKeepsTwoListingsOfOnePrefixApart(t *testing.T) {
 	tr.RegisterPage("s", "", 1, "E1")           // its page ["", E1)
 	tr.RegisterPage("s", "E1", 1, "E2")         // its page [E1, E2)
 	// Nothing is complete. Each page carries its own start, and the
-	// continuation is the top: that is where the listing taken last starts.
-	want := journalInFlight{Prefix: "s", Token: "", Listed: []journalListedPage{
+	// resumeMarker is the top: that is where the listing taken last starts.
+	want := journalInFlight{Prefix: "s", Marker: "", Listed: []journalListedPage{
 		{Start: "U1", Next: "U2"}, {Start: "", Next: "E1"}, {Start: "E1", Next: "E2"},
 	}}
 	if e := findInFlight(tr.Snapshot(), "s"); e == nil || !reflect.DeepEqual(*e, want) {
 		t.Errorf("row = %+v, want %+v", e, want)
 	}
-	// The cursor listing's page completes: the continuation is its end token,
+	// The cursor listing's page completes: the resumeMarker is its end marker,
 	// and only the from-the-top pages are still listed.
 	tr.Terminal("s", seq0)
-	want = journalInFlight{Prefix: "s", Token: "U2", Listed: []journalListedPage{
+	want = journalInFlight{Prefix: "s", Marker: "U2", Listed: []journalListedPage{
 		{Start: "", Next: "E1"}, {Start: "E1", Next: "E2"},
 	}}
 	if e := findInFlight(tr.Snapshot(), "s"); e == nil || !reflect.DeepEqual(*e, want) {
@@ -280,24 +280,24 @@ func TestTrackerKeepsTwoListingsOfOnePrefixApart(t *testing.T) {
 
 // TestTrackerPageCompletesWhenAllTerminals — a page's completion requires
 // every object's terminal event; the cursor then points past it. A tracked
-// prefix always has a row: an empty Token means "resume from the top", i.e.
+// prefix always has a row: an empty Marker means "resume from the top", i.e.
 // the cursor has not passed the page.
 func TestTrackerPageCompletesWhenAllTerminals(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.RegisterPage("p", "", 3, "T1")
 	snap := tr.Snapshot()
-	if c := findInFlight(snap, "p"); c == nil || c.Token != "" {
-		t.Errorf("row before any terminal = %+v, want an empty token", c)
+	if c := findInFlight(snap, "p"); c == nil || c.Marker != "" {
+		t.Errorf("row before any terminal = %+v, want an empty marker", c)
 	}
 	tr.Terminal("p", 0)
 	tr.Terminal("p", 0)
 	snap = tr.Snapshot()
-	if c := findInFlight(snap, "p"); c == nil || c.Token != "" {
-		t.Errorf("row at 2/3 terminals = %+v, want an empty token", c)
+	if c := findInFlight(snap, "p"); c == nil || c.Marker != "" {
+		t.Errorf("row at 2/3 terminals = %+v, want an empty marker", c)
 	}
 	tr.Terminal("p", 0)
 	snap = tr.Snapshot()
-	if c := findInFlight(snap, "p"); c == nil || c.Token != "T1" {
+	if c := findInFlight(snap, "p"); c == nil || c.Marker != "T1" {
 		t.Errorf("cursor at 3/3 terminals = %+v, want {p, T1}", c)
 	}
 }
@@ -312,7 +312,7 @@ func TestTrackerConsecutivePagesRequired(t *testing.T) {
 	tr.Terminal("p", 0)
 	tr.Terminal("p", 1) // page 1: 1/2 done
 	snap := tr.Snapshot()
-	if c := findInFlight(snap, "p"); c == nil || c.Token != "T1" {
+	if c := findInFlight(snap, "p"); c == nil || c.Marker != "T1" {
 		t.Errorf("cursor = %+v, want {p, T1} (page 1 incomplete pins position at page 0)", c)
 	}
 }
@@ -330,14 +330,14 @@ func TestTrackerFrozenOnPartialPage(t *testing.T) {
 		tr.Terminal("p", seq)
 	}
 	snap := tr.Snapshot()
-	if c := findInFlight(snap, "p"); c == nil || c.Token != "T1" {
+	if c := findInFlight(snap, "p"); c == nil || c.Marker != "T1" {
 		t.Errorf("cursor at 400/1000 = %+v, want {p, T1} (frozen before the partial page)", c)
 	}
 	for i := 0; i < 600; i++ {
 		tr.Terminal("p", seq)
 	}
 	snap = tr.Snapshot()
-	if c := findInFlight(snap, "p"); c == nil || c.Token != "T2" {
+	if c := findInFlight(snap, "p"); c == nil || c.Marker != "T2" {
 		t.Errorf("cursor at 1000/1000 = %+v, want {p, T2}", c)
 	}
 }
@@ -375,8 +375,8 @@ func TestListerJournalRegistersPages(t *testing.T) {
 	const normal = "0123456789abcdef0123456789abcdef"
 	fake := &scriptedS3{pages: map[string][]pageResult{
 		"root/": {
-			{objs: []ObjectInfo{{Key: "root/a", ETag: normal}, {Key: "root/b", ETag: normal}}, nextToken: "tok2"},
-			{objs: []ObjectInfo{{Key: "root/c", ETag: normal}, {Key: "root/d", ETag: normal}}, nextToken: ""},
+			{objs: []ObjectInfo{{Key: "root/a", ETag: normal}, {Key: "root/b", ETag: normal}}, nextMarker: "tok2"},
+			{objs: []ObjectInfo{{Key: "root/c", ETag: normal}, {Key: "root/d", ETag: normal}}, nextMarker: ""},
 		},
 	}}
 	objCh := make(chan VerifyTask, 8)
@@ -432,7 +432,7 @@ func TestListerJournalPipeKeyFlowsNormally(t *testing.T) {
 	const normal = "0123456789abcdef0123456789abcdef"
 	fake := &scriptedS3{pages: map[string][]pageResult{
 		"root/": {
-			{objs: []ObjectInfo{{Key: "root/ok", ETag: normal}, {Key: "root/ba|d", ETag: normal}}, nextToken: ""},
+			{objs: []ObjectInfo{{Key: "root/ok", ETag: normal}, {Key: "root/ba|d", ETag: normal}}, nextMarker: ""},
 		},
 	}}
 	objCh := make(chan VerifyTask, 8)
@@ -496,7 +496,7 @@ func (b *blockingListS3) ListPage(ctx context.Context, prefix, marker string, de
 func TestListerRegistersPrefixWhenPopped(t *testing.T) {
 	l, tr := newJournaledLister(t)
 	fake := &blockingListS3{
-		scriptedS3: &scriptedS3{pages: map[string][]pageResult{"root/": {{nextToken: ""}}}},
+		scriptedS3: &scriptedS3{pages: map[string][]pageResult{"root/": {{nextMarker: ""}}}},
 		entered:    make(chan struct{}),
 		release:    make(chan struct{}),
 	}
@@ -511,7 +511,7 @@ func TestListerRegistersPrefixWhenPopped(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("ListPage was never called")
 	}
-	if c := findInFlight(tr.Snapshot(), "root/"); c == nil || c.Token != "tok0" {
+	if c := findInFlight(tr.Snapshot(), "root/"); c == nil || c.Marker != "tok0" {
 		t.Errorf("root/ is not in the tracker while its first LIST is in flight (snapshot: %+v)", tr.Snapshot())
 	}
 	close(fake.release)
@@ -694,7 +694,7 @@ func TestListerEnqueuesSubPrefixesBeforeRegisteringPage(t *testing.T) {
 	l, tr := newJournaledLister(t)
 	const normal = "0123456789abcdef0123456789abcdef"
 	fake := &scriptedS3{pages: map[string][]pageResult{
-		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: "tok2"}},
+		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextMarker: "tok2"}},
 	}}
 	objCh := make(chan VerifyTask) // unbuffered, never read: the object push blocks
 	done := make(chan struct{})
@@ -733,7 +733,7 @@ func TestCheckerJournalTerminalAfterHandle(t *testing.T) {
 	c.Handle(VerifyTask{Key: "root/a", ETag: normal, Size: 16, JournalPrefix: "root/", PageSeq: 0})
 
 	snap := tr.Snapshot()
-	if c := findInFlight(snap, "root/"); c == nil || c.Token != "T1" {
+	if c := findInFlight(snap, "root/"); c == nil || c.Marker != "T1" {
 		t.Errorf("cursor after Handle = %+v, want {root/, T1} (terminal deferred to after the result push)", c)
 	}
 }
@@ -752,7 +752,7 @@ func TestListerJournalListOnlyTerminals(t *testing.T) {
 	const normal = "0123456789abcdef0123456789abcdef"
 	fake := &scriptedS3{pages: map[string][]pageResult{
 		"root/": {
-			{objs: []ObjectInfo{{Key: "root/a", ETag: normal}, {Key: "root/b", ETag: normal}}, nextToken: ""},
+			{objs: []ObjectInfo{{Key: "root/a", ETag: normal}, {Key: "root/b", ETag: normal}}, nextMarker: ""},
 		},
 	}}
 	objCh := make(chan VerifyTask, 8)
@@ -814,10 +814,10 @@ func TestJournalNotCreatedForFileInput(t *testing.T) {
 	}
 }
 
-// TestSnapshotEmitsCursorWithPipeOrNewlineToken — the \x1f+escape grammar
-// round-trips any token: as a resume token, and as both tokens of a listed
+// TestSnapshotEmitsCursorWithPipeOrNewlineMarker — the \x1f+escape grammar
+// round-trips any marker: as a resume marker, and as both markers of a listed
 // page. V1 NextMarker is a real key and may contain "|" or "\n".
-func TestSnapshotEmitsCursorWithPipeOrNewlineToken(t *testing.T) {
+func TestSnapshotEmitsCursorWithPipeOrNewlineMarker(t *testing.T) {
 	tr := NewJournalTracker()
 	tr.StartPrefix("p1", "")
 	tr.RegisterPage("p1", "", 1, "tok|pipe")
@@ -827,8 +827,8 @@ func TestSnapshotEmitsCursorWithPipeOrNewlineToken(t *testing.T) {
 	tr.RegisterPage("p2", "", 1, "tok\nnl")
 	tr.Terminal("p2", 0)
 	want := map[string]journalInFlight{
-		"p1": {Prefix: "p1", Token: "tok|pipe", Listed: []journalListedPage{{Start: "tok|pipe", Next: "next\nnl"}}},
-		"p2": {Prefix: "p2", Token: "tok\nnl"},
+		"p1": {Prefix: "p1", Marker: "tok|pipe", Listed: []journalListedPage{{Start: "tok|pipe", Next: "next\nnl"}}},
+		"p2": {Prefix: "p2", Marker: "tok\nnl"},
 	}
 	snap := tr.Snapshot()
 	if len(snap.InFlight) != len(want) {
@@ -838,14 +838,14 @@ func TestSnapshotEmitsCursorWithPipeOrNewlineToken(t *testing.T) {
 		if !reflect.DeepEqual(e, want[e.Prefix]) {
 			t.Errorf("row = %+v, want %+v", e, want[e.Prefix])
 		}
-		ev, err := parseJournalLine(formatJournalEvent(e.Prefix, e.Token, "", journalEventCursor))
-		if err != nil || ev.Token != e.Token {
-			t.Errorf("cursor token round-trip = (%q, %v), want %q", ev.Token, err, e.Token)
+		ev, err := parseJournalLine(formatJournalEvent(e.Prefix, e.Marker, "", journalEventCursor))
+		if err != nil || ev.Marker != e.Marker {
+			t.Errorf("cursor marker round-trip = (%q, %v), want %q", ev.Marker, err, e.Marker)
 		}
 		for _, p := range e.Listed {
 			ev, err := parseJournalLine(formatJournalEvent(e.Prefix, p.Start, p.Next, journalEventListed))
-			if err != nil || ev.Token != p.Start || ev.Next != p.Next {
-				t.Errorf("listed page round-trip = (%q, %q, %v), want (%q, %q)", ev.Token, ev.Next, err, p.Start, p.Next)
+			if err != nil || ev.Marker != p.Start || ev.Next != p.Next {
+				t.Errorf("listed page round-trip = (%q, %q, %v), want (%q, %q)", ev.Marker, ev.Next, err, p.Start, p.Next)
 			}
 		}
 	}
@@ -887,14 +887,14 @@ func TestListerResumeSkipsSubPrefixesOfAListedPage(t *testing.T) {
 	tr.StartPrefix("root/", "T2")
 	const normal = "0123456789abcdef0123456789abcdef"
 	fake := &scriptedS3{pages: map[string][]pageResult{
-		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: ""}},
+		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextMarker: ""}},
 	}}
 	objCh := make(chan VerifyTask, 1)
 	l.processPrefix("root/", "T2", objCh, fake, nil)
 	if items := queueItems(l.queue); containsString(items, "root/sub/") {
 		t.Errorf("a sub-prefix of a listed page was queued again: %v", items)
 	}
-	want := journalInFlight{Prefix: "root/", Token: "T2", Listed: []journalListedPage{{Start: "T2", Next: ""}}}
+	want := journalInFlight{Prefix: "root/", Marker: "T2", Listed: []journalListedPage{{Start: "T2", Next: ""}}}
 	if e := findInFlight(tr.Snapshot(), "root/"); e == nil || !reflect.DeepEqual(*e, want) {
 		t.Errorf("row = %+v, want %+v", e, want)
 	}
@@ -908,7 +908,7 @@ func TestListerEnqueuesSubPrefixesOfAnUnlistedPage(t *testing.T) {
 	l, _ := newJournaledLister(t)
 	const normal = "0123456789abcdef0123456789abcdef"
 	fake := &scriptedS3{pages: map[string][]pageResult{
-		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: ""}},
+		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextMarker: ""}},
 	}}
 	objCh := make(chan VerifyTask, 1)
 	l.processPrefix("root/", "T2", objCh, fake, nil)
@@ -917,19 +917,19 @@ func TestListerEnqueuesSubPrefixesOfAnUnlistedPage(t *testing.T) {
 	}
 }
 
-// TestListerListedPageNeedsTheExactToken — listed pages are told apart by
-// their start token: a page reached through another token is another page.
-func TestListerListedPageNeedsTheExactToken(t *testing.T) {
+// TestListerListedPageNeedsTheExactMarker — listed pages are told apart by
+// their start marker: a page reached through another marker is another page.
+func TestListerListedPageNeedsTheExactMarker(t *testing.T) {
 	l, _ := newJournaledLister(t)
 	l.AddListedPage("root/", "T1", "")
 	const normal = "0123456789abcdef0123456789abcdef"
 	fake := &scriptedS3{pages: map[string][]pageResult{
-		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: ""}},
+		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextMarker: ""}},
 	}}
 	objCh := make(chan VerifyTask, 1)
 	l.processPrefix("root/", "T2", objCh, fake, nil)
 	if items := queueItems(l.queue); !containsString(items, "root/sub/") {
-		t.Errorf("the sub-prefix of a page with another start token was skipped: %v", items)
+		t.Errorf("the sub-prefix of a page with another start marker was skipped: %v", items)
 	}
 }
 
@@ -943,7 +943,7 @@ func TestListerListedPageNeedsTheSameEnd(t *testing.T) {
 	l.AddListedPage("root/", "T2", "END")
 	const normal = "0123456789abcdef0123456789abcdef"
 	fake := &scriptedS3{pages: map[string][]pageResult{
-		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: "OTHER"}},
+		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextMarker: "OTHER"}},
 	}}
 	objCh := make(chan VerifyTask, 1)
 	l.processPrefix("root/", "T2", objCh, fake, nil)

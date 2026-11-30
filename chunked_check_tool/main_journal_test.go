@@ -25,10 +25,10 @@ import (
 // apart by the path, never by the presence of query parameters.
 type fakeListS3 struct {
 	*httptest.Server
-	pages map[string]string // "prefix|token" → ListBucketResult XML
+	pages map[string]string // "prefix|marker" → ListBucketResult XML
 	objs  map[string]string // key → body
 	mu    sync.Mutex
-	lists []string // "prefix|token" of every LIST request
+	lists []string // "prefix|marker" of every LIST request
 	gets  int
 }
 

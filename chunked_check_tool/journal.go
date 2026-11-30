@@ -44,10 +44,10 @@ const (
 	// journalEventListed is a page that was listed and that the cursor has
 	// not passed yet: its objects are not all checked, or a page before it
 	// is not complete. Its row is
-	// listed<prefix><start token><end token>: the page was requested from the
-	// start token, and the end token is the one it returned (empty when it
+	// listed<prefix><start marker><end marker>: the page was requested from the
+	// start marker, and the end marker is the one it returned (empty when it
 	// was the last page). A resume skips the page's sub-prefixes only when it
-	// lists a page with both tokens the same (see Lister.AddListedPage).
+	// lists a page with both markers the same (see Lister.AddListedPage).
 	//
 	// "done", the verb of the append-only format this replaces, is not a
 	// verb here: a finished directory is absent from a snapshot, never
@@ -56,18 +56,18 @@ const (
 	journalEventListed
 )
 
-// journalEvent is one parsed journal line. Prefix, Token and Next are the raw
+// journalEvent is one parsed journal line. Prefix, Marker and Next are the raw
 // (unescaped) forms: the line format escapes them (boundary B — they
-// are server fields: prefix comes from LIST CommonPrefixes, V1 tokens are
-// real keys), so the \x1f split is unambiguous for ANY prefix/token,
+// are server fields: prefix comes from LIST CommonPrefixes, V1 markers are
+// real keys), so the \x1f split is unambiguous for ANY prefix/marker,
 // including ones containing '|', '\n' or \x1f itself.
 type journalEvent struct {
 	Kind   journalEventKind
 	Prefix string
-	// Token is where a cursor row resumes listing, and the start token of a
-	// listed row's page. Next is a listed row's end token only.
-	Token string
-	Next  string
+	// Marker is where a cursor row resumes listing, and the start marker of a
+	// listed row's page. Next is a listed row's end marker only.
+	Marker string
+	Next   string
 }
 
 // unescapeJournalField decodes one escaped field of a row. verb and name
@@ -100,57 +100,57 @@ func parseJournalLine(line string) (journalEvent, error) {
 		return journalEvent{Kind: journalEventDiscovered, Prefix: prefix}, nil
 	case "cursor":
 		// Exactly two fields, like a listed row's three: an escaped field
-		// never contains \x1f, so a third one is damage, not a longer token.
+		// never contains \x1f, so a third one is damage, not a longer marker.
 		fields := strings.Split(rest, rowSep)
 		if len(fields) != 2 {
-			return journalEvent{}, fmt.Errorf("%s line wants a prefix and a token: %q", verb, line)
+			return journalEvent{}, fmt.Errorf("%s line wants a prefix and a marker: %q", verb, line)
 		}
 		prefix, err := unescapeJournalField(verb, "prefix", fields[0])
 		if err != nil {
 			return journalEvent{}, err
 		}
-		token, err := unescapeJournalField(verb, "token", fields[1])
+		marker, err := unescapeJournalField(verb, "marker", fields[1])
 		if err != nil {
 			return journalEvent{}, err
 		}
-		return journalEvent{Kind: journalEventCursor, Prefix: prefix, Token: token}, nil
+		return journalEvent{Kind: journalEventCursor, Prefix: prefix, Marker: marker}, nil
 	case "listed":
 		// Exactly three fields, the last one empty for a last page. An
 		// escaped field never contains \x1f, so any other count is damage.
 		fields := strings.Split(rest, rowSep)
 		if len(fields) != 3 {
-			return journalEvent{}, fmt.Errorf("%s line wants a prefix, a start token and an end token: %q", verb, line)
+			return journalEvent{}, fmt.Errorf("%s line wants a prefix, a start marker and an end marker: %q", verb, line)
 		}
 		prefix, err := unescapeJournalField(verb, "prefix", fields[0])
 		if err != nil {
 			return journalEvent{}, err
 		}
-		start, err := unescapeJournalField(verb, "start token", fields[1])
+		start, err := unescapeJournalField(verb, "start marker", fields[1])
 		if err != nil {
 			return journalEvent{}, err
 		}
-		next, err := unescapeJournalField(verb, "end token", fields[2])
+		next, err := unescapeJournalField(verb, "end marker", fields[2])
 		if err != nil {
 			return journalEvent{}, err
 		}
-		return journalEvent{Kind: journalEventListed, Prefix: prefix, Token: start, Next: next}, nil
+		return journalEvent{Kind: journalEventListed, Prefix: prefix, Marker: start, Next: next}, nil
 	default:
 		return journalEvent{}, fmt.Errorf("unknown journal verb %q", verb)
 	}
 }
 
-// formatJournalEvent renders one row. token is the token of a cursor row and
-// the start token of a listed row; next is a listed row's end token and is
+// formatJournalEvent renders one row. marker is the marker of a cursor row and
+// the start marker of a listed row; next is a listed row's end marker and is
 // ignored by the other kinds.
-func formatJournalEvent(prefix, token, next string, kind journalEventKind) string {
+func formatJournalEvent(prefix, marker, next string, kind journalEventKind) string {
 	esc := escapeServerField(prefix)
 	switch kind {
 	case journalEventDiscovered:
 		return "discovered" + rowSep + esc
 	case journalEventCursor:
-		return "cursor" + rowSep + esc + rowSep + escapeServerField(token)
+		return "cursor" + rowSep + esc + rowSep + escapeServerField(marker)
 	default:
-		return "listed" + rowSep + esc + rowSep + escapeServerField(token) + rowSep + escapeServerField(next)
+		return "listed" + rowSep + esc + rowSep + escapeServerField(marker) + rowSep + escapeServerField(next)
 	}
 }
 
@@ -160,17 +160,17 @@ func formatJournalEvent(prefix, token, next string, kind journalEventKind) strin
 //
 // The completion position of a prefix is the highest page seq whose objects
 // have ALL reported terminal (checker Handle returned, result line pushed
-// into an output channel) — consecutive from page 0. The token the journal
-// persists is the one listing resumes from: the next token AT that position,
-// or the token the prefix was started with when no page has completed yet.
+// into an output channel) — consecutive from page 0. The marker the journal
+// persists is the one listing resumes from: the next marker AT that position,
+// or the marker the prefix was started with when no page has completed yet.
 // Because the position never crosses a page with unreported objects, that
-// token always sits before the first page whose results may not be on disk
+// marker always sits before the first page whose results may not be on disk
 // yet, so recovery re-lists from there at worst. That is the load-bearing
 // safety property — see TestTrackerFrozenOnPartialPage.
 //
 // A prefix can be taken twice in one run (see RegisterPage). Both listings'
 // pages share the one seq line, each starting where its own request started.
-// The position still yields a safe token: the pages of one listing are
+// The position still yields a safe marker: the pages of one listing are
 // registered in order and the position cannot pass a page that is not
 // complete, so every page before the position's page in that same listing is
 // complete. If that page belongs to the listing taken with a cursor, the
@@ -191,15 +191,15 @@ type JournalTracker struct {
 }
 
 type journalPrefixState struct {
-	// baseToken is where the listing taken last starts; it is the
-	// continuation only while no page has completed (see continuation).
-	baseToken      string
+	// baseMarker is where the listing taken last starts; it is the
+	// resumeMarker only while no page has completed (see resumeMarker).
+	baseMarker     string
 	paginationDone bool
 	maxSeq         int32            // highest registered page seq
 	position       int32            // highest page seq fully terminal, consecutive from 0; -1 = none
 	outstanding    map[int32]int    // pageSeq -> terminals still expected
-	nextTokens     map[int32]string // pageSeq -> the page's returned next token; kept for seq >= position
-	startTokens    map[int32]string // pageSeq -> the token the page's request started from; kept for seq > position
+	nextMarkers    map[int32]string // pageSeq -> the page's returned next marker; kept for seq >= position
+	startMarkers   map[int32]string // pageSeq -> the marker the page's request started from; kept for seq > position
 }
 
 func NewJournalTracker() *JournalTracker {
@@ -210,11 +210,11 @@ func (t *JournalTracker) stateFor(prefix string) *journalPrefixState {
 	st, ok := t.states[prefix]
 	if !ok {
 		st = &journalPrefixState{
-			maxSeq:      -1,
-			position:    -1,
-			outstanding: make(map[int32]int),
-			nextTokens:  make(map[int32]string),
-			startTokens: make(map[int32]string),
+			maxSeq:       -1,
+			position:     -1,
+			outstanding:  make(map[int32]int),
+			nextMarkers:  make(map[int32]string),
+			startMarkers: make(map[int32]string),
 		}
 		t.states[prefix] = st
 	}
@@ -222,48 +222,48 @@ func (t *JournalTracker) stateFor(prefix string) *journalPrefixState {
 }
 
 // StartPrefix records that a worker took prefix out of the queue and lists
-// it from token ("" = from the top). Called under the queue lock, in the
+// it from marker ("" = from the top). Called under the queue lock, in the
 // same step that removes the prefix from the queue: the prefix goes from
 // the queue straight into the table, and is never in neither place. A
 // snapshot taken in that gap would lose the prefix and everything under it.
-// token is where this listing starts and the continuation while no page of
-// the prefix has completed (see continuation). The prefix can already be in
-// the table, taken a second time (see RegisterPage); token is then replaced,
+// marker is where this listing starts and the resumeMarker while no page of
+// the prefix has completed (see resumeMarker). The prefix can already be in
+// the table, taken a second time (see RegisterPage); marker is then replaced,
 // so a prefix with no complete page resumes from the listing taken last:
 // from the top, or from a cursor whose earlier pages the run that wrote it
 // finished. Either repeats at most.
-func (t *JournalTracker) StartPrefix(prefix, token string) {
+func (t *JournalTracker) StartPrefix(prefix, marker string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.stateFor(prefix).baseToken = token
+	t.stateFor(prefix).baseMarker = marker
 }
 
 // RegisterPage records a successfully listed page: requested from
-// startToken ("" = the top), it returned nextToken, and its objCount objects
+// startMarker ("" = the top), it returned nextMarker, and its objCount objects
 // will report terminal states. The count is the FULL page length, registered
 // once: the page is complete only when every one of them has reported.
 // Returns the page seq tasks must carry for their Terminal reports.
 //
-// The start token is recorded per page rather than taken as the previous
+// The start marker is recorded per page rather than taken as the previous
 // page's end because the prefix can be listed twice in one run: the server's
 // paging bug returns the same common prefix on a later page, and a resume
 // queues the sub-directories of a page whose boundary moved, some of which
 // already have a row of their own. The queue then holds the prefix twice and
 // two workers list it, one from the cursor and one from the top. Their pages
-// share this seq line, interleaved, so the previous page's end token can be
+// share this seq line, interleaved, so the previous page's end marker can be
 // the other listing's. A listed row with such a start names a page that was
 // never listed, and a resume whose page boundary moved could match it and
 // skip sub-directories it never saw
 // (TestTrackerKeepsTwoListingsOfOnePrefixApart).
-func (t *JournalTracker) RegisterPage(prefix, startToken string, objCount int, nextToken string) int32 {
+func (t *JournalTracker) RegisterPage(prefix, startMarker string, objCount int, nextMarker string) int32 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	st := t.stateFor(prefix)
 	st.maxSeq++
 	seq := st.maxSeq
 	st.outstanding[seq] = objCount
-	st.startTokens[seq] = startToken
-	st.nextTokens[seq] = nextToken
+	st.startMarkers[seq] = startMarker
+	st.nextMarkers[seq] = nextMarker
 	st.advance()
 	return seq
 }
@@ -305,25 +305,25 @@ func (t *JournalTracker) MarkPaginationDone(prefix string) {
 
 // advance moves the completion position forward while consecutive pages
 // are fully terminal, discarding the bookkeeping it passes (bounded memory).
-// What it keeps is exactly what continuation and Snapshot read: the next
-// token of the page at the position, and both tokens of the pages after it.
+// What it keeps is exactly what resumeMarker and Snapshot read: the next
+// marker of the page at the position, and both markers of the pages after it.
 func (st *journalPrefixState) advance() {
 	for st.position < st.maxSeq && st.outstanding[st.position+1] == 0 {
 		st.position++
 		delete(st.outstanding, st.position)
-		delete(st.nextTokens, st.position-1)
-		delete(st.startTokens, st.position)
+		delete(st.nextMarkers, st.position-1)
+		delete(st.startMarkers, st.position)
 	}
 }
 
-// continuation returns the token listing should resume from: the next token
-// of the last fully-terminal page, or the token of the listing taken last
+// resumeMarker returns the marker listing should resume from: the next marker
+// of the last fully-terminal page, or the marker of the listing taken last
 // (StartPrefix) when no page has completed. "" means "from the top".
-func (st *journalPrefixState) continuation() string {
+func (st *journalPrefixState) resumeMarker() string {
 	if st.position >= 0 {
-		return st.nextTokens[st.position]
+		return st.nextMarkers[st.position]
 	}
-	return st.baseToken
+	return st.baseMarker
 }
 
 // isDone reports pagination ended with every page terminal. It is what
@@ -334,8 +334,8 @@ func (st *journalPrefixState) isDone() bool {
 }
 
 // journalListedPage is one page that was listed and that the cursor has not
-// passed yet (see journalInFlight.Listed): the token its request started
-// from and the token it returned ("" when it was the last page). A resume
+// passed yet (see journalInFlight.Listed): the marker its request started
+// from and the marker it returned ("" when it was the last page). A resume
 // skips the page's sub-prefixes only when it lists a page with both the
 // same (see Lister.AddListedPage).
 type journalListedPage struct {
@@ -345,7 +345,7 @@ type journalListedPage struct {
 
 type journalInFlight struct {
 	Prefix string
-	Token  string // where listing resumes; "" = from the top
+	Marker string // where listing resumes; "" = from the top
 	// Listed holds the pages the cursor has not passed yet, in page order:
 	// listed, and either incomplete or waiting behind an incomplete page. nil
 	// when there are none.
@@ -365,22 +365,22 @@ type journalSnapshot struct {
 // was pushed before the flush started and is on disk by the time the file
 // appears.
 //
-// Token is where the prefix's listing resumes. Listed holds the pages the
+// Marker is where the prefix's listing resumes. Listed holds the pages the
 // cursor has not passed yet — the pages a resume lists again: listed, and
 // either incomplete or waiting behind an incomplete page — each with the
-// token its own request started from and the token it returned, in the order
+// marker its own request started from and the marker it returned, in the order
 // they were registered. The start is the recorded one, never the previous
 // page's end: when the prefix is listed twice in one run the two listings'
-// pages interleave here, and the previous page's end token belongs to the
+// pages interleave here, and the previous page's end marker belongs to the
 // other listing (see RegisterPage).
 func (t *JournalTracker) Snapshot() journalSnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var snap journalSnapshot
 	for prefix, st := range t.states {
-		e := journalInFlight{Prefix: prefix, Token: st.continuation()}
+		e := journalInFlight{Prefix: prefix, Marker: st.resumeMarker()}
 		for seq := st.position + 1; seq <= st.maxSeq; seq++ {
-			e.Listed = append(e.Listed, journalListedPage{Start: st.startTokens[seq], Next: st.nextTokens[seq]})
+			e.Listed = append(e.Listed, journalListedPage{Start: st.startMarkers[seq], Next: st.nextMarkers[seq]})
 		}
 		snap.InFlight = append(snap.InFlight, e)
 	}
@@ -427,7 +427,7 @@ var journalDirSync = func(dir string) error {
 
 // writeSnapshotLines writes the rows of one snapshot to w: one row per
 // queued item, in queue order, then each in-flight prefix's row followed by
-// its listed rows. A queued item with no token, and an in-flight prefix
+// its listed rows. A queued item with no marker, and an in-flight prefix
 // with nothing to resume from, are discovered rows; otherwise cursor rows.
 // Returns the number of bytes written.
 func writeSnapshotLines(w io.Writer, items []string, snap journalSnapshot) (int64, error) {
@@ -438,21 +438,21 @@ func writeSnapshotLines(w io.Writer, items []string, snap journalSnapshot) (int6
 		return err
 	}
 	for _, item := range items {
-		prefix, token := splitQueueItem(item)
+		prefix, marker := splitQueueItem(item)
 		kind := journalEventDiscovered
-		if token != "" {
+		if marker != "" {
 			kind = journalEventCursor
 		}
-		if err := writeRow(formatJournalEvent(prefix, token, "", kind)); err != nil {
+		if err := writeRow(formatJournalEvent(prefix, marker, "", kind)); err != nil {
 			return n, err
 		}
 	}
 	for _, e := range snap.InFlight {
 		kind := journalEventDiscovered
-		if e.Token != "" {
+		if e.Marker != "" {
 			kind = journalEventCursor
 		}
-		if err := writeRow(formatJournalEvent(e.Prefix, e.Token, "", kind)); err != nil {
+		if err := writeRow(formatJournalEvent(e.Prefix, e.Marker, "", kind)); err != nil {
 			return n, err
 		}
 		for _, p := range e.Listed {

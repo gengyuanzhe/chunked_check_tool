@@ -712,7 +712,7 @@ func TestOutputFlushAndSyncErrorNamesFile(t *testing.T) {
 
 // TestOutputRecordFileSeparatorAndEscape — all record files use \x1f (ASCII
 // Unit Separator) as the field separator and escapeServerField for every
-// server field (key/prefix/token/ETag) at the write boundary. A key
+// server field (key/prefix/marker/ETag) at the write boundary. A key
 // containing '|', newline, or \x1f can therefore never tear the line
 // structure. Bucket is
 // CLI-provided (not a server field) and stays raw; tool-generated numbers
@@ -749,7 +749,7 @@ func TestOutputRecordFileSeparatorAndEscape(t *testing.T) {
 
 // TestOutputListFailedSingleFieldAndEmpty — a failed first page writes the
 // bare prefix (no trailing separator); the root prefix failure writes an
-// empty line (the -resume-list legal entry). An empty token with an empty
+// empty line (the -resume-list legal entry). An empty marker with an empty
 // prefix stays empty.
 func TestOutputListFailedSingleFieldAndEmpty(t *testing.T) {
 	dir := t.TempDir()

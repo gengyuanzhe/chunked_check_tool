@@ -41,10 +41,10 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_tool-linux-arm64 .
 | `-prefix` | 否 | 列举前缀，默认空（整个桶）                                         |
 | `-check-file` | 否 | 重查文件路径；mixed 格式（`bkt\x1fkey\x1f<etag>` 普通行 / `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff...` 多段行），即 check_failed.txt + mp_check_failed.txt + mismatch.txt 的统一重试载体；需 `is_check=true`（见 `## check-file 模式`） |
 | `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 之后先比 ETag + 中转 + ETag 终验，**不探测损坏**；需配置 `backup_bucket`（见 `## backup-file 模式`） |
-| `-resume-list` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1ftoken`（第一页失败时为单字段 `prefix`），工具按 `(prefix, token)` 重新 seed 进 BFS 队列，从失败那一页的 marker 续页，避免重复枚举已成功的前几页 |
+| `-resume-list` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1f<marker>`（第一页失败时为单字段 `prefix`），工具按 `(prefix, marker)` 重新 seed 进 BFS 队列，从失败那一页的 marker 续页，避免重复枚举已成功的前几页 |
 | `-resume-journal` | 否 | 被 kill -9 的那一轮留下的 `journal.txt` 的路径；与其他文件 flag 互斥，`-prefix` 必须为空（journal 就是扫描范围）。工具把那一轮没做完的目录重新放进队列：在途的从游标续列，其余的从头列。见下文「停止与断点续传」 |
 
-> **行分隔符**：工具内所有 `bkt|key|partcnt|off...` 形式的行格式都改用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。Server 字段（key/prefix/token/ETag）写入文件时按 S3 `encoding-type=url` 的编码规则转义（`escapeServerField`：字母、数字和 `- _ . / *` 原样，空格 `+`，其余 `%XX`），读取侧 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。owner 非空时为 `[a-z0-9]+`，不编不解。
+> **行分隔符**：工具内所有 `bkt|key|partcnt|off...` 形式的行格式都改用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。Server 字段（key/prefix/marker/ETag）写入文件时按 S3 `encoding-type=url` 的编码规则转义（`escapeServerField`：字母、数字和 `- _ . / *` 原样，空格 `+`，其余 `%XX`），读取侧 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。owner 非空时为 `[a-z0-9]+`，不编不解。
 
 > **每个对象行都带 ETag**（2026-11-30 起）：第三个字段是对象的 ETag，普通对象是它的 MD5，多段对象是 `<md5>-<partcnt>`（分段数在 ETag 里）；多段行在 ETag 后面是各段的 offsets。
 >
@@ -101,7 +101,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | `is_success_log` | `false` | 主扫描：`true` 时把正常普通对象 key 写入 `<ownerID>/ok_objects.txt`。`-check-file` 模式恒记录，不受此项控制 |
 | `max_keys` | `1000` | 每次 LIST 请求的最大键数（不配时默认 1000；配了须在 1..1000 内，否则启动报错）。服务端单页响应上限决定分页粒度 |
 | `encoding_type_url` | `false` | `true` 时 LIST 请求带 `EncodingType=url`，wire 上 server 字段（key/prefix/marker）URL 编码。保护 XML 反序列化免受 `\x1f` 等 XML 1.0 非法控制字符撕裂；wire 出口由工具统一 `QueryUnescape` 解码。NextMarker 出口解码回原始 key 形态回传（probe-verified minio 语义） |
-| `debug_log` | `false` | `true` 时每次 LIST 请求打三行 Debug 级诊断（req/resp/err）到 run.log，记录 marker/token/req_id/next/truncated/nContents/nCP 等，便于追 marker 游标漂移与短响应 quirk |
+| `debug_log` | `false` | `true` 时每次 LIST 请求打三行 Debug 级诊断（req/resp/err）到 run.log，记录 marker/req_id/next/truncated/nContents/nCP 等，便于追 marker 游标漂移与短响应 quirk |
 | `latency_window_sec` | `60` | 进度行 `latency_avg_ms`/`latency_max_ms` 的滑动窗口秒数：每窗口重置，反映**当前批次**的 LIST 延迟健康（全局平均会被早期 spike 稀释、掩盖当前批次问题）。负值启动报错 |
 | `multipart_check_mode` | `0` | 多段对象损坏检查模式：`0`=关闭（全部写 `mp.txt` 不检查）；`1`=offset 检查（LIST 带 `internal-list-mp-offset: true` header，服务端返回 `<md5>-<partcnt>-<off0>|<off1>|...` 格式 ETag（注：ETag 内部分隔符仍是 `|`，由服务端生成），按真实 part 边界逐段检查；解析不出 offsets 的对象回落 `list_parse_failed.txt`，配套 `list_parse_failed.log` 记录完整 ETag） |
 | `whole_object_probe_threshold` | `1024` | 小对象全读阈值（字节）。`0 < Size <= 该值` 时走快路径：单次 RangeGet 读全对象，1 请求覆盖段首+段尾两种损坏；超过该值走多探测：普通对象先读 head@0，head 以 chunk 长度行 `<hexlen>\r\n` 开头才再读 tail@Size-128（否则 1 请求即判干净）；多段每 part offset 一次 `[off_i, off_i+128]` 探测（N 请求，无 tail probe）。普通对象两种路径是同一条规则：开头是签名头，或者以 chunk 长度行开头且尾部有 trailer 标记，才算损坏。`0` 与不配相同取默认 1024；负值启动报错 |
@@ -276,7 +276,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
     └── ok_mp.txt               # 干净多段对象（主扫描 is_multipart_success_log=true 时；-check-file 恒写）；行格式同 corrupted_mp.txt：multipart_check_mode=1 与 -check-file 都是 ETag + offsets
 ```
 
-> **行分隔与转义**：所有 `bkt|key|partcnt|off...` 形式的行格式实际用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会静默错切。Server 字段（key/prefix/token/ETag）写入文件时按 S3 `encoding-type=url` 的编码规则转义（`escapeServerField`），读取侧 `QueryUnescape` 还原；含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。bucket 字段来自 CLI，不转义；offsets 是纯数字，不转义（分段数在 ETag 里）；owner 非空时为 `[a-z0-9]+`，不转义。
+> **行分隔与转义**：所有 `bkt|key|partcnt|off...` 形式的行格式实际用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会静默错切。Server 字段（key/prefix/marker/ETag）写入文件时按 S3 `encoding-type=url` 的编码规则转义（`escapeServerField`），读取侧 `QueryUnescape` 还原；含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。bucket 字段来自 CLI，不转义；offsets 是纯数字，不转义（分段数在 ETag 里）；owner 非空时为 `[a-z0-9]+`，不转义。
 
 ### 失败分类与补跑链路
 
@@ -284,7 +284,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 
 | 文件 | 触发场景 | 是否可自动补跑 | 补跑方式 |
 |---|---|---|---|
-| `list_failed.txt` | S3 LIST 调用失败（节点故障/5xx/超时） | 是 | `-resume-list <list_failed.txt>`（从失败页 token 续页） |
+| `list_failed.txt` | S3 LIST 调用失败（节点故障/5xx/超时） | 是 | `-resume-list <list_failed.txt>`（从失败页 marker 续页） |
 | `parse_failed.txt` | 输入文件解析失败（坏行/bkt 不匹配/whitespace-only 行/无效 %XX 转义） | 否 | 人工修输入文件后重跑 |
 | `check_failed.txt` | 普通对象 RangeGet 失败（状态未知） | 是 | `-check-file check_failed.txt` 重查；确认损坏后再 `-backup-file` |
 | `mp_check_failed.txt` | 多段对象分段 RangeGet 失败（状态未知） | 是 | `-check-file mp_check_failed.txt` 重查 |
@@ -293,7 +293,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 | `list_parse_failed.txt` | mode=offset 多段 ETag 解析失败（服务端未返回 `internal-list-mp-offset` 或 ETag 格式不合法） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file`（不补就直接喂 `-check-file`，这些行会进 `parse_failed.txt`：行里没有 offsets） |
 | `mp.txt` | 未验证多段（mode=0、`-check-file` 时普通行 HEAD 判多段的漂移对象） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file` |
 
-`list_failed.txt` 行格式 `prefix\x1f<marker>`：marker 是失败那一页的 marker，即上一页返回的 `NextMarker`。第一页就失败时没有 marker，整行就是单字段 `prefix`。补跑时 `-resume-list` 读这些行，把 `(prefix, token)` 作为初始状态 seed 进 BFS 队列，`processPrefix` 从该 token 续页，避免重复枚举已成功的前几页。
+`list_failed.txt` 行格式 `prefix\x1f<marker>`：marker 是失败那一页的 marker，即上一页返回的 `NextMarker`。第一页就失败时没有 marker，整行就是单字段 `prefix`。补跑时 `-resume-list` 读这些行，把 `(prefix, marker)` 作为初始状态 seed 进 BFS 队列，`processPrefix` 从该 marker 续页，避免重复枚举已成功的前几页。
 
 ### 停止与断点续传
 

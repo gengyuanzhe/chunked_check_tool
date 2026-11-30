@@ -487,7 +487,7 @@ func rootCursorPage(t *testing.T, b *killBucket, s killSnapshot) int {
 	t.Helper()
 	for _, ev := range s.rows {
 		if ev.Prefix == "" && ev.Kind == journalEventCursor {
-			return b.pageOfMarker(ev.Token)
+			return b.pageOfMarker(ev.Marker)
 		}
 	}
 	t.Fatalf("the journal has no cursor row for the root. Its rows:\n%s", describeRows(s.rows))
@@ -497,7 +497,7 @@ func rootCursorPage(t *testing.T, b *killBucket, s killSnapshot) int {
 func describeRows(rows []journalEvent) string {
 	var sb strings.Builder
 	for _, ev := range rows[:min(len(rows), 40)] {
-		fmt.Fprintf(&sb, "  %s\n", formatJournalEvent(ev.Prefix, ev.Token, ev.Next, ev.Kind))
+		fmt.Fprintf(&sb, "  %s\n", formatJournalEvent(ev.Prefix, ev.Marker, ev.Next, ev.Kind))
 	}
 	if len(rows) > 40 {
 		fmt.Fprintf(&sb, "  … %d more rows\n", len(rows)-40)
@@ -590,7 +590,7 @@ func checkKilledRound(t *testing.T, b *killBucket, r *killRound, reqs []killRequ
 	for _, ev := range snap.dirRows {
 		rowsPerDir[ev.Prefix]++
 		if ev.Prefix == "" && ev.Kind == journalEventCursor {
-			rootCursor = append(rootCursor, b.pageOfMarker(ev.Token))
+			rootCursor = append(rootCursor, b.pageOfMarker(ev.Marker))
 		}
 	}
 	if want := []int{heldFrom}; !reflect.DeepEqual(rootCursor, want) {
@@ -607,17 +607,17 @@ func checkKilledRound(t *testing.T, b *killBucket, r *killRound, reqs []killRequ
 	var rootListed []int
 	for _, ev := range snap.listedRows {
 		if ev.Prefix != "" {
-			if ev.Token != "" || ev.Next != "" {
-				t.Errorf("a listed row for %q says its page starts at %q and ends at %q; the directory is one page, which starts and ends at %q", ev.Prefix, ev.Token, ev.Next, "")
+			if ev.Marker != "" || ev.Next != "" {
+				t.Errorf("a listed row for %q says its page starts at %q and ends at %q; the directory is one page, which starts and ends at %q", ev.Prefix, ev.Marker, ev.Next, "")
 			}
 			if rowsPerDir[ev.Prefix] != 1 {
 				t.Errorf("a listed row for %q, which has %d rows of its own; want exactly 1. The journal:\n%s", ev.Prefix, rowsPerDir[ev.Prefix], describeRows(snap.rows))
 			}
 			continue
 		}
-		page := b.pageOfMarker(ev.Token)
+		page := b.pageOfMarker(ev.Marker)
 		if b.markerOfPage(page+1) != ev.Next {
-			t.Errorf("a listed row says the root page starting at %q ends at %q; the fake ends it at %q", ev.Token, ev.Next, b.markerOfPage(page+1))
+			t.Errorf("a listed row says the root page starting at %q ends at %q; the fake ends it at %q", ev.Marker, ev.Next, b.markerOfPage(page+1))
 		}
 		rootListed = append(rootListed, page)
 	}
@@ -687,7 +687,7 @@ func checkResumedFrom(t *testing.T, b *killBucket, resumed, before killFacts) {
 	}
 	for _, ev := range before.snap.listedRows {
 		if ev.Prefix == "" {
-			if page := b.pageOfMarker(ev.Token); !slices.Contains(resumed.rootPages, page) {
+			if page := b.pageOfMarker(ev.Marker); !slices.Contains(resumed.rootPages, page) {
 				t.Errorf("the journal holds a listed row for the root page %d; the resume did not list that page again", page)
 			}
 		} else if resumed.dirs[ev.Prefix] == 0 {

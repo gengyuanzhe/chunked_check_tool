@@ -48,8 +48,8 @@ func TestSeedFromJournalRejectsUnusableFiles(t *testing.T) {
 		{"only listed rows", "listed\x1fb%2F\x1fT\x1fU\n", "no pending directories"},
 		{"torn last line", "discovered\x1fa%2F\ncursor\x1fb%2F\x1fT", "torn"},
 		{"old done row", "discovered\x1fa%2F\ndone\x1fb%2F\n", `line 2: unknown journal verb "done"`},
-		{"listed row without end token", "discovered\x1fa%2F\nlisted\x1fb%2F\x1fT\n", "line 2"},
-		{"cursor token with a bad escape", "cursor\x1fp\x1fT%zz\n", `line 1: cursor token invalid escape`},
+		{"listed row without end marker", "discovered\x1fa%2F\nlisted\x1fb%2F\x1fT\n", "line 2"},
+		{"cursor marker with a bad escape", "cursor\x1fp\x1fT%zz\n", `line 1: cursor marker invalid escape`},
 		{"nonsense row", "discovered\x1fa%2F\nnonsense\n", "line 2"},
 	}
 	for _, c := range cases {
@@ -85,9 +85,9 @@ func TestJournalResumeRoundTrip(t *testing.T) {
 	if err := writeJournalSnapshot(path, q, tr, noopFlusher{}); err != nil {
 		t.Fatal(err)
 	}
-	// Page 1 starts at page 0's token and returned tok3: both are in its row.
+	// Page 1 starts at page 0's marker and returned tok3: both are in its row.
 	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "listed\x1froot/\x1ftok2\x1ftok3\n") {
-		t.Errorf("the listed row does not carry the page's end token: %q (err=%v)", data, err)
+		t.Errorf("the listed row does not carry the page's end marker: %q (err=%v)", data, err)
 	}
 	l2 := NewLister(NewQueue(), nil, NewStats(), &Config{IsCheck: true})
 	if seeded, err := seedFromJournal(path, l2); err != nil || !seeded {
@@ -117,11 +117,11 @@ func TestJournalResumeDoesNotEnqueueAListedSubprefixTwice(t *testing.T) {
 		// requested from roottok2, so its first page here is the listed one,
 		// from roottok2 to roottok3 like its row says.
 		"root/": {
-			{prefixes: []string{"root/sub-new/"}, nextToken: "roottok3"},
-			{prefixes: []string{"root/sub-late/"}, nextToken: ""},
+			{prefixes: []string{"root/sub-new/"}, nextMarker: "roottok3"},
+			{prefixes: []string{"root/sub-late/"}, nextMarker: ""},
 		},
-		"root/sub-new/":  {{nextToken: ""}},
-		"root/sub-late/": {{nextToken: ""}},
+		"root/sub-new/":  {{nextMarker: ""}},
+		"root/sub-late/": {{nextMarker: ""}},
 	}}, calls: map[string]int{}}
 	cfg := &Config{OutputDir: t.TempDir(), IsCheck: true}
 	out, _ := NewOutput(cfg, "test-bkt", FileInputNone)
@@ -155,7 +155,7 @@ func TestJournalResumeDoesNotEnqueueAListedSubprefixTwice(t *testing.T) {
 
 // TestJournalResumeSecondKillStillSkips — the resume round registers the
 // re-listed page again, so its own snapshot carries the same listed row, end
-// token included: a second kill and resume skips the sub-prefixes again.
+// marker included: a second kill and resume skips the sub-prefixes again.
 func TestJournalResumeSecondKillStillSkips(t *testing.T) {
 	journal := writeJournal(t, "discovered\x1froot%2Fsub%2F\ncursor\x1froot%2F\x1froottok2\nlisted\x1froot%2F\x1froottok2\x1froottok3\n")
 	const normal = "0123456789abcdef0123456789abcdef"
@@ -165,8 +165,8 @@ func TestJournalResumeSecondKillStillSkips(t *testing.T) {
 	newFake := func() *scriptedS3 {
 		return &scriptedS3{pages: map[string][]pageResult{
 			"root/": {
-				{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextToken: "roottok3"},
-				{nextToken: ""},
+				{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextMarker: "roottok3"},
+				{nextMarker: ""},
 			},
 		}}
 	}

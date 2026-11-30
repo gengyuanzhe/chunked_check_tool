@@ -9,17 +9,17 @@ import (
 )
 
 // resumeEntry is one parsed line of a -resume-list file: a prefix and an
-// optional continuation token to resume listing from.
+// optional marker to resume listing from.
 type resumeEntry struct {
 	prefix string
-	token  string
+	marker string
 }
 
 // parseResumeListLine parses one line of list_failed.txt written by a prior
 // run. Format:
-//   - `` (empty line) — root prefix failed on its first page, no token
+//   - `` (empty line) — root prefix failed on its first page, no marker
 //   - `prefix` (single field) — a non-root prefix failed on its first page
-//   - `prefix\x1ftoken` — a later page failed; token is the cursor to resume from
+//   - `prefix\x1f<marker>` — a later page failed; marker is the cursor to resume from
 //
 // Both fields arrive URL-escaped (boundary B on the write side); each is
 // unescaped exactly once here. A plain prefix without special characters is
@@ -27,16 +27,16 @@ type resumeEntry struct {
 // (stray %XX) errors — that is a mangled file, not tool output.
 //
 // Empty line is a LEGAL entry: it records a root-prefix failure (prefix="",
-// token=""), which happens when the user ran with no -prefix and the very
+// marker=""), which happens when the user ran with no -prefix and the very
 // first LIST against the bucket failed. Treating it as "empty line" error
 // (the old behavior) silently dropped the only resume entry, making the run
-// un-resumable. An empty line is therefore parsed as {prefix:"", token:""}.
+// un-resumable. An empty line is therefore parsed as {prefix:"", marker:""}.
 func parseResumeListLine(line string) (resumeEntry, error) {
 	if line == "" {
-		// Root prefix failed on the first page: prefix=="", token=="".
+		// Root prefix failed on the first page: prefix=="", marker=="".
 		// Legal resume entry — the run had no -prefix and its first LIST
 		// against the bucket failed.
-		return resumeEntry{prefix: "", token: ""}, nil
+		return resumeEntry{prefix: "", marker: ""}, nil
 	}
 	// Whitespace-only lines are errors: WriteListFailed never emits them
 	// (it writes the escaped prefix, never padding), so they indicate a
@@ -44,11 +44,11 @@ func parseResumeListLine(line string) (resumeEntry, error) {
 	if strings.TrimSpace(line) == "" {
 		return resumeEntry{}, fmt.Errorf("whitespace-only line: %q", line)
 	}
-	prefix, token, err := splitEscaped2(line)
+	prefix, marker, err := splitEscaped2(line)
 	if err != nil {
 		return resumeEntry{}, fmt.Errorf("resume-list line: %w", err)
 	}
-	return resumeEntry{prefix: prefix, token: token}, nil
+	return resumeEntry{prefix: prefix, marker: marker}, nil
 }
 
 // splitEscaped2 splits a record-file line into two fields at the first \x1f
@@ -74,7 +74,7 @@ func splitEscaped2(line string) (string, string, error) {
 }
 
 // readResumeList reads a -resume-list file line-by-line, parses each line as
-// a (prefix, token) pair, and returns the entries. Malformed lines
+// a (prefix, marker) pair, and returns the entries. Malformed lines
 // (whitespace-only, or an invalid %XX escape) are written to parse_failed.txt
 // and bump the parse-failed counter; processing continues.
 func readResumeList(path string, out *Output, stats *Stats) ([]resumeEntry, error) {

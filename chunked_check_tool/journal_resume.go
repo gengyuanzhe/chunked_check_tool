@@ -13,8 +13,8 @@ import (
 
 // seedFromJournal seeds a -resume-journal run from the snapshot in
 // journal.txt, one line at a time. A discovered row puts its directory in
-// the queue; a cursor row puts its directory in the queue with the token
-// its listing resumes from; a listed row — a page's start and end token —
+// the queue; a cursor row puts its directory in the queue with the marker
+// its listing resumes from; a listed row — a page's start and end marker —
 // goes into the lister's table of listed pages (see Lister.AddListedPage).
 // Nothing else is kept: the file holds every directory that was not
 // finished — millions of them on a big bucket — and all of them belong in
@@ -88,9 +88,9 @@ func seedJournalLine(l *Lister, line string) (bool, error) {
 	case journalEventDiscovered:
 		l.Seed(ev.Prefix)
 	case journalEventCursor:
-		l.SeedWithToken(ev.Prefix, ev.Token)
+		l.SeedWithMarker(ev.Prefix, ev.Marker)
 	case journalEventListed:
-		l.AddListedPage(ev.Prefix, ev.Token, ev.Next)
+		l.AddListedPage(ev.Prefix, ev.Marker, ev.Next)
 		return false, nil
 	default:
 		return false, fmt.Errorf("unknown journal row kind %d", ev.Kind)

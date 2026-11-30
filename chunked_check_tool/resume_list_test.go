@@ -6,18 +6,18 @@ import (
 	"testing"
 )
 
-// TestWriteListFailedTokenFormat — WriteListFailed(prefix, token) writes
-// `prefix|token` to list_failed.txt; empty token writes just `prefix`.
-// -resume-list parses these lines and feeds (prefix, token) back into BFS.
-func TestWriteListFailedTokenFormat(t *testing.T) {
+// TestWriteListFailedMarkerFormat — WriteListFailed(prefix, marker) writes
+// `prefix|marker` to list_failed.txt; empty marker writes just `prefix`.
+// -resume-list parses these lines and feeds (prefix, marker) back into BFS.
+func TestWriteListFailedMarkerFormat(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: false}
 	o, _ := NewOutput(cfg, "test-bkt", FileInputNone)
 
-	// First page failed: no token → single field.
+	// First page failed: no marker → single field.
 	o.WriteListFailed("data/2026/", "")
-	// Later page failed: token from previous successful page.
-	o.WriteListFailed("data/2027/", "abc123token")
+	// Later page failed: marker from previous successful page.
+	o.WriteListFailed("data/2027/", "abc123marker")
 	// Another first-page failure.
 	o.WriteListFailed("data/2028/", "")
 
@@ -28,7 +28,7 @@ func TestWriteListFailedTokenFormat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read list_failed.txt: %v", err)
 	}
-	want := "data/2026/\ndata/2027/\x1fabc123token\ndata/2028/\n"
+	want := "data/2026/\ndata/2027/\x1fabc123marker\ndata/2028/\n"
 	if string(data) != want {
 		t.Errorf("list_failed.txt = %q, want %q", string(data), want)
 	}
@@ -42,25 +42,25 @@ func TestWriteListFailedPipePrefixEscaped(t *testing.T) {
 	cfg := &Config{OutputDir: dir, IsCheck: false}
 	o, _ := NewOutput(cfg, "test-bkt", FileInputNone)
 
-	o.WriteListFailed("data/a|b/", "tokenX")
+	o.WriteListFailed("data/a|b/", "markerX")
 
 	if err := o.Close(); err != nil {
 		t.Fatal(err)
 	}
 	listData, _ := os.ReadFile(filepath.Join(dir, "list_failed.txt"))
-	if got, want := string(listData), "data/a%7Cb/\x1ftokenX\n"; got != want {
+	if got, want := string(listData), "data/a%7Cb/\x1fmarkerX\n"; got != want {
 		t.Errorf("list_failed.txt = %q, want %q", got, want)
 	}
 }
 
 // TestParseResumeListLine — parse one line of list_failed.txt back into
-// (prefix, token). Covers both single-field (first page failed) and
+// (prefix, marker). Covers both single-field (first page failed) and
 // two-field (later page failed) shapes.
 func TestParseResumeListLine(t *testing.T) {
 	cases := []struct {
 		line   string
 		prefix string
-		token  string
+		marker string
 	}{
 		// handwritten plain prefixes (nothing to escape) keep working
 		{"data/2026/", "data/2026/", ""},
@@ -78,15 +78,15 @@ func TestParseResumeListLine(t *testing.T) {
 			t.Errorf("parseResumeListLine(%q) err: %v", c.line, err)
 			continue
 		}
-		if e.prefix != c.prefix || e.token != c.token {
+		if e.prefix != c.prefix || e.marker != c.marker {
 			t.Errorf("parseResumeListLine(%q) = {%q, %q}, want {%q, %q}",
-				c.line, e.prefix, e.token, c.prefix, c.token)
+				c.line, e.prefix, e.marker, c.prefix, c.marker)
 		}
 	}
 }
 
 // TestParseResumeListLineEmpty — empty line is a LEGAL root-prefix failure
-// record (prefix=="", token==""), not an error. Whitespace-only lines are
+// record (prefix=="", marker==""), not an error. Whitespace-only lines are
 // errors: WriteListFailed never emits them, so they indicate a manually
 // corrupted file.
 func TestParseResumeListLineEmpty(t *testing.T) {
@@ -95,8 +95,8 @@ func TestParseResumeListLineEmpty(t *testing.T) {
 	if err != nil {
 		t.Errorf("parseResumeListLine(\"\") err: %v (empty line is a legal root-prefix entry)", err)
 	}
-	if e.prefix != "" || e.token != "" {
-		t.Errorf("parseResumeListLine(\"\") = {%q, %q}, want {\"\", \"\"}", e.prefix, e.token)
+	if e.prefix != "" || e.marker != "" {
+		t.Errorf("parseResumeListLine(\"\") = {%q, %q}, want {\"\", \"\"}", e.prefix, e.marker)
 	}
 	// Whitespace-only lines are errors (manually corrupted file).
 	for _, line := range []string{"   ", "\t"} {
@@ -118,21 +118,21 @@ func TestParseResumeListLineDecodeFailure(t *testing.T) {
 }
 
 // TestResumeListRoundTrip — WriteListFailed output parses back into the
-// exact (prefix, token) pair, including pipe/newline/\x1f-bearing values
+// exact (prefix, marker) pair, including pipe/newline/\x1f-bearing values
 // that the old '|' format could not carry.
 func TestResumeListRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: false}
 	o, _ := NewOutput(cfg, "test-bkt", FileInputNone)
 
-	cases := []struct{ prefix, token string }{
+	cases := []struct{ prefix, marker string }{
 		{"data/2026/", ""},
 		{"", ""},
 		{"weird|prefix/", "tok\n1"},
 		{"pfx\x1funit/", "tok%2Fpipe"},
 	}
 	for _, c := range cases {
-		o.WriteListFailed(c.prefix, c.token)
+		o.WriteListFailed(c.prefix, c.marker)
 	}
 	if err := o.Close(); err != nil {
 		t.Fatal(err)
@@ -146,8 +146,8 @@ func TestResumeListRoundTrip(t *testing.T) {
 		t.Fatalf("got %d entries, want %d", len(entries), len(cases))
 	}
 	for i, c := range cases {
-		if entries[i].prefix != c.prefix || entries[i].token != c.token {
-			t.Errorf("entries[%d] = {%q, %q}, want {%q, %q}", i, entries[i].prefix, entries[i].token, c.prefix, c.token)
+		if entries[i].prefix != c.prefix || entries[i].marker != c.marker {
+			t.Errorf("entries[%d] = {%q, %q}, want {%q, %q}", i, entries[i].prefix, entries[i].marker, c.prefix, c.marker)
 		}
 	}
 }
@@ -168,7 +168,7 @@ func TestReadResumeListEndToEnd(t *testing.T) {
 
 	// Write the resume-list file manually (simulating a prior run's output).
 	resumePath := filepath.Join(dir, "list_failed.txt")
-	content := "data/2026/\ndata/2027/\x1ftokenABC\ndata/2028/\x1ftokenDEF\n"
+	content := "data/2026/\ndata/2027/\x1fmarkerABC\ndata/2028/\x1fmarkerDEF\n"
 	if err := os.WriteFile(resumePath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -185,16 +185,16 @@ func TestReadResumeListEndToEnd(t *testing.T) {
 	if len(entries) != 3 {
 		t.Fatalf("got %d entries, want 3", len(entries))
 	}
-	if entries[0].prefix != "data/2026/" || entries[0].token != "" {
+	if entries[0].prefix != "data/2026/" || entries[0].marker != "" {
 		t.Errorf("entries[0] = {%q, %q}, want {%q, %q}",
-			entries[0].prefix, entries[0].token, "data/2026/", "")
+			entries[0].prefix, entries[0].marker, "data/2026/", "")
 	}
-	if entries[1].prefix != "data/2027/" || entries[1].token != "tokenABC" {
+	if entries[1].prefix != "data/2027/" || entries[1].marker != "markerABC" {
 		t.Errorf("entries[1] = {%q, %q}, want {%q, %q}",
-			entries[1].prefix, entries[1].token, "data/2027/", "tokenABC")
+			entries[1].prefix, entries[1].marker, "data/2027/", "markerABC")
 	}
-	if entries[2].prefix != "data/2028/" || entries[2].token != "tokenDEF" {
+	if entries[2].prefix != "data/2028/" || entries[2].marker != "markerDEF" {
 		t.Errorf("entries[2] = {%q, %q}, want {%q, %q}",
-			entries[2].prefix, entries[2].token, "data/2028/", "tokenDEF")
+			entries[2].prefix, entries[2].marker, "data/2028/", "markerDEF")
 	}
 }

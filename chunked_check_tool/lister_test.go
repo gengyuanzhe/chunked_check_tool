@@ -65,17 +65,17 @@ func TestListerMode2BFSPrefixes(t *testing.T) {
 // bug: a truncated page that returns zero Contents but non-empty
 // CommonPrefixes. The pre-fix last-key heuristic computed next="" (because
 // len(objs)==0), so the remaining sub-prefixes were never fetched. With the
-// continuation-token cursor the second page is fetched and all sub-prefixes
+// marker cursor the second page is fetched and all sub-prefixes
 // are enumerated.
 func TestListerMode2CommonPrefixesOnlyPage(t *testing.T) {
-	// Page 1: no objects, two sub-prefixes, truncated -> continuation token "tok1".
+	// Page 1: no objects, two sub-prefixes, truncated -> marker "tok1".
 	// Page 2: no objects, one sub-prefix, not truncated.
 	// Each sub-prefix's own list returns a single object.
 	fake := &scriptedS3{
 		pages: map[string][]pageResult{
 			"root/": {
-				{objs: nil, prefixes: []string{"root/a/", "root/b/"}, nextToken: "tok1"},
-				{objs: nil, prefixes: []string{"root/c/"}, nextToken: ""},
+				{objs: nil, prefixes: []string{"root/a/", "root/b/"}, nextMarker: "tok1"},
+				{objs: nil, prefixes: []string{"root/c/"}, nextMarker: ""},
 			},
 			"root/a/": {{objs: []ObjectInfo{{Key: "root/a/1", ETag: "0123456789abcdef0123456789abcdef"}}}},
 			"root/b/": {{objs: []ObjectInfo{{Key: "root/b/2", ETag: "0123456789abcdef0123456789abcdef"}}}},
@@ -117,7 +117,7 @@ func TestListerMode2CommonPrefixesOnlyPage(t *testing.T) {
 	if len(got) != len(want) {
 		t.Errorf("got %d objects want %d: %v", len(got), len(want), got)
 	}
-	// Two LIST calls were made on "root/" (page1 + page2 via continuation token).
+	// Two LIST calls were made on "root/" (page1 + page2 via marker).
 	if fake.calls < 2 {
 		t.Errorf("root LIST calls = %d want >= 2", fake.calls)
 	}
@@ -128,12 +128,12 @@ func TestListerMode2CommonPrefixesOnlyPage(t *testing.T) {
 }
 
 // scriptedS3 serves canned page results keyed by prefix. Each call for a
-// prefix pops the first page result. The nextToken field is the
-// continuation token returned to drive the next page request.
+// prefix pops the first page result. The nextMarker field is the
+// marker returned to drive the next page request.
 type pageResult struct {
-	objs      []ObjectInfo
-	prefixes  []string
-	nextToken string
+	objs       []ObjectInfo
+	prefixes   []string
+	nextMarker string
 }
 type scriptedS3 struct {
 	pages map[string][]pageResult
@@ -163,7 +163,7 @@ func (s *scriptedS3) ListPage(ctx context.Context, prefix, marker string, delim 
 	p := pages[0]
 	s.pages[prefix] = pages[1:]
 	s.lastMaxKeys = maxKeys
-	return p.objs, p.prefixes, p.nextToken, nil
+	return p.objs, p.prefixes, p.nextMarker, nil
 }
 
 func (s *scriptedS3) RangeGet(ctx context.Context, key string) ([]byte, error) {
@@ -218,10 +218,10 @@ func TestListerShortResponseWarns(t *testing.T) {
 	fake := &scriptedS3{
 		pages: map[string][]pageResult{
 			"root/": {
-				{objs: []ObjectInfo{{Key: "root/a", ETag: "0123456789abcdef0123456789abcdef"}}, prefixes: []string{"root/sub/"}, nextToken: "cursor-1"},
+				{objs: []ObjectInfo{{Key: "root/a", ETag: "0123456789abcdef0123456789abcdef"}}, prefixes: []string{"root/sub/"}, nextMarker: "cursor-1"},
 			},
 			"root/sub/": {
-				{objs: []ObjectInfo{{Key: "root/sub/b", ETag: "0123456789abcdef0123456789abcdef"}}, nextToken: ""},
+				{objs: []ObjectInfo{{Key: "root/sub/b", ETag: "0123456789abcdef0123456789abcdef"}}, nextMarker: ""},
 			},
 		},
 	}
@@ -274,10 +274,10 @@ func TestListerShortResponseDisabledWhenUnconfigured(t *testing.T) {
 	fake := &scriptedS3{
 		pages: map[string][]pageResult{
 			"root/": {
-				{objs: []ObjectInfo{{Key: "root/a", ETag: "0123456789abcdef0123456789abcdef"}}, prefixes: []string{"root/sub/"}, nextToken: "cursor-1"},
+				{objs: []ObjectInfo{{Key: "root/a", ETag: "0123456789abcdef0123456789abcdef"}}, prefixes: []string{"root/sub/"}, nextMarker: "cursor-1"},
 			},
 			"root/sub/": {
-				{objs: []ObjectInfo{{Key: "root/sub/b", ETag: "0123456789abcdef0123456789abcdef"}}, nextToken: ""},
+				{objs: []ObjectInfo{{Key: "root/sub/b", ETag: "0123456789abcdef0123456789abcdef"}}, nextMarker: ""},
 			},
 		},
 	}
@@ -321,7 +321,7 @@ func TestListerPassesConfiguredMaxKeys(t *testing.T) {
 	fake := &scriptedS3{
 		pages: map[string][]pageResult{
 			"root/": {
-				{objs: []ObjectInfo{{Key: "root/a", ETag: "0123456789abcdef0123456789abcdef"}}, nextToken: ""},
+				{objs: []ObjectInfo{{Key: "root/a", ETag: "0123456789abcdef0123456789abcdef"}}, nextMarker: ""},
 			},
 		},
 	}

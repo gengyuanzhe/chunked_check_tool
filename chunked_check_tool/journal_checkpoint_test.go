@@ -101,7 +101,7 @@ func TestWriteJournalSnapshotWritesQueueRows(t *testing.T) {
 
 // TestWriteJournalSnapshotWritesInFlightRows — each taken, unfinished prefix
 // gets one row saying where listing resumes, followed by one listed row per
-// page that was listed but is not complete, with the token that page
+// page that was listed but is not complete, with the marker that page
 // returned.
 func TestWriteJournalSnapshotWritesInFlightRows(t *testing.T) {
 	dir := t.TempDir()

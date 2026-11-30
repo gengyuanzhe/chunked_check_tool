@@ -20,7 +20,7 @@ func main() {
 	prefix := flag.String("prefix", "", "list prefix")
 	checkFile := flag.String("check-file", "", "check file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); re-checks the failure files of a prior run (check_failed.txt / mp_check_failed.txt / mismatch.txt); requires is_check=true")
 	backupFile := flag.String("backup-file", "", "backup list file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); heads each object, validates the type against the HEAD ETag, and relays it into backup_bucket without probing")
-	resumeList := flag.String("resume-list", "", "resume file path: lines of prefix<US>token (or prefix; US=\x1f, fields URL-escaped) from a prior run's list_failed.txt; re-enumerates from each failed page's cursor. Mutually exclusive with the other file flags")
+	resumeList := flag.String("resume-list", "", "resume file path: lines of prefix<US>marker (or prefix; US=\x1f, fields URL-escaped) from a prior run's list_failed.txt; re-enumerates from each failed page's cursor. Mutually exclusive with the other file flags")
 	resumeJournal := flag.String("resume-journal", "", "resume file path: journal.txt from a prior run killed by kill -9; seeds every directory that run had not finished (in-flight ones from their cursor). Mutually exclusive with the other file flags; -prefix must be empty (the journal defines the scope)")
 	flag.Parse()
 
@@ -324,7 +324,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	if resumeJournal != "" {
 		// -resume-journal: seed from the snapshot the killed run
 		// left behind, read line by line. Every directory that run had not
-		// finished goes into the queue — cursor rows from their token,
+		// finished goes into the queue — cursor rows from their marker,
 		// discovered rows from the top — and its listed pages into the
 		// lister's table. No re-walk of the finished tree: the snapshot IS
 		// the seed.
@@ -333,16 +333,16 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 			seedErr = err
 		}
 	} else if resumeList != "" {
-		// -resume-list: read list_failed.txt lines of "prefix<US>token"
-		// (or "prefix" when the first page failed), seed each (prefix, token)
+		// -resume-list: read list_failed.txt lines of "prefix<US>marker"
+		// (or "prefix" when the first page failed), seed each (prefix, marker)
 		// into the BFS queue. Lister.processPrefix resumes listing from the
-		// token, so previously successful pages are not re-listed.
+		// marker, so previously successful pages are not re-listed.
 		entries, err := readResumeList(resumeList, out, stats)
 		if err != nil {
 			seedErr = err
 		} else {
 			for _, e := range entries {
-				lister.SeedWithToken(e.prefix, e.token)
+				lister.SeedWithMarker(e.prefix, e.marker)
 				seeded = true
 			}
 		}

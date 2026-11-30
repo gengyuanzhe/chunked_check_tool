@@ -23,7 +23,7 @@ import (
 // splits on \x1f and unescapes exactly once.
 const rowSep = "\x1f"
 
-// escapeServerField is how a server field (key, prefix, token, ETag) is
+// escapeServerField is how a server field (key, prefix, marker, ETag) is
 // written into every record file. It is the encoding S3 answers a LIST with
 // when the request asks for encoding-type=url — the bytes minio and AWS put
 // on the wire, measured on both servers on 2026-11-30 and read in minio's
@@ -607,14 +607,14 @@ func (o *Output) ListLogger() *slog.Logger { return o.listLogger }
 // a server pagination quirk (e.g. a bogus next marker). The page itself
 // succeeded, so this is a Warn in list_failed.log — NOT a list_failed.txt
 // entry and NOT a failure count.
-func (o *Output) WriteShortResponseWarning(prefix, token string, returned, maxKeys int) {
+func (o *Output) WriteShortResponseWarning(prefix, marker string, returned, maxKeys int) {
 	if o.listLogger == nil {
 		return
 	}
 	o.listLogger.Warn("short response while truncated",
 		slog.String("bucket", orDash(o.bucket)),
 		slog.String("prefix", prefix),
-		slog.String("token", token),
+		slog.String("marker", marker),
 		slog.Int("returned", returned),
 		slog.Int("max_keys", maxKeys))
 }
@@ -821,11 +821,11 @@ func orDash(s string) string {
 // `marker`. marker is the cursor of the FAILED page (i.e. the `next`
 // returned by the previous successful page) — empty when the first page failed
 // or when the caller has no resumption cursor (legacy
-// callers). Line format `prefix\x1ftoken`, both fields escaped by
+// callers). Line format `prefix\x1f<marker>`, both fields escaped by
 // escapeServerField;
 // when marker=="" the line is just the escaped prefix, when prefix=="" too
 // the line is empty (the -resume-list root-prefix entry). -resume-list
-// parses these lines and feeds (prefix, token) back into the BFS queue to
+// parses these lines and feeds (prefix, marker) back into the BFS queue to
 // continue enumeration from the failed page.
 func (o *Output) WriteListFailed(prefix, marker string) {
 	pfx := escapeServerField(prefix)

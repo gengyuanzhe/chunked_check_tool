@@ -8,7 +8,7 @@ import (
 )
 
 // TestEscapeServerFieldIsTheS3Encoding — the rule a server field (key,
-// prefix, token, ETag) is written with into every record file, byte by
+// prefix, marker, ETag) is written with into every record file, byte by
 // byte. It is the encoding S3 uses for encoding-type=url: measured on AWS
 // and on minio on 2026-11-30, and read in minio's source (s3URLEncode,
 // cmd/api-utils.go, RELEASE.2025-09-06T17-38-46Z). Letters, digits and
@@ -108,7 +108,7 @@ func TestEscapeServerFieldReadsBack(t *testing.T) {
 // TestReadersAcceptBothEscapings — files written before 2026-11-30 hold the
 // url.QueryEscape form, files written since hold the S3 form. The three
 // readers decode with the unchanged url.QueryUnescape, so a row of either
-// form gives the same key, prefix and token: result files and journals of
+// form gives the same key, prefix and marker: result files and journals of
 // either version load.
 func TestReadersAcceptBothEscapings(t *testing.T) {
 	const etag = "0123456789abcdef0123456789abcdef-2"
@@ -135,22 +135,22 @@ func TestReadersAcceptBothEscapings(t *testing.T) {
 			}
 		}
 	}
-	// Tokens: a V1 marker is a key.
+	// The marker of a cursor row is a key too, so it gets both spellings.
 	for _, c := range []struct{ name, old, new string }{
-		{"token", "dir+one%2Ftwo%2Athree~.txt", "dir+one/two*three%7E.txt"},
+		{"marker", "dir+one%2Ftwo%2Athree~.txt", "dir+one/two*three%7E.txt"},
 	} {
 		for _, form := range []string{c.old, c.new} {
 			ev, err := parseJournalLine("cursor\x1fp/\x1f" + form)
-			if err != nil || ev.Token != key {
-				t.Errorf("a cursor row whose %s is %q reads as %q (err %v), want %q", c.name, form, ev.Token, err, key)
+			if err != nil || ev.Marker != key {
+				t.Errorf("a cursor row whose %s is %q reads as %q (err %v), want %q", c.name, form, ev.Marker, err, key)
 			}
 			ev, err = parseJournalLine("listed\x1fp/\x1f" + form + "\x1f" + form)
-			if err != nil || ev.Token != key || ev.Next != key {
-				t.Errorf("a listed row whose %ss are %q reads as %q / %q (err %v), want %q", c.name, form, ev.Token, ev.Next, err, key)
+			if err != nil || ev.Marker != key || ev.Next != key {
+				t.Errorf("a listed row whose %ss are %q reads as %q / %q (err %v), want %q", c.name, form, ev.Marker, ev.Next, err, key)
 			}
 			entry, err := parseResumeListLine("p/\x1f" + form)
-			if err != nil || entry.token != key {
-				t.Errorf("a list_failed row whose %s is %q reads as %q (err %v), want %q", c.name, form, entry.token, err, key)
+			if err != nil || entry.marker != key {
+				t.Errorf("a list_failed row whose %s is %q reads as %q (err %v), want %q", c.name, form, entry.marker, err, key)
 			}
 		}
 	}
