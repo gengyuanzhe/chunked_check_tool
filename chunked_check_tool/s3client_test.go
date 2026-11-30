@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -27,10 +28,10 @@ func TestFakeS3ListPage(t *testing.T) {
 			{Key: "a", ETag: "0123456789abcdef0123456789abcdef"},
 			{Key: "b", ETag: "0123456789abcdef0123456789abcdef-2"},
 		},
-		CommonPrefixes:        []string{"sub/"},
-		NextContinuationToken: "tok-b",
+		CommonPrefixes: []string{"sub/"},
+		NextMarker:     "tok-b",
 	}
-	objs, prefixes, next, err := f.ListPage(context.Background(), "p", "", "", true, 100)
+	objs, prefixes, next, err := f.ListPage(context.Background(), "p", "", true, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +59,7 @@ func TestFakeS3RangeGet(t *testing.T) {
 
 func TestFakeS3ListError(t *testing.T) {
 	f := &FakeS3{Err: errors.New("boom")}
-	_, _, _, err := f.ListPage(context.Background(), "", "", "", false, 100)
+	_, _, _, err := f.ListPage(context.Background(), "", "", false, 100)
 	if err == nil || err.Error() != "boom" {
 		t.Errorf("err = %v", err)
 	}
@@ -69,15 +70,15 @@ func TestFakeS3ListError(t *testing.T) {
 // models the retry-once path a real S3Client takes on node faults.
 func TestFakeS3FailNextRetry(t *testing.T) {
 	f := &FakeS3{
-		Objects:               []ObjectInfo{{Key: "k", ETag: "0123456789abcdef0123456789abcdef"}},
-		NextContinuationToken: "tok",
-		FailNext:              errors.New("connection refused"),
+		Objects:    []ObjectInfo{{Key: "k", ETag: "0123456789abcdef0123456789abcdef"}},
+		NextMarker: "tok",
+		FailNext:   errors.New("connection refused"),
 	}
-	_, _, _, err := f.ListPage(context.Background(), "p", "", "", false, 100)
+	_, _, _, err := f.ListPage(context.Background(), "p", "", false, 100)
 	if err == nil || err.Error() != "connection refused" {
 		t.Errorf("first call err = %v", err)
 	}
-	objs, _, next, err := f.ListPage(context.Background(), "p", "", "", false, 100)
+	objs, _, next, err := f.ListPage(context.Background(), "p", "", false, 100)
 	if err != nil {
 		t.Fatalf("second call err = %v", err)
 	}
@@ -147,10 +148,11 @@ func TestTrimETagQuotes(t *testing.T) {
 // TestListPagePopulatesOwnerID verifies S3Client.ListPage extracts Owner.ID
 // from the LIST response's types.Object into ObjectInfo.
 // OwnerID drives per-owner output partitioning, so a missing or wrong OwnerID
-// would route writes to the wrong subfolder.
+// would route writes to the wrong subfolder. A ListObjects (V1) response
+// carries the owner on its own; there is no request switch to get it.
 func TestListPagePopulatesOwnerID(t *testing.T) {
 	core := &fakeCore{
-		v2Result: &s3.ListObjectsV2Output{
+		v1Result: &s3.ListObjectsOutput{
 			Contents: []types.Object{
 				{Key: aws.String("a"), ETag: aws.String(`"0123456789abcdef0123456789abcdef"`), Owner: &types.Owner{ID: aws.String("owner-1234")}},
 				{Key: aws.String("b"), ETag: aws.String(`"abc-2"`), Owner: &types.Owner{ID: aws.String("owner-5678")}},
@@ -158,8 +160,8 @@ func TestListPagePopulatesOwnerID(t *testing.T) {
 			},
 		},
 	}
-	c := &S3Client{api: core, bucket: "bk", stats: NewStats(), cfg: &Config{ListAPIVersion: 2}}
-	objs, _, _, err := c.ListPage(context.Background(), "p", "", "", false, 100)
+	c := &S3Client{api: core, bucket: "bk", stats: NewStats(), cfg: &Config{}}
+	objs, _, _, err := c.ListPage(context.Background(), "p", "", false, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +203,7 @@ func newFailoverSrv(t *testing.T, failAll bool) *failoverSrv {
 		w.Header().Set("Content-Type", "application/xml")
 		w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-<Name>bkt</Name><Prefix></Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
+<Name>bkt</Name><Prefix></Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
 <Contents><Key>k1</Key><LastModified>2026-09-13T00:00:00.000Z</LastModified><ETag>"0123456789abcdef0123456789abcdef"</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>
 </ListBucketResult>`))
 	}))
@@ -229,13 +231,13 @@ func TestS3ClientFailoverIsolateAfterThreshold(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{ListAPIVersion: 2, AK: "ak", SK: "sk"})
+		return NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{AK: "ak", SK: "sk"})
 	}
 	w1, w2 := mk(), mk()
 
 	// Worker 1: fault on A (count 1, below threshold) → retry rebinds to B
 	// and succeeds. No error, node A not isolated yet.
-	if _, _, _, err := w1.ListPage(context.Background(), "p", "", "", false, 100); err != nil {
+	if _, _, _, err := w1.ListPage(context.Background(), "p", "", false, 100); err != nil {
 		t.Fatalf("below-threshold fault must retry on another node: %v", err)
 	}
 	if pool.IsFailed(0) {
@@ -247,7 +249,7 @@ func TestS3ClientFailoverIsolateAfterThreshold(t *testing.T) {
 
 	// Worker 2 (still bound to A): fault crosses the threshold → A
 	// isolated, retry succeeds on B. Still no error surfaced.
-	if _, _, _, err := w2.ListPage(context.Background(), "p", "", "", false, 100); err != nil {
+	if _, _, _, err := w2.ListPage(context.Background(), "p", "", false, 100); err != nil {
 		t.Fatalf("threshold-crossing fault must fail over: %v", err)
 	}
 	if !pool.IsFailed(0) {
@@ -270,9 +272,9 @@ func TestS3ClientTransientFaultRetriesOnOtherNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{ListAPIVersion: 2, AK: "ak", SK: "sk"})
+	c := NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{AK: "ak", SK: "sk"})
 
-	objs, _, _, err := c.ListPage(context.Background(), "p", "", "", false, 100)
+	objs, _, _, err := c.ListPage(context.Background(), "p", "", false, 100)
 	if err != nil {
 		t.Fatalf("cross-node retry should absorb the transient fault: %v", err)
 	}
@@ -300,9 +302,9 @@ func TestS3ClientTransientFaultSingleNodeSameNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{ListAPIVersion: 2, AK: "ak", SK: "sk"})
+	c := NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{AK: "ak", SK: "sk"})
 
-	if _, _, _, err := c.ListPage(context.Background(), "p", "", "", false, 100); err != nil {
+	if _, _, _, err := c.ListPage(context.Background(), "p", "", false, 100); err != nil {
 		t.Fatalf("sole-node fallback should retry on the same node: %v", err)
 	}
 	if pool.IsFailed(0) {
@@ -751,6 +753,74 @@ func TestS3ClientMultipartFlow(t *testing.T) {
 	}
 }
 
+// TestListPageSendsOnlyTheV1Request — through the real aws client a LIST is
+// a ListObjects (V1) request: nothing of the V2 API is on the wire (no
+// list-type, continuation-token, fetch-owner or start-after), and the page
+// after a truncated one asks for the NextMarker the one before returned.
+func TestListPageSendsOnlyTheV1Request(t *testing.T) {
+	var mu sync.Mutex
+	var queries []url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queries = append(queries, r.URL.Query())
+		first := len(queries) == 1
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/xml")
+		if first {
+			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<Name>bkt</Name><Prefix></Prefix><MaxKeys>1000</MaxKeys><Delimiter>/</Delimiter><IsTruncated>true</IsTruncated><NextMarker>dir/</NextMarker>
+<Contents><Key>k1</Key><LastModified>2026-09-13T00:00:00.000Z</LastModified><ETag>&quot;0123456789abcdef0123456789abcdef&quot;</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>
+</ListBucketResult>`)
+			return
+		}
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<Name>bkt</Name><Prefix></Prefix><MaxKeys>1000</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>
+</ListBucketResult>`)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	client, err := NewAWSClient(host, "ak", "sk", false, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewS3Client(client, "bkt", NewStats(), nil, -1, &Config{})
+
+	_, _, next, err := c.ListPage(context.Background(), "", "", true, 1000)
+	if err != nil {
+		t.Fatalf("ListPage: %v", err)
+	}
+	if next != "dir/" {
+		t.Errorf("first page next = %q, want its NextMarker", next)
+	}
+	if _, _, next, err = c.ListPage(context.Background(), "", next, true, 1000); err != nil {
+		t.Fatalf("ListPage second page: %v", err)
+	}
+	if next != "" {
+		t.Errorf("second page next = %q, want empty (not truncated)", next)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queries) != 2 {
+		t.Fatalf("%d LIST requests reached the server, want 2", len(queries))
+	}
+	for _, q := range queries {
+		for _, v2Param := range []string{"list-type", "continuation-token", "fetch-owner", "start-after"} {
+			if q.Has(v2Param) {
+				t.Errorf("a LIST request carries %s (the V2 API): %s", v2Param, q)
+			}
+		}
+	}
+	if got := queries[0].Get("marker"); got != "" {
+		t.Errorf("first page marker = %q, want none", got)
+	}
+	if got := queries[1].Get("marker"); got != "dir/" {
+		t.Errorf("second page marker = %q, want the first page's NextMarker", got)
+	}
+}
+
 // TestListPageShortBucketName — minio-go rejected bucket names shorter than
 // 3 chars client-side (the S3 3-63 rule) before any request left the process,
 // so buckets the self-developed S3 happily serves were unreachable. The
@@ -763,7 +833,7 @@ func TestListPageShortBucketName(t *testing.T) {
 		w.Header().Set("Content-Type", "application/xml")
 		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-<Name>ab</Name><Prefix></Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
+<Name>ab</Name><Prefix></Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
 <Contents><Key>k1</Key><LastModified>2026-09-13T00:00:00.000Z</LastModified><ETag>"0123456789abcdef0123456789abcdef"</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>
 </ListBucketResult>`)
 	}))
@@ -773,8 +843,8 @@ func TestListPageShortBucketName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := NewS3Client(client, "ab", NewStats(), nil, -1, &Config{ListAPIVersion: 2})
-	objs, _, _, err := c.ListPage(context.Background(), "", "", "", false, 1000)
+	c := NewS3Client(client, "ab", NewStats(), nil, -1, &Config{})
+	objs, _, _, err := c.ListPage(context.Background(), "", "", false, 1000)
 	if err != nil {
 		t.Fatalf("short bucket name must reach the wire instead of being rejected client-side: %v", err)
 	}

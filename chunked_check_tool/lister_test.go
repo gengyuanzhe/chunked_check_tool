@@ -147,7 +147,7 @@ type scriptedS3 struct {
 	errOn map[string]error
 }
 
-func (s *scriptedS3) ListPage(ctx context.Context, prefix, startAfter, continuationToken string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
+func (s *scriptedS3) ListPage(ctx context.Context, prefix, marker string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++

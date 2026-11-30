@@ -70,11 +70,11 @@ func TestParseMultipartOffsetETag(t *testing.T) {
 
 // --- withMpOffsetListHeader ---
 
-// listXMLV2Empty is a one-page, empty V2 LIST response shared by the
+// listXMLEmpty is a one-page, empty ListObjects (V1) response shared by the
 // mp-offset header tests.
-const listXMLV2Empty = `<?xml version="1.0" encoding="UTF-8"?>
+const listXMLEmpty = `<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-<Name>bkt</Name><Prefix></Prefix><KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
+<Name>bkt</Name><Prefix></Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
 </ListBucketResult>`
 
 // TestMpOffsetHeaderListOnly is the per-call replacement for the old
@@ -106,7 +106,7 @@ func TestMpOffsetHeaderListOnly(t *testing.T) {
 			listWithoutHdr++
 		}
 		w.Header().Set("Content-Type", "application/xml")
-		w.Write([]byte(listXMLV2Empty))
+		w.Write([]byte(listXMLEmpty))
 	}))
 	defer srv.Close()
 
@@ -117,16 +117,16 @@ func TestMpOffsetHeaderListOnly(t *testing.T) {
 	}
 	// mode=offset + is_check → LISTs carry the header.
 	c := NewS3Client(client, "bkt", NewStats(), nil, -1,
-		&Config{ListAPIVersion: 2, IsCheck: true, MultipartCheckMode: MultipartCheckModeOffset})
-	if _, _, _, err := c.ListPage(context.Background(), "", "", "", false, 1000); err != nil {
+		&Config{IsCheck: true, MultipartCheckMode: MultipartCheckModeOffset})
+	if _, _, _, err := c.ListPage(context.Background(), "", "", false, 1000); err != nil {
 		t.Fatalf("ListPage: %v", err)
 	}
 	if _, _, err := c.HeadObject(context.Background(), "k1"); err != nil {
 		t.Fatalf("HeadObject: %v", err)
 	}
 	// The same bucket through a client without mode=offset: no header.
-	c2 := NewS3Client(client, "bkt", NewStats(), nil, -1, &Config{ListAPIVersion: 2})
-	if _, _, _, err := c2.ListPage(context.Background(), "", "", "", false, 1000); err != nil {
+	c2 := NewS3Client(client, "bkt", NewStats(), nil, -1, &Config{})
+	if _, _, _, err := c2.ListPage(context.Background(), "", "", false, 1000); err != nil {
 		t.Fatalf("ListPage (no mp-offset): %v", err)
 	}
 
@@ -241,14 +241,12 @@ func TestAWSListLargeOffsetETag(t *testing.T) {
 
 	listXML := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-<Name>bkt</Name><Prefix></Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
+<Name>bkt</Name><Prefix></Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
 <Contents><Key>bigobj</Key><LastModified>2026-09-22T00:00:00.000Z</LastModified><ETag>%s</ETag><Size>53687091200000</Size><StorageClass>STANDARD</StorageClass></Contents>
 </ListBucketResult>`, etagQuoted)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
-		// The aws SDK emits list-type=2 for ListObjectsV2; the server
-		// responds identically to any list-type=2 request.
 		w.Write([]byte(listXML))
 	}))
 	defer srv.Close()
@@ -259,11 +257,12 @@ func TestAWSListLargeOffsetETag(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	result, err := client.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{
+	// The call the tool makes: listPageOnce sends ListObjects, never V2.
+	result, err := client.ListObjects(context.Background(), &s3.ListObjectsInput{
 		Bucket: aws.String("bkt"),
 	})
 	if err != nil {
-		t.Fatalf("ListObjectsV2 with %d-byte ETag failed: %v", len(etag), err)
+		t.Fatalf("ListObjects with %d-byte ETag failed: %v", len(etag), err)
 	}
 	if len(result.Contents) != 1 {
 		t.Fatalf("got %d contents, want 1", len(result.Contents))

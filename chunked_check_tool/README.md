@@ -41,7 +41,7 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_tool-linux-arm64 .
 | `-prefix` | 否 | 列举前缀，默认空（整个桶）                                         |
 | `-check-file` | 否 | 重查文件路径；mixed 格式（`bkt\x1fkey\x1f<etag>` 普通行 / `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff...` 多段行），即 check_failed.txt + mp_check_failed.txt + mismatch.txt 的统一重试载体；需 `is_check=true`（见 `## check-file 模式`） |
 | `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 之后先比 ETag + 中转 + ETag 终验，**不探测损坏**；需配置 `backup_bucket`（见 `## backup-file 模式`） |
-| `-resume-list` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1ftoken`（第一页失败时为单字段 `prefix`），工具按 `(prefix, token)` 重新 seed 进 BFS 队列，从失败页的 continuation token 续页，避免重复枚举已成功的前几页 |
+| `-resume-list` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1ftoken`（第一页失败时为单字段 `prefix`），工具按 `(prefix, token)` 重新 seed 进 BFS 队列，从失败那一页的 marker 续页，避免重复枚举已成功的前几页 |
 | `-resume-journal` | 否 | 被 kill -9 的那一轮留下的 `journal.txt` 的路径；与其他文件 flag 互斥，`-prefix` 必须为空（journal 就是扫描范围）。工具把那一轮没做完的目录重新放进队列：在途的从游标续列，其余的从头列。见下文「停止与断点续传」 |
 
 > **行分隔符**：工具内所有 `bkt|key|partcnt|off...` 形式的行格式都改用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。Server 字段（key/prefix/token/ETag）写入文件时按 S3 `encoding-type=url` 的编码规则转义（`escapeServerField`：字母、数字和 `- _ . / *` 原样，空格 `+`，其余 `%XX`），读取侧 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。owner 非空时为 `[a-z0-9]+`，不编不解。
@@ -64,7 +64,6 @@ endpoints:
 scheme: http                        # http 或 https（后者忽略证书校验）
 ak: <access-key>
 sk: <secret-key>
-list_api_version: 1                 # 1=ListObjects V1 (marker 分页, 默认), 2=ListObjectsV2 (continuation token)
 list_concurrency: 8                 # 列举并发度
 check_concurrency: 16               # 检查并发度
 output_dir: ./out                   # 输出目录
@@ -93,7 +92,6 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | `endpoints` | 必填 | S3 节点 ip:port 列表，至少 1 个 |
 | `scheme` | `http` | `https` 时跳过 TLS 证书校验 |
 | `ak` / `sk` | 必填 | 访问凭证（SigV4 静态凭证） |
-| `list_api_version` | `1` | 1=ListObjects V1（marker 分页），2=ListObjectsV2（continuation token） |
 | `list_concurrency` | `8` | 列举 worker 数 |
 | `check_concurrency` | `16` | 校验 worker 数 |
 | `output_dir` | `.` | 输出目录（自动创建） |
@@ -102,7 +100,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | `is_check` | `true` | `false` 时只列举不校验，不写对象文件，仅写 `list_failed.*` |
 | `is_success_log` | `false` | 主扫描：`true` 时把正常普通对象 key 写入 `<ownerID>/ok_objects.txt`。`-check-file` 模式恒记录，不受此项控制 |
 | `max_keys` | `1000` | 每次 LIST 请求的最大键数（不配时默认 1000；配了须在 1..1000 内，否则启动报错）。服务端单页响应上限决定分页粒度 |
-| `encoding_type_url` | `false` | `true` 时 LIST 请求带 `EncodingType=url`，wire 上 server 字段（key/prefix/marker）URL 编码。保护 XML 反序列化免受 `\x1f` 等 XML 1.0 非法控制字符撕裂；wire 出口由工具统一 `QueryUnescape` 解码。V1 NextMarker 出口解码回原始 key 形态回传（probe-verified minio 语义）；V2 NextContinuationToken 是不透明 base64，**不**解码（字面 `+` 必须原样往返） |
+| `encoding_type_url` | `false` | `true` 时 LIST 请求带 `EncodingType=url`，wire 上 server 字段（key/prefix/marker）URL 编码。保护 XML 反序列化免受 `\x1f` 等 XML 1.0 非法控制字符撕裂；wire 出口由工具统一 `QueryUnescape` 解码。NextMarker 出口解码回原始 key 形态回传（probe-verified minio 语义） |
 | `debug_log` | `false` | `true` 时每次 LIST 请求打三行 Debug 级诊断（req/resp/err）到 run.log，记录 marker/token/req_id/next/truncated/nContents/nCP 等，便于追 marker 游标漂移与短响应 quirk |
 | `latency_window_sec` | `60` | 进度行 `latency_avg_ms`/`latency_max_ms` 的滑动窗口秒数：每窗口重置，反映**当前批次**的 LIST 延迟健康（全局平均会被早期 spike 稀释、掩盖当前批次问题）。负值启动报错 |
 | `multipart_check_mode` | `0` | 多段对象损坏检查模式：`0`=关闭（全部写 `mp.txt` 不检查）；`1`=offset 检查（LIST 带 `internal-list-mp-offset: true` header，服务端返回 `<md5>-<partcnt>-<off0>|<off1>|...` 格式 ETag（注：ETag 内部分隔符仍是 `|`，由服务端生成），按真实 part 边界逐段检查；解析不出 offsets 的对象回落 `list_parse_failed.txt`，配套 `list_parse_failed.log` 记录完整 ETag） |
@@ -256,7 +254,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 ```
 <output_dir>/
 ├── run.log                     # 进程运行日志
-├── list_failed.txt             # 列举失败 `prefix\x1ftoken`；token 是失败页的 continuationToken（第一页失败/未启动时为单字段 prefix）。未配 `-prefix` 时根 prefix 失败写空行（合法条目，可喂 `-resume-list` 续跑）
+├── list_failed.txt             # 列举失败 `prefix\x1f<marker>`；marker 是失败那一页的 marker，即上一页的 `NextMarker`（第一页失败/未启动时为单字段 prefix）。未配 `-prefix` 时根 prefix 失败写空行（合法条目，可喂 `-resume-list` 续跑）
 ├── list_failed.log             # 列举失败结构化错误
 ├── parse_failed.txt            # -check-file / -backup-file / -resume-list 输入解析失败的原始行（坏行、bkt 不匹配、whitespace-only 行、无效 %XX 转义）；不可自动续跑，需人工修输入文件
 ├── check_failed.txt            # 普通对象 RangeGet 失败 `bkt\x1fkey\x1f<md5>`（可直喂 -check-file / -backup-file 普通对象输入）
@@ -295,7 +293,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 | `list_parse_failed.txt` | mode=offset 多段 ETag 解析失败（服务端未返回 `internal-list-mp-offset` 或 ETag 格式不合法） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file`（不补就直接喂 `-check-file`，这些行会进 `parse_failed.txt`：行里没有 offsets） |
 | `mp.txt` | 未验证多段（mode=0、`-check-file` 时普通行 HEAD 判多段的漂移对象） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file` |
 
-`list_failed.txt` 行格式 `prefix\x1ftoken`：token 是失败页的 continuationToken（V1 是上一页最后一个 key，V2 是服务端返回的不透明 token）。第一页就失败时 token 为空，整行就是单字段 `prefix`。补跑时 `-resume-list` 读这些行，把 `(prefix, token)` 作为初始状态 seed 进 BFS 队列，`processPrefix` 从该 token 续页，避免重复枚举已成功的前几页。
+`list_failed.txt` 行格式 `prefix\x1f<marker>`：marker 是失败那一页的 marker，即上一页返回的 `NextMarker`。第一页就失败时没有 marker，整行就是单字段 `prefix`。补跑时 `-resume-list` 读这些行，把 `(prefix, token)` 作为初始状态 seed 进 BFS 队列，`processPrefix` 从该 token 续页，避免重复枚举已成功的前几页。
 
 ### 停止与断点续传
 
@@ -303,7 +301,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 
 被杀之后按运行模式续跑：
 
-- S3 扫描：`-resume-journal <被杀那一轮的目录>/journal.txt`，最多重做一个快照间隔的进度（默认 1 小时，见 `journal_checkpoint_interval_sec`）。`journal.txt` 是覆盖式快照，只有还没做完的目录，每次快照整体重写并 fsync（整机断电也能续跑）。续跑要用和被杀那一轮相同的 `max_keys` 和 `list_api_version`：不同的话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）
+- S3 扫描：`-resume-journal <被杀那一轮的目录>/journal.txt`，最多重做一个快照间隔的进度（默认 1 小时，见 `journal_checkpoint_interval_sec`）。`journal.txt` 是覆盖式快照，只有还没做完的目录，每次快照整体重写并 fsync（整机断电也能续跑）。续跑要用和被杀那一轮相同的 `max_keys`：不同的话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）
 - `-check-file` / `-backup-file`：重跑原输入文件，或用结果文件求差集只跑没有定论的对象（见上文「kill -9 后的续跑」）
 
 S3 扫描的汇总最后一行是 `journal_snapshot_failed: N`，即这一轮写快照失败的次数。不是 0 时到 `run.log` 里找 `journal: snapshot` 的错误行：这一轮的 `journal.txt` 可能是旧的，也可能根本不存在。

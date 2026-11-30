@@ -258,7 +258,7 @@ func TestRunBackupFileEndToEnd(t *testing.T) {
 	cfgPath := filepath.Join(dir, "cfg.yaml")
 	cfgContent := "endpoints:\n  - " + host + "\n" +
 		"scheme: http\nak: test\nsk: test\n" +
-		"list_api_version: 2\nlist_concurrency: 2\ncheck_concurrency: 2\n" +
+		"list_concurrency: 2\ncheck_concurrency: 2\n" +
 		"output_dir: " + dir + "\nbackup_output_dir: " + dir + "\nprogress_interval: 1000\n" +
 		"backup_bucket: dstbucket\nmax_keys: 1000\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
@@ -361,7 +361,6 @@ func TestRunBackupFileInputReadErrorFailsTheRun(t *testing.T) {
 		BackupBucket:     "dstbucket",
 		CheckConcurrency: 2,
 		ListConcurrency:  2,
-		ListAPIVersion:   2,
 	}
 	backupPath := filepath.Join(dir, "list.txt")
 	reg1Row := "srcbucket\x1freg1\x1f" + md5Hex(regContent)
@@ -404,7 +403,6 @@ func TestRunBackupFileETagMismatchEndToEnd(t *testing.T) {
 		BackupBucket:     "dstbucket",
 		CheckConcurrency: 2,
 		ListConcurrency:  2,
-		ListAPIVersion:   2,
 	}
 	backupPath := filepath.Join(dir, "list.txt")
 	content := fmt.Sprintf("srcbucket\x1fmpbad\x1f%s\x1f0\x1f%d\n", f.objects["mpbad"].ETag, len(corruptBody))
@@ -481,7 +479,6 @@ func TestRunBackupProgressLine(t *testing.T) {
 		BackupBucket:     "dstbucket",
 		CheckConcurrency: 2,
 		ListConcurrency:  2,
-		ListAPIVersion:   2,
 	}
 	backupPath := filepath.Join(dir, "list.txt")
 	if err := os.WriteFile(backupPath, []byte("srcbucket\x1freg1\x1f"+md5Hex(regContent)+"\nsrcbucket\x1freg2\x1f0123456789abcdef0123456789abcdef\n"), 0644); err != nil {

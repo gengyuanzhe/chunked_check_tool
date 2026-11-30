@@ -27,8 +27,9 @@ import (
 //
 // OwnerID drives per-owner output partitioning: each owner gets its own
 // subfolder under output_dir, so result files (corrupted/ok/multipart) are
-// sharded by owner. Populated from the LIST response's Owner.ID in ListPage
-// (V2 requests set FetchOwner — the aws SDK does not default it on the wire).
+// sharded by owner. Populated from the LIST response's Owner.ID in ListPage.
+// A ListObjects (V1) response carries the owner of every object; there is
+// no switch for it.
 // Empty when the LIST response omits owner (some S3 implementations) —
 // writes then route to the "_unknown" subfolder.
 type ObjectInfo struct {
@@ -51,14 +52,14 @@ func trimETagQuotes(s string) string {
 
 // S3API is the S3 surface area the checker depends on.
 //
-// ListPage performs a single LIST request (V2). It accepts both a
-// start-after key (for a first page that starts after a given key) and a
-// continuationToken (for token-based
-// pagination of subsequent pages). The returned string is the
-// NextContinuationToken to feed into the next call's continuationToken
-// parameter; it is "" when the response was not truncated (final page).
+// ListPage performs a single ListObjects (V1) request for one page under
+// prefix. marker is where the page starts: "" for the first page, and for
+// any later page the value the call before returned. The returned string is
+// the marker of the next page — the response's NextMarker, or the last
+// Contents key when the response has no NextMarker; it is "" when the
+// response was not truncated (final page).
 //
-// Using the continuation token instead of the last-key heuristic is
+// Using the server's marker instead of the last-key heuristic is
 // required for correctness: S3 counts CommonPrefixes toward maxKeys, so
 // a page may return Contents=[] + CommonPrefixes=[N] + IsTruncated=true.
 // The last-key heuristic produces an empty cursor in that case and the
@@ -104,7 +105,7 @@ func trimETagQuotes(s string) string {
 // at the input line's original offsets so that a byte-faithful relay
 // reproduces the source ETag (md5-of-part-md5s-N).
 type S3API interface {
-	ListPage(ctx context.Context, prefix, startAfter, continuationToken string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error)
+	ListPage(ctx context.Context, prefix, marker string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error)
 	RangeGet(ctx context.Context, key string) ([]byte, error)
 	RangeGetAt(ctx context.Context, key string, offset, length int64) ([]byte, error)
 	HeadObject(ctx context.Context, key string) (string, int64, error)
@@ -183,12 +184,11 @@ func NewAWSClient(endpoint, ak, sk string, secure bool, dialTimeout, headerTimeo
 }
 
 // awsS3API is the subset of *s3.Client that S3Client calls. Extracting it
-// as an interface lets tests inject a fake to verify the V1/V2 dispatch and
-// cursor normalization without a live endpoint. The variadic option
-// functions are part of the shape (listPageOnce passes the mp-offset
-// header option on LIST calls only).
+// as an interface lets tests inject a fake to verify the cursor a request
+// carries without a live endpoint. The variadic option functions are part
+// of the shape (listPageOnce passes the mp-offset header option on LIST
+// calls only).
 type awsS3API interface {
-	ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
 	ListObjects(ctx context.Context, params *s3.ListObjectsInput, optFns ...func(*s3.Options)) (*s3.ListObjectsOutput, error)
 	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
 	HeadObject(ctx context.Context, params *s3.HeadObjectInput, optFns ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
@@ -263,10 +263,6 @@ func (c *S3Client) encodingTypeURL() bool {
 // keys. With encoding off the decoder is a passthrough — unescaping raw
 // values would corrupt keys containing literal %XX/'+' sequences.
 //
-// The V2 continuation token is deliberately NOT decoded anywhere: it is
-// opaque base64 that may contain a literal '+' (probe-verified) —
-// QueryUnescape would turn it into a space and break pagination.
-//
 // A decode failure (stray %XX — server bug) keeps the raw value
 // (best-effort: the page request itself succeeded) and Warns exactly once
 // per page into listLogger / list_failed.log. The warn is not gated on
@@ -304,17 +300,17 @@ func (d *wireDecoder) decode(raw string) string {
 	return dec
 }
 
-// ListPage lists one page of objects under prefix.
-func (c *S3Client) ListPage(ctx context.Context, prefix, startAfter, continuationToken string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
+// ListPage lists one page of objects under prefix, starting at marker.
+func (c *S3Client) ListPage(ctx context.Context, prefix, marker string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
 	delimiter := ""
 	if delim {
 		delimiter = "/"
 	}
-	result, err := c.listPageOnce(ctx, prefix, startAfter, continuationToken, delimiter, maxKeys)
+	result, err := c.listPageOnce(ctx, prefix, marker, delimiter, maxKeys)
 	if err != nil && isNodeFaultErr(err) && c.handleNodeFault() {
 		// Node fault: retried on a new node when isolated, else on the same
 		// node (below the isolate threshold — transient blip).
-		result, err = c.listPageOnce(ctx, prefix, startAfter, continuationToken, delimiter, maxKeys)
+		result, err = c.listPageOnce(ctx, prefix, marker, delimiter, maxKeys)
 	}
 	if err != nil {
 		return nil, nil, "", err
@@ -340,124 +336,43 @@ func (c *S3Client) ListPage(ctx context.Context, prefix, startAfter, continuatio
 	return objs, prefixes, result.next, nil
 }
 
-// listResult is the normalized output of one LIST call, independent of
-// whether V1 or V2 was used. `next` is the cursor to feed back into the
-// next call's continuationToken parameter (V2: NextContinuationToken;
-// V1: NextMarker or last Contents key when no delimiter was used).
+// listResult is the output of one LIST call. `next` is the marker to feed
+// back into the next call's marker parameter: the response's NextMarker, or
+// the last Contents key when the response has no NextMarker ("" when it was
+// not truncated).
 type listResult struct {
 	contents       []types.Object
 	commonPrefixes []types.CommonPrefix
 	next           string
 }
 
-// listPageOnce issues a single LIST request and records its latency against
-// stats. It dispatches on cfg.ListAPIVersion: V1 uses ListObjects with
-// a marker cursor; V2 (default) uses ListObjectsV2 with a continuation
-// token. Both paths normalize to a listResult so ListPage is agnostic to
-// the wire protocol.
-//
-// V1 cursor semantics: the first page passes startAfter (if any) as the
-// marker; subsequent pages pass the previous call's returned `next` value
-// (which is NextMarker, or the last Contents key when NextMarker is empty).
-// The caller always feeds `next` back via the continuationToken slot, so
-// listPageOnce maps continuationToken → marker when ListAPIVersion=1.
+// listPageOnce issues a single ListObjects (V1) request for one page and
+// records its latency against stats. marker is where the page starts: ""
+// for the first page, the previous call's `next` for any later one. The
+// cursor comes back decoded (see below), so the caller feeds the raw key
+// back as the next request's marker.
 //
 // In multipart_check_mode=offset + is_check the call carries
 // withMpOffsetListHeader (see mpoffset.go) — LIST requests only, by
 // construction: the option is passed here and nowhere else.
-func (c *S3Client) listPageOnce(ctx context.Context, prefix, startAfter, continuationToken, delimiter string, maxKeys int) (listResult, error) {
+func (c *S3Client) listPageOnce(ctx context.Context, prefix, marker, delimiter string, maxKeys int) (listResult, error) {
 	start := time.Now()
 	var opts []func(*s3.Options)
 	if c.mpOffsetList() {
 		opts = append(opts, withMpOffsetListHeader)
 	}
-	if c.cfg != nil && c.cfg.ListAPIVersion == 1 {
-		marker := startAfter
-		if continuationToken != "" {
-			marker = continuationToken
-		}
-		if c.debugLogger != nil {
-			c.debugLogger.Debug("list-page req",
-				"api", "v1",
-				"bucket", c.bucket, "prefix", prefix,
-				"marker", marker, "delim", delimiter, "maxKeys", maxKeys)
-		}
-		input := &s3.ListObjectsInput{
-			Bucket: aws.String(c.bucket),
-			Prefix: aws.String(prefix),
-		}
-		if marker != "" {
-			input.Marker = aws.String(marker)
-		}
-		if delimiter != "" {
-			input.Delimiter = aws.String(delimiter)
-		}
-		if maxKeys > 0 {
-			input.MaxKeys = aws.Int32(int32(maxKeys))
-		}
-		if c.encodingTypeURL() {
-			input.EncodingType = types.EncodingTypeUrl
-		}
-		r, err := c.api.ListObjects(ctx, input, opts...)
-		if c.stats != nil {
-			c.stats.AddListCall(time.Since(start))
-		}
-		if err != nil {
-			if c.debugLogger != nil {
-				c.debugLogger.Debug("list-page err",
-					"api", "v1",
-					"bucket", c.bucket, "prefix", prefix,
-					"marker", marker, "delim", delimiter, "maxKeys", maxKeys,
-					"req_id", extractRequestID(err), "err", err)
-			}
-			return listResult{}, err
-		}
-		next := ""
-		if aws.ToBool(r.IsTruncated) {
-			// S3 populates NextMarker only when a delimiter is set. With no
-			// delimiter the caller must use the last returned key as the
-			// next marker. If Contents is empty and IsTruncated is true
-			// (theoretically possible with delimiter-only pages), we fall
-			// back to "" — the caller stops, matching V2's behavior when
-			// NextContinuationToken is empty on a truncated response.
-			switch {
-			case aws.ToString(r.NextMarker) != "":
-				next = aws.ToString(r.NextMarker)
-			case len(r.Contents) > 0:
-				next = aws.ToString(r.Contents[len(r.Contents)-1].Key)
-			}
-		}
-		// Both next sources (NextMarker and the last Contents key) are real
-		// keys and arrive wire-encoded when encoding_type_url is on. Decode
-		// at this egress so the caller feeds the raw form back as the next
-		// request's marker — an encoded marker round-trip skews the
-		// pagination position (probe-verified minio semantics). The next
-		// request then carries the raw marker, which the SDK query-encodes
-		// per normal HTTP rules.
-		next = c.newWireDecoder(prefix).decode(next)
-		if c.debugLogger != nil {
-			c.debugLogger.Debug("list-page resp",
-				"api", "v1",
-				"bucket", c.bucket, "prefix", prefix,
-				"next", next, "truncated", aws.ToBool(r.IsTruncated),
-				"nContents", len(r.Contents), "nCP", len(r.CommonPrefixes))
-		}
-		return listResult{
-			contents:       r.Contents,
-			commonPrefixes: r.CommonPrefixes,
-			next:           next,
-		}, nil
+	if c.debugLogger != nil {
+		c.debugLogger.Debug("list-page req",
+			"api", "v1",
+			"bucket", c.bucket, "prefix", prefix,
+			"marker", marker, "delim", delimiter, "maxKeys", maxKeys)
 	}
-	input := &s3.ListObjectsV2Input{
-		Bucket:     aws.String(c.bucket),
-		Prefix:     aws.String(prefix),
-		FetchOwner: aws.Bool(true),
+	input := &s3.ListObjectsInput{
+		Bucket: aws.String(c.bucket),
+		Prefix: aws.String(prefix),
 	}
-	if startAfter != "" {
-		input.StartAfter = aws.String(startAfter)
-	}
-	if continuationToken != "" {
-		input.ContinuationToken = aws.String(continuationToken)
+	if marker != "" {
+		input.Marker = aws.String(marker)
 	}
 	if delimiter != "" {
 		input.Delimiter = aws.String(delimiter)
@@ -468,38 +383,45 @@ func (c *S3Client) listPageOnce(ctx context.Context, prefix, startAfter, continu
 	if c.encodingTypeURL() {
 		input.EncodingType = types.EncodingTypeUrl
 	}
-	if c.debugLogger != nil {
-		c.debugLogger.Debug("list-page req",
-			"api", "v2",
-			"bucket", c.bucket, "prefix", prefix,
-			"startAfter", startAfter, "token", continuationToken,
-			"delim", delimiter, "maxKeys", maxKeys)
-	}
-	r, err := c.api.ListObjectsV2(ctx, input, opts...)
+	r, err := c.api.ListObjects(ctx, input, opts...)
 	if c.stats != nil {
 		c.stats.AddListCall(time.Since(start))
 	}
 	if err != nil {
 		if c.debugLogger != nil {
 			c.debugLogger.Debug("list-page err",
-				"api", "v2",
+				"api", "v1",
 				"bucket", c.bucket, "prefix", prefix,
-				"token", continuationToken, "delim", delimiter, "maxKeys", maxKeys,
+				"marker", marker, "delim", delimiter, "maxKeys", maxKeys,
 				"req_id", extractRequestID(err), "err", err)
 		}
 		return listResult{}, err
 	}
 	next := ""
 	if aws.ToBool(r.IsTruncated) {
-		// The V2 continuation token is opaque base64 and is NOT url-encoded
-		// by the server (probe-verified: a literal '+' passes through raw);
-		// never decode it here — verbatim round-trip is the correct
-		// semantics.
-		next = aws.ToString(r.NextContinuationToken)
+		// S3 populates NextMarker only when a delimiter is set. With no
+		// delimiter the caller must use the last returned key as the
+		// next marker. If Contents is empty and IsTruncated is true
+		// (theoretically possible with delimiter-only pages), we fall
+		// back to "" — the caller stops.
+		switch {
+		case aws.ToString(r.NextMarker) != "":
+			next = aws.ToString(r.NextMarker)
+		case len(r.Contents) > 0:
+			next = aws.ToString(r.Contents[len(r.Contents)-1].Key)
+		}
 	}
+	// Both next sources (NextMarker and the last Contents key) are real
+	// keys and arrive wire-encoded when encoding_type_url is on. Decode
+	// at this egress so the caller feeds the raw form back as the next
+	// request's marker — an encoded marker round-trip skews the
+	// pagination position (probe-verified minio semantics). The next
+	// request then carries the raw marker, which the SDK query-encodes
+	// per normal HTTP rules.
+	next = c.newWireDecoder(prefix).decode(next)
 	if c.debugLogger != nil {
 		c.debugLogger.Debug("list-page resp",
-			"api", "v2",
+			"api", "v1",
 			"bucket", c.bucket, "prefix", prefix,
 			"next", next, "truncated", aws.ToBool(r.IsTruncated),
 			"nContents", len(r.Contents), "nCP", len(r.CommonPrefixes))

@@ -114,7 +114,6 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, check
 	fmt.Fprintf(w, "    scheme: %s\n", cfg.Scheme)
 	fmt.Fprintf(w, "    ak: %s\n", cfg.AK)
 	fmt.Fprintf(w, "    sk: ***\n")
-	fmt.Fprintf(w, "    list_api_version: %d\n", cfg.ListAPIVersion)
 	fmt.Fprintf(w, "    list_concurrency: %d\n", cfg.ListConcurrency)
 	fmt.Fprintf(w, "    check_concurrency: %d\n", cfg.CheckConcurrency)
 	fmt.Fprintf(w, "    output_dir: %s\n", cfg.OutputDir)

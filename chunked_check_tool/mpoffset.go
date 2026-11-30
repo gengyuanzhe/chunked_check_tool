@@ -30,7 +30,7 @@ const mpOffsetListHeader = "internal-list-mp-offset"
 
 // withMpOffsetListHeader is a per-call s3.Options mutator that adds
 // internal-list-mp-offset: true to exactly the one request it is passed to.
-// s3client passes it on ListObjects / ListObjectsV2 calls only (see
+// s3client passes it on ListObjects calls only (see
 // listPageOnce), so "LIST requests only, never HEAD/GET/PUT" is structural —
 // no request-shape sniffing and no transport wrapping, which is what the
 // old minio-go transport needed (its Core API had no per-call header hook,

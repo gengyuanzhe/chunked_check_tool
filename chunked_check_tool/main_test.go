@@ -32,7 +32,6 @@ func TestRunEndToEnd_smoke(t *testing.T) {
 		"\nscheme: " + envOr("S3_SCHEME", "http") +
 		"\nak: " + os.Getenv("S3_AK") +
 		"\nsk: " + os.Getenv("S3_SK") +
-		"\nlist_api_version: " + envOr("S3_LIST_API_VERSION", "2") +
 		"\nlist_concurrency: 2\ncheck_concurrency: 2\nmax_keys: 1000\noutput_dir: " + dir +
 		"\nis_check: true\nis_success_log: false\nprogress_interval: 1000\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
@@ -58,7 +57,6 @@ func TestRunCheckFileDispatch(t *testing.T) {
 		"scheme: http\n" +
 		"ak: test\n" +
 		"sk: test\n" +
-		"list_api_version: 2\n" +
 		"list_concurrency: 2\n" +
 		"check_concurrency: 2\n" +
 		"output_dir: " + dir + "\n" +
@@ -131,7 +129,6 @@ func TestRunCheckFileEndToEnd(t *testing.T) {
 		ProgressInterval:   1000,
 		CheckConcurrency:   2,
 		ListConcurrency:    2,
-		ListAPIVersion:     2,
 	}
 	// The rows are what a check run writes: the object's ETag after the
 	// key, <md5>-<partcnt> before the offsets of a multipart object.
@@ -225,7 +222,7 @@ func TestRunCheckFileInputReadErrorFailsTheRun(t *testing.T) {
 	host := strings.TrimPrefix(f.srv.URL, "http://")
 	dir := t.TempDir()
 	cfg := &Config{Endpoints: []string{host}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir, IsCheck: true,
-		CheckConcurrency: 2, ListConcurrency: 2, ListAPIVersion: 2}
+		CheckConcurrency: 2, ListConcurrency: 2}
 	checkPath := filepath.Join(dir, "check.txt")
 	reg1Row := "srcbucket\x1freg1\x1f" + md5Hex([]byte("clean"))
 	content := reg1Row + "\n" +
@@ -272,7 +269,6 @@ func TestRunCheckFileProgressLine(t *testing.T) {
 		ProgressInterval: 1,
 		CheckConcurrency: 2,
 		ListConcurrency:  2,
-		ListAPIVersion:   2,
 	}
 	checkPath := filepath.Join(dir, "check.txt")
 	content := "srcbucket\x1fmp1\x1f0123456789abcdef0123456789abcdef-1\x1f0\n" +

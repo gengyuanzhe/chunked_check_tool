@@ -58,7 +58,6 @@ func (e realS3) config() *Config {
 		SK:               e.sk,
 		CheckConcurrency: 4,
 		ListConcurrency:  2,
-		ListAPIVersion:   2,
 		MaxKeys:          1000,
 		ProgressInterval: 100,
 	}
@@ -163,13 +162,15 @@ func (e realS3) getObject(t *testing.T, bucket, key string) []byte {
 	return b
 }
 
-// countObjects returns how many objects under prefix the bucket holds.
+// countObjects returns how many objects under prefix the bucket holds. It
+// lists with ListObjects (V1), the way the tool does, and pages with the last
+// key: no delimiter is set, so the response carries no NextMarker.
 func (e realS3) countObjects(t *testing.T, bucket, prefix string) int {
 	t.Helper()
 	n := 0
-	input := &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(prefix)}
+	input := &s3.ListObjectsInput{Bucket: aws.String(bucket), Prefix: aws.String(prefix)}
 	for {
-		out, err := e.client.ListObjectsV2(context.Background(), input)
+		out, err := e.client.ListObjects(context.Background(), input)
 		if err != nil {
 			t.Fatalf("list %s/%s: %v", bucket, prefix, err)
 		}
@@ -177,32 +178,43 @@ func (e realS3) countObjects(t *testing.T, bucket, prefix string) int {
 		if !aws.ToBool(out.IsTruncated) {
 			return n
 		}
-		input.ContinuationToken = out.NextContinuationToken
+		if len(out.Contents) == 0 {
+			t.Fatalf("list %s/%s: a truncated page with no contents; there is no key to page on", bucket, prefix)
+		}
+		input.Marker = out.Contents[len(out.Contents)-1].Key
 	}
 }
 
 // wireKeys lists the whole bucket the way a client asks for encoding-type=url
-// and maps each key to the name the endpoint put on the wire for it.
+// and maps each key to the name the endpoint put on the wire for it. It lists
+// with ListObjects (V1) and pages with the last key, sent back decoded: a
+// marker is a key, and the server takes a key in its raw form (measured on
+// minio and AWS on 2026-11-30).
 func (e realS3) wireKeys(t *testing.T, bucket string) map[string]string {
 	t.Helper()
 	names := map[string]string{}
-	input := &s3.ListObjectsV2Input{Bucket: aws.String(bucket), EncodingType: types.EncodingTypeUrl}
+	input := &s3.ListObjectsInput{Bucket: aws.String(bucket), EncodingType: types.EncodingTypeUrl}
 	for {
-		out, err := e.client.ListObjectsV2(context.Background(), input)
+		out, err := e.client.ListObjects(context.Background(), input)
 		if err != nil {
 			t.Fatalf("list %s with encoding-type=url: %v", bucket, err)
 		}
+		var last string
 		for _, o := range out.Contents {
 			raw, err := url.QueryUnescape(aws.ToString(o.Key))
 			if err != nil {
 				t.Fatalf("a wire name does not url-decode: %q: %v", aws.ToString(o.Key), err)
 			}
 			names[raw] = aws.ToString(o.Key)
+			last = raw
 		}
 		if !aws.ToBool(out.IsTruncated) {
 			return names
 		}
-		input.ContinuationToken = out.NextContinuationToken
+		if last == "" {
+			t.Fatalf("list %s with encoding-type=url: a truncated page with no contents; there is no key to page on", bucket)
+		}
+		input.Marker = aws.String(last)
 	}
 }
 

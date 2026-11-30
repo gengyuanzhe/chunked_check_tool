@@ -75,7 +75,7 @@ func (l *Lister) Seed(prefix string) {
 	l.queue.Push(prefix)
 }
 
-// SeedWithToken pushes a starting prefix with an initial continuation token
+// SeedWithToken pushes a starting prefix with an initial marker
 // (the cursor to resume listing from — i.e. the `next` returned by the last
 // successful page of a prior run). Two callers: -resume-list, where
 // list_failed.txt carries (prefix, token) pairs and re-listing from the
@@ -162,19 +162,19 @@ func (l *Lister) recordListFailure(prefix, token string, err error) {
 // (moved from Checker.Handle in Task 2), in list-only mode the bump is
 // the only effect since no check is performed.
 //
-// Failure recording: the continuationToken recorded is always the cursor of
+// Failure recording: the marker recorded is always the cursor of
 // the page that did NOT complete — the `next` of the last successful page
 // (empty when the first page failed) — so a -resume-list round skips the
 // pages that already succeeded.
-func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyTask, s3 S3API, onObject func()) {
-	continuationToken := initialToken
+func (l *Lister) processPrefix(prefix, initialMarker string, objCh chan<- VerifyTask, s3 S3API, onObject func()) {
+	marker := initialMarker
 	for {
-		objs, prefixes, next, err := s3.ListPage(context.Background(), prefix, "", continuationToken, true, int(l.cfg.MaxKeys))
+		objs, prefixes, next, err := s3.ListPage(context.Background(), prefix, marker, true, int(l.cfg.MaxKeys))
 		if err != nil {
-			l.recordListFailure(prefix, continuationToken, err)
+			l.recordListFailure(prefix, marker, err)
 			return
 		}
-		checkShortResponse(l.out, prefix, continuationToken, len(objs)+len(prefixes), next != "", l.cfg.MaxKeys)
+		checkShortResponse(l.out, prefix, marker, len(objs)+len(prefixes), next != "", l.cfg.MaxKeys)
 		// The killed run listed this page — this prefix, requested from this
 		// token — and never got its objects checked, so this round lists it
 		// again. Its sub-prefixes were queued before the killed run registered
@@ -196,7 +196,7 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 		// The page is registered and its objects pushed all the same, so
 		// this round's snapshot carries the same listed row and a second kill
 		// skips them again.
-		_, listed := l.listedPages[journalPageID{prefix, continuationToken, next}]
+		_, listed := l.listedPages[journalPageID{prefix, marker, next}]
 		// From here on the order matters to the journal snapshot (the queue
 		// plus the progress table, read together under the queue lock):
 		//
@@ -224,10 +224,10 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 		}
 		var pageSeq int32 = -1
 		if l.journal != nil {
-			// continuationToken is still the token this page was requested
+			// marker is still the one this page was requested
 			// from (it becomes next only at the end of the iteration): the
 			// page's own start, which the listed row carries.
-			pageSeq = l.journal.RegisterPage(prefix, continuationToken, len(objs), next)
+			pageSeq = l.journal.RegisterPage(prefix, marker, len(objs), next)
 		}
 		for _, o := range objs {
 			if l.cfg.IsCheck {
@@ -271,7 +271,7 @@ func (l *Lister) processPrefix(prefix, initialToken string, objCh chan<- VerifyT
 			}
 			return
 		}
-		continuationToken = next
+		marker = next
 	}
 }
 

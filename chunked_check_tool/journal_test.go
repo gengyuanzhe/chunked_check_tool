@@ -484,10 +484,10 @@ type blockingListS3 struct {
 	once    sync.Once
 }
 
-func (b *blockingListS3) ListPage(ctx context.Context, prefix, startAfter, continuationToken string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
+func (b *blockingListS3) ListPage(ctx context.Context, prefix, marker string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
 	b.once.Do(func() { close(b.entered) })
 	<-b.release
-	return b.scriptedS3.ListPage(ctx, prefix, startAfter, continuationToken, delim, maxKeys)
+	return b.scriptedS3.ListPage(ctx, prefix, marker, delim, maxKeys)
 }
 
 // TestListerRegistersPrefixWhenPopped — the prefix is in the tracker from the
@@ -534,7 +534,7 @@ type slowEmptyPageS3 struct {
 	answered map[string]struct{}
 }
 
-func (s *slowEmptyPageS3) ListPage(ctx context.Context, prefix, startAfter, continuationToken string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
+func (s *slowEmptyPageS3) ListPage(ctx context.Context, prefix, marker string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
 	time.Sleep(s.pause)
 	s.mu.Lock()
 	s.answered[prefix] = struct{}{}
@@ -777,11 +777,11 @@ type perPrefixCountingS3 struct {
 	calls map[string]int
 }
 
-func (c *perPrefixCountingS3) ListPage(ctx context.Context, prefix, startAfter, continuationToken string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
+func (c *perPrefixCountingS3) ListPage(ctx context.Context, prefix, marker string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
 	c.mu.Lock()
 	c.calls[prefix]++
 	c.mu.Unlock()
-	return c.scriptedS3.ListPage(ctx, prefix, startAfter, continuationToken, delim, maxKeys)
+	return c.scriptedS3.ListPage(ctx, prefix, marker, delim, maxKeys)
 }
 
 // TestJournalNotCreatedForFileInput — the journal records the progress of

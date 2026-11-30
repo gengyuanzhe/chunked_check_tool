@@ -32,7 +32,6 @@ type Config struct {
 	Scheme             string   `yaml:"scheme"`
 	AK                 string   `yaml:"ak"`
 	SK                 string   `yaml:"sk"`
-	ListAPIVersion     int      `yaml:"list_api_version"`
 	ListConcurrency    int      `yaml:"list_concurrency"`
 	CheckConcurrency   int      `yaml:"check_concurrency"`
 	OutputDir          string   `yaml:"output_dir"`
@@ -148,9 +147,6 @@ func LoadConfig(path string) (*Config, error) {
 	// values are rejected below.
 	if cfg.WholeObjectProbeThreshold == 0 {
 		cfg.WholeObjectProbeThreshold = 1024
-	}
-	if cfg.ListAPIVersion == 0 {
-		cfg.ListAPIVersion = 1
 	}
 	if cfg.MultipartCheckMode < MultipartCheckModeOff || cfg.MultipartCheckMode > MultipartCheckModeOffset {
 		return nil, fmt.Errorf("multipart_check_mode must be 0 (off) or 1 (offset), got %d", cfg.MultipartCheckMode)

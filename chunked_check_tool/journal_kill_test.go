@@ -88,23 +88,58 @@ func (b *killBucket) pageOf(key string) int {
 
 func (b *killBucket) pages() int { return (2*b.pairs + b.maxKeys - 1) / b.maxKeys }
 
-// tokenOfPage is the continuation token the fake answers a root page with:
-// the entry the next page starts at, "" for the first page. pageOfToken is
-// its inverse.
-func (b *killBucket) tokenOfPage(page int) string {
+// entryName is the name of root entry e: the object e/2 for an even e, the
+// directory e/2 for an odd one. In key order the entries are e00000-a,
+// e00000-b/, e00001-a, e00001-b/, …
+func (b *killBucket) entryName(e int) string {
+	if e%2 == 0 {
+		return fmt.Sprintf("e%05d-a", e/2)
+	}
+	return fmt.Sprintf("e%05d-b/", e/2)
+}
+
+// markerOfPage is the marker the root's page is asked with: "" for the first
+// page, the name of the entry before it for any other. pageOfMarker is its
+// inverse.
+func (b *killBucket) markerOfPage(page int) string {
 	if page == 0 {
 		return ""
 	}
-	return strconv.Itoa(page * b.maxKeys)
+	return b.entryName(page*b.maxKeys - 1)
 }
 
-func (b *killBucket) pageOfToken(token string) int {
-	start, _ := strconv.Atoi(token)
-	return start / b.maxKeys
+// pageOfMarker is the page a root listing that asks for marker starts at.
+func (b *killBucket) pageOfMarker(marker string) int {
+	return b.startEntry(marker) / b.maxKeys
 }
 
-// listXML is the page a LIST of prefix starting at token returns.
-func (b *killBucket) listXML(prefix, token string) string {
+// startEntry is the first root entry after marker: 0 for "", which is where
+// a listing without a marker starts. A marker that names no entry of the
+// bucket sorts after all of them, so it starts an empty page.
+func (b *killBucket) startEntry(marker string) int {
+	if marker == "" {
+		return 0
+	}
+	if len(marker) < 7 || marker[0] != 'e' {
+		return 2 * b.pairs
+	}
+	i, err := strconv.Atoi(marker[1:6])
+	if err != nil || i < 0 || i >= b.pairs {
+		return 2 * b.pairs
+	}
+	switch marker[6:] {
+	case "-a": // entry 2i
+		return 2*i + 1
+	case "-b/": // entry 2i+1
+		return 2*i + 2
+	}
+	return 2 * b.pairs
+}
+
+// listXML is the page a LIST of prefix asking for marker returns. The fake
+// pages the way a ListObjects (V1) server does: a truncated page ends with
+// NextMarker, the name of its last entry, and the next page starts after it.
+func (b *killBucket) listXML(prefix, marker string) string {
 	var sb strings.Builder
 	sb.WriteString(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bkt</Name><Prefix>`)
 	sb.WriteString(prefix)
@@ -115,10 +150,10 @@ func (b *killBucket) listXML(prefix, token string) string {
 		return sb.String()
 	}
 	entries := 2 * b.pairs
-	start, _ := strconv.Atoi(token)
+	start := b.startEntry(marker)
 	end := min(start+b.maxKeys, entries)
 	if end < entries {
-		sb.WriteString(`true</IsTruncated><NextContinuationToken>` + strconv.Itoa(end) + `</NextContinuationToken>`)
+		sb.WriteString(`true</IsTruncated><NextMarker>` + b.entryName(end-1) + `</NextMarker>`)
 	} else {
 		sb.WriteString(`false</IsTruncated>`)
 	}
@@ -136,7 +171,7 @@ func (b *killBucket) listXML(prefix, token string) string {
 type killRequest struct {
 	kind string // "list", "get" or "location"
 
-	prefix, token                string
+	prefix, marker               string
 	listType, delimiter, maxKeys string
 	key                          string
 }
@@ -177,10 +212,10 @@ func (f *killS3) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	release := f.release
 	if r.URL.Path == "/bkt" {
-		req := killRequest{kind: "list", prefix: q.Get("prefix"), token: q.Get("continuation-token"),
+		req := killRequest{kind: "list", prefix: q.Get("prefix"), marker: q.Get("marker"),
 			listType: q.Get("list-type"), delimiter: q.Get("delimiter"), maxKeys: q.Get("max-keys")}
 		f.log = append(f.log, req)
-		start, _ := strconv.Atoi(req.token)
+		start := f.bucket.startEntry(req.marker)
 		if req.prefix == "" && f.holdListAt >= 0 && start >= f.holdListAt {
 			f.holding = true
 		}
@@ -191,7 +226,7 @@ func (f *killS3) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/xml")
-		io.WriteString(w, f.bucket.listXML(req.prefix, req.token))
+		io.WriteString(w, f.bucket.listXML(req.prefix, req.marker))
 		return
 	}
 	key := strings.TrimPrefix(r.URL.Path, "/bkt/")
@@ -452,7 +487,7 @@ func rootCursorPage(t *testing.T, b *killBucket, s killSnapshot) int {
 	t.Helper()
 	for _, ev := range s.rows {
 		if ev.Prefix == "" && ev.Kind == journalEventCursor {
-			return b.pageOfToken(ev.Token)
+			return b.pageOfMarker(ev.Token)
 		}
 	}
 	t.Fatalf("the journal has no cursor row for the root. Its rows:\n%s", describeRows(s.rows))
@@ -487,14 +522,14 @@ func checkRequests(t *testing.T, b *killBucket, reqs []killRequest) (rootPages [
 		switch req.kind {
 		case "location":
 		case "list":
-			if req.listType != "2" || req.delimiter != "/" || req.maxKeys != strconv.Itoa(b.maxKeys) {
-				t.Errorf("a LIST asked for list-type=%q delimiter=%q max-keys=%q; want 2, / and %d", req.listType, req.delimiter, req.maxKeys, b.maxKeys)
+			if req.listType != "" || req.delimiter != "/" || req.maxKeys != strconv.Itoa(b.maxKeys) {
+				t.Errorf("a LIST asked for list-type=%q delimiter=%q max-keys=%q; want no list-type (V1), / and %d", req.listType, req.delimiter, req.maxKeys, b.maxKeys)
 			}
 			if req.prefix == "" {
-				if page := b.pageOfToken(req.token); b.tokenOfPage(page) == req.token {
+				if page := b.pageOfMarker(req.marker); b.markerOfPage(page) == req.marker {
 					rootPages = append(rootPages, page)
 				} else {
-					t.Errorf("the root was listed from token %q, which is not the start of a page", req.token)
+					t.Errorf("the root was listed from marker %q, which is not the start of a page", req.marker)
 				}
 			} else if _, known := b.objects[req.prefix+"obj"]; known {
 				dirs[req.prefix]++
@@ -555,7 +590,7 @@ func checkKilledRound(t *testing.T, b *killBucket, r *killRound, reqs []killRequ
 	for _, ev := range snap.dirRows {
 		rowsPerDir[ev.Prefix]++
 		if ev.Prefix == "" && ev.Kind == journalEventCursor {
-			rootCursor = append(rootCursor, b.pageOfToken(ev.Token))
+			rootCursor = append(rootCursor, b.pageOfMarker(ev.Token))
 		}
 	}
 	if want := []int{heldFrom}; !reflect.DeepEqual(rootCursor, want) {
@@ -580,9 +615,9 @@ func checkKilledRound(t *testing.T, b *killBucket, r *killRound, reqs []killRequ
 			}
 			continue
 		}
-		page := b.pageOfToken(ev.Token)
-		if b.tokenOfPage(page+1) != ev.Next {
-			t.Errorf("a listed row says the root page starting at %q ends at %q; the fake ends it at %q", ev.Token, ev.Next, b.tokenOfPage(page+1))
+		page := b.pageOfMarker(ev.Token)
+		if b.markerOfPage(page+1) != ev.Next {
+			t.Errorf("a listed row says the root page starting at %q ends at %q; the fake ends it at %q", ev.Token, ev.Next, b.markerOfPage(page+1))
 		}
 		rootListed = append(rootListed, page)
 	}
@@ -652,7 +687,7 @@ func checkResumedFrom(t *testing.T, b *killBucket, resumed, before killFacts) {
 	}
 	for _, ev := range before.snap.listedRows {
 		if ev.Prefix == "" {
-			if page := b.pageOfToken(ev.Token); !slices.Contains(resumed.rootPages, page) {
+			if page := b.pageOfMarker(ev.Token); !slices.Contains(resumed.rootPages, page) {
 				t.Errorf("the journal holds a listed row for the root page %d; the resume did not list that page again", page)
 			}
 		} else if resumed.dirs[ev.Prefix] == 0 {
@@ -784,7 +819,6 @@ func writeKillConfig(t *testing.T, path, endpoint, outDir string, maxKeys int) {
 scheme: http
 ak: t
 sk: t
-list_api_version: 2
 list_concurrency: 2
 check_concurrency: 4
 output_dir: %s

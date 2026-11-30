@@ -19,7 +19,8 @@ import (
 )
 
 // fakeListS3 is an httptest S3 server for S3-listing runs through run(). A GET on
-// the bucket path is a LIST (V2, delimiter "/"); anything under it is an
+// the bucket path is a LIST (V1, delimiter "/"), answered the way a ListObjects
+// server answers a page asked for with a marker; anything under it is an
 // object GET. The SDK adds a query string to every request, so LIST is told
 // apart by the path, never by the presence of query parameters.
 type fakeListS3 struct {
@@ -42,7 +43,7 @@ func newFakeListS3() *fakeListS3 {
 		defer f.mu.Unlock()
 		if r.URL.Path == "/srcbucket" {
 			q := r.URL.Query()
-			key := q.Get("prefix") + "|" + q.Get("continuation-token")
+			key := q.Get("prefix") + "|" + q.Get("marker")
 			f.lists = append(f.lists, key)
 			w.Header().Set("Content-Type", "application/xml")
 			io.WriteString(w, f.pages[key])
@@ -73,7 +74,7 @@ func host(f *fakeListS3) string { return strings.TrimPrefix(f.URL, "http://") }
 func listingConfig(f *fakeListS3, dir string) *Config {
 	return &Config{
 		Endpoints: []string{host(f)}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir,
-		ListAPIVersion: 2, ListConcurrency: 2, CheckConcurrency: 2, MaxKeys: 1000,
+		ListConcurrency: 2, CheckConcurrency: 2, MaxKeys: 1000,
 		IsCheck: true, IsSuccessLog: true, MultipartCheckMode: MultipartCheckModeOff,
 		ProgressInterval: 1000,
 	}

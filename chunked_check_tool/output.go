@@ -818,22 +818,22 @@ func orDash(s string) string {
 }
 
 // WriteListFailed records a failed listing of `prefix` starting from
-// `continuationToken`. Token is the cursor of the FAILED page (i.e. the `next`
+// `marker`. marker is the cursor of the FAILED page (i.e. the `next`
 // returned by the previous successful page) — empty when the first page failed
 // or when the caller has no resumption cursor (legacy
 // callers). Line format `prefix\x1ftoken`, both fields escaped by
 // escapeServerField;
-// when token=="" the line is just the escaped prefix, when prefix=="" too
+// when marker=="" the line is just the escaped prefix, when prefix=="" too
 // the line is empty (the -resume-list root-prefix entry). -resume-list
 // parses these lines and feeds (prefix, token) back into the BFS queue to
 // continue enumeration from the failed page.
-func (o *Output) WriteListFailed(prefix, continuationToken string) {
+func (o *Output) WriteListFailed(prefix, marker string) {
 	pfx := escapeServerField(prefix)
-	if continuationToken == "" {
+	if marker == "" {
 		o.listFailedCh <- pfx
 		return
 	}
-	o.listFailedCh <- pfx + rowSep + escapeServerField(continuationToken)
+	o.listFailedCh <- pfx + rowSep + escapeServerField(marker)
 }
 func (o *Output) WriteListFailedLog(prefix string, statusCode int, s3Code, reqID string, err error) {
 	if o.listLogger == nil {

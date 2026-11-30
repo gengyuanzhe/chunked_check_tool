@@ -47,11 +47,11 @@ func fakeS3Err(status int, code, msg, reqID string) error {
 
 // FakeS3 is an in-memory S3API for testing.
 type FakeS3 struct {
-	Objects               []ObjectInfo
-	CommonPrefixes        []string
-	NextContinuationToken string
-	Body                  []byte
-	Err                   error
+	Objects        []ObjectInfo
+	CommonPrefixes []string
+	NextMarker     string
+	Body           []byte
+	Err            error
 	// FailNext, when non-nil, causes the next ListPage call to return
 	// this error and then clears it — used to exercise the node-failover
 	// retry path of callers (the caller, not FakeS3, decides whether to
@@ -117,7 +117,7 @@ type PutCall struct {
 	Content string
 }
 
-func (f *FakeS3) ListPage(ctx context.Context, prefix, startAfter, continuationToken string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
+func (f *FakeS3) ListPage(ctx context.Context, prefix, marker string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
 	f.Calls++
 	if f.FailNext != nil {
 		err := f.FailNext
@@ -127,7 +127,7 @@ func (f *FakeS3) ListPage(ctx context.Context, prefix, startAfter, continuationT
 	if f.Err != nil {
 		return nil, nil, "", f.Err
 	}
-	return f.Objects, f.CommonPrefixes, f.NextContinuationToken, nil
+	return f.Objects, f.CommonPrefixes, f.NextMarker, nil
 }
 
 func (f *FakeS3) RangeGet(ctx context.Context, key string) ([]byte, error) {
