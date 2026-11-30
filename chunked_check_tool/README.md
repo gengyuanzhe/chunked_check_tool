@@ -44,7 +44,7 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_tool-linux-arm64 .
 | `-resume-list` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1ftoken`（第一页失败时为单字段 `prefix`），工具按 `(prefix, token)` 重新 seed 进 BFS 队列，从失败页的 continuation token 续页，避免重复枚举已成功的前几页 |
 | `-resume-journal` | 否 | 被 kill -9 的那一轮留下的 `journal.txt` 的路径；与其他文件 flag 互斥，`-prefix` 必须为空（journal 就是扫描范围）。工具把那一轮没做完的目录重新放进队列：在途的从游标续列，其余的从头列。见下文「停止与断点续传」 |
 
-> **行分隔符**：工具内所有 `bkt|key|partcnt|off...` 形式的行格式都改用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。Server 字段（key/prefix/token/ETag）写入文件时按 `url.QueryEscape` 转义，读取侧 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。owner 非空时为 `[a-z0-9]+`，不编不解。
+> **行分隔符**：工具内所有 `bkt|key|partcnt|off...` 形式的行格式都改用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。Server 字段（key/prefix/token/ETag）写入文件时按 S3 `encoding-type=url` 的编码规则转义（`escapeServerField`：字母、数字和 `- _ . / *` 原样，空格 `+`，其余 `%XX`），读取侧 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。owner 非空时为 `[a-z0-9]+`，不编不解。
 
 > **每个对象行都带 ETag**（2026-11-30 起）：第三个字段是对象的 ETag，普通对象是它的 MD5，多段对象是 `<md5>-<partcnt>`（分段数在 ETag 里）；多段行在 ETag 后面是各段的 offsets。
 >
@@ -278,7 +278,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
     └── ok_mp.txt               # 干净多段对象（主扫描 is_multipart_success_log=true 时；-check-file 恒写）；行格式同 corrupted_mp.txt：multipart_check_mode=1 与 -check-file 都是 ETag + offsets
 ```
 
-> **行分隔与转义**：所有 `bkt|key|partcnt|off...` 形式的行格式实际用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会静默错切。Server 字段（key/prefix/token/ETag）写入文件时 `url.QueryEscape` 转义，读取侧 `QueryUnescape` 还原；含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。bucket 字段来自 CLI，不转义；offsets 是纯数字，不转义（分段数在 ETag 里）；owner 非空时为 `[a-z0-9]+`，不转义。
+> **行分隔与转义**：所有 `bkt|key|partcnt|off...` 形式的行格式实际用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会静默错切。Server 字段（key/prefix/token/ETag）写入文件时按 S3 `encoding-type=url` 的编码规则转义（`escapeServerField`），读取侧 `QueryUnescape` 还原；含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。bucket 字段来自 CLI，不转义；offsets 是纯数字，不转义（分段数在 ETag 里）；owner 非空时为 `[a-z0-9]+`，不转义。
 
 ### 失败分类与补跑链路
 

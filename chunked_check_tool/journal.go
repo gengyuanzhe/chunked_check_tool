@@ -57,7 +57,7 @@ const (
 )
 
 // journalEvent is one parsed journal line. Prefix, Token and Next are the raw
-// (unescaped) forms: the line format QueryEscapes them (boundary B — they
+// (unescaped) forms: the line format escapes them (boundary B — they
 // are server fields: prefix comes from LIST CommonPrefixes, V1 tokens are
 // real keys), so the \x1f split is unambiguous for ANY prefix/token,
 // including ones containing '|', '\n' or \x1f itself.
@@ -143,14 +143,14 @@ func parseJournalLine(line string) (journalEvent, error) {
 // the start token of a listed row; next is a listed row's end token and is
 // ignored by the other kinds.
 func formatJournalEvent(prefix, token, next string, kind journalEventKind) string {
-	esc := url.QueryEscape(prefix)
+	esc := escapeServerField(prefix)
 	switch kind {
 	case journalEventDiscovered:
 		return "discovered" + rowSep + esc
 	case journalEventCursor:
-		return "cursor" + rowSep + esc + rowSep + url.QueryEscape(token)
+		return "cursor" + rowSep + esc + rowSep + escapeServerField(token)
 	default:
-		return "listed" + rowSep + esc + rowSep + url.QueryEscape(token) + rowSep + url.QueryEscape(next)
+		return "listed" + rowSep + esc + rowSep + escapeServerField(token) + rowSep + escapeServerField(next)
 	}
 }
 

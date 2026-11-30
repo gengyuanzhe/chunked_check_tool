@@ -28,7 +28,7 @@ func TestWriteListFailedTokenFormat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read list_failed.txt: %v", err)
 	}
-	want := "data%2F2026%2F\ndata%2F2027%2F\x1fabc123token\ndata%2F2028%2F\n"
+	want := "data/2026/\ndata/2027/\x1fabc123token\ndata/2028/\n"
 	if string(data) != want {
 		t.Errorf("list_failed.txt = %q, want %q", string(data), want)
 	}
@@ -48,7 +48,7 @@ func TestWriteListFailedPipePrefixEscaped(t *testing.T) {
 		t.Fatal(err)
 	}
 	listData, _ := os.ReadFile(filepath.Join(dir, "list_failed.txt"))
-	if got, want := string(listData), "data%2Fa%7Cb%2F\x1ftokenX\n"; got != want {
+	if got, want := string(listData), "data/a%7Cb/\x1ftokenX\n"; got != want {
 		t.Errorf("list_failed.txt = %q, want %q", got, want)
 	}
 }
@@ -62,12 +62,14 @@ func TestParseResumeListLine(t *testing.T) {
 		prefix string
 		token  string
 	}{
-		// handwritten plain prefixes (QueryEscape is identity) keep working
+		// handwritten plain prefixes (nothing to escape) keep working
 		{"data/2026/", "data/2026/", ""},
 		{"data/2027/\x1fabc123", "data/2027/", "abc123"},
 		{"data/2028/\x1f", "data/2028/", ""},
-		// tool-written lines: server fields escaped at the write boundary
+		// tool-written lines, server fields escaped. The first is in the
+		// form written until 2026-11-30 ('/' as %2F); it still loads.
 		{"data%2F2027%2F\x1ftok%7Cen", "data/2027/", "tok|en"},
+		{"dir+one/\x1ftok%7Cen", "dir one/", "tok|en"},
 		{"dir%0Asub\x1f", "dir\nsub", ""},
 	}
 	for _, c := range cases {

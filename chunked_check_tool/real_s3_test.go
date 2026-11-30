@@ -181,6 +181,31 @@ func (e realS3) countObjects(t *testing.T, bucket, prefix string) int {
 	}
 }
 
+// wireKeys lists the whole bucket the way a client asks for encoding-type=url
+// and maps each key to the name the endpoint put on the wire for it.
+func (e realS3) wireKeys(t *testing.T, bucket string) map[string]string {
+	t.Helper()
+	names := map[string]string{}
+	input := &s3.ListObjectsV2Input{Bucket: aws.String(bucket), EncodingType: types.EncodingTypeUrl}
+	for {
+		out, err := e.client.ListObjectsV2(context.Background(), input)
+		if err != nil {
+			t.Fatalf("list %s with encoding-type=url: %v", bucket, err)
+		}
+		for _, o := range out.Contents {
+			raw, err := url.QueryUnescape(aws.ToString(o.Key))
+			if err != nil {
+				t.Fatalf("a wire name does not url-decode: %q: %v", aws.ToString(o.Key), err)
+			}
+			names[raw] = aws.ToString(o.Key)
+		}
+		if !aws.ToBool(out.IsTruncated) {
+			return names
+		}
+		input.ContinuationToken = out.NextContinuationToken
+	}
+}
+
 // chunkSigHeader opens the body of a corrupted regular object, or of a
 // corrupted part: what a signed streaming upload leaves behind when the
 // server stores the framing.
@@ -241,6 +266,12 @@ func assertRows(t *testing.T, dir, name string, want ...string) {
 // the object's — which check how each mode treats an object that changed
 // since its row was written: -check-file checks it as what it is now,
 // -backup-file does not relay it.
+//
+// The key on a row is the name the endpoint itself puts on the wire for a
+// listing that asks for encoding-type=url (escapeServerField). One object's
+// key holds a space and each of / * ~ + %, the characters the tool's former
+// escape (url.QueryEscape, until 2026-11-30) wrote differently; it goes
+// through all three steps.
 func TestRowsFeedBackRealS3(t *testing.T) {
 	// The scan logs each journal snapshot; keep the test output clean.
 	var logs bytes.Buffer
@@ -255,18 +286,34 @@ func TestRowsFeedBackRealS3(t *testing.T) {
 	env.ensureBucket(t, srcBkt)
 	env.ensureBucket(t, dstBkt)
 
-	// Four objects, two of them multipart with two parts of 5 MiB and 1 MiB.
+	// Five objects. Two are multipart with two parts of 5 MiB and 1 MiB. One
+	// is a corrupted regular object under a directory, with a space and each
+	// of / * ~ + % in its key.
 	const partSize = 5 << 20
+	const oddKey = "dir one/two*three~four+fif%.bin"
 	env.putRegular(t, srcBkt, "reg-corrupt", append([]byte(chunkSigHeader()), filler(1<<20, 1)...))
 	env.putRegular(t, srcBkt, "reg-clean", filler(1<<20, 2))
 	env.putMultipart(t, srcBkt, "mp-corrupt",
 		append([]byte(chunkSigHeader()), filler(partSize-len(chunkSigHeader()), 3)...), filler(1<<20, 5))
 	env.putMultipart(t, srcBkt, "mp-clean", filler(partSize, 4), filler(1<<20, 5))
+	env.putRegular(t, srcBkt, oddKey, append([]byte(chunkSigHeader()), filler(1<<20, 6)...))
 
-	// row is what every step writes for key: the bucket, the escaped key, the
-	// object's ETag as the endpoint reports it, then the part offsets.
+	// row is what every step writes for key: the bucket; the key as the
+	// endpoint names it on the wire (wireKeys), which is the form the result
+	// files hold; the object's ETag as the endpoint reports it; then the part
+	// offsets.
+	wire := env.wireKeys(t, srcBkt)
+	const oddWire = "dir+one/two*three%7Efour%2Bfif%25.bin"
+	if got := wire[oddKey]; got != oddWire {
+		t.Errorf("the endpoint names %q %q on the wire, want %q", oddKey, got, oddWire)
+	}
 	row := func(key string, offsets ...int64) string {
-		fields := []string{srcBkt, url.QueryEscape(key), env.headETag(t, srcBkt, key)}
+		t.Helper()
+		name, listed := wire[key]
+		if !listed {
+			t.Fatalf("%q is not in the listing of %s", key, srcBkt)
+		}
+		fields := []string{srcBkt, name, env.headETag(t, srcBkt, key)}
 		for _, off := range offsets {
 			fields = append(fields, strconv.FormatInt(off, 10))
 		}
@@ -291,24 +338,41 @@ func TestRowsFeedBackRealS3(t *testing.T) {
 	if err := run(cfg, srcBkt, "", "", "", "", "", &buf); err != nil {
 		t.Fatalf("scan: %v\n%s", err, buf.String())
 	}
-	if out := buf.String(); !strings.Contains(out, "list_mp: 2") || !strings.Contains(out, "ok_obj: 1 corrupt_obj: 1") ||
+	if out := buf.String(); !strings.Contains(out, "list_mp: 2") || !strings.Contains(out, "ok_obj: 1 corrupt_obj: 2") ||
 		!strings.Contains(out, "list_failed: 0") {
 		t.Fatalf("the scan did not end as expected:\n%s", buf.String())
 	}
-	assertRows(t, scanDir, "corrupted_objects.txt", row("reg-corrupt"))
+	assertRows(t, scanDir, "corrupted_objects.txt", row("reg-corrupt"), row(oddKey))
 	assertRows(t, scanDir, "ok_objects.txt", row("reg-clean"))
 	assertRows(t, scanDir, "mp.txt", row("mp-corrupt"), row("mp-clean"))
 
-	// 2. -check-file on the multipart objects. mp.txt rows carry no offsets,
-	// so the part offsets are added here, as an operator would. A third row
-	// is for an object that was rewritten since: reg-clean is a regular
-	// object, its row says multipart with the ETag of an earlier version.
+	// The rows are the same when the scan's own LIST asks for
+	// encoding-type=url: the wire names are decoded when the LIST comes back
+	// and reach the files in that same form. (assertRows compares the rows
+	// regardless of their order: check workers finish concurrently.)
+	urlDir := t.TempDir()
+	cfg = env.config()
+	cfg.OutputDir, cfg.IsCheck, cfg.IsSuccessLog, cfg.EncodingTypeURL = urlDir, true, true, true
+	buf.Reset()
+	if err := run(cfg, srcBkt, "", "", "", "", "", &buf); err != nil {
+		t.Fatalf("scan with encoding_type_url: %v\n%s", err, buf.String())
+	}
+	for _, name := range []string{"corrupted_objects.txt", "ok_objects.txt", "mp.txt"} {
+		assertRows(t, urlDir, name, rowsOf(t, scanDir, name)...)
+	}
+
+	// 2. -check-file on the multipart objects and on the corrupted regular
+	// ones. mp.txt rows carry no offsets, so the part offsets are added
+	// here, as an operator would. The last row is for an object that was
+	// rewritten since: reg-clean is a regular object, its row says multipart
+	// with the ETag of an earlier version.
 	const staleETag = "00000000000000000000000000000000-2"
 	checkDir := t.TempDir()
 	var input []string
 	for _, r := range rowsOf(t, scanDir, "mp.txt") {
 		input = append(input, r+"\x1f0\x1f"+strconv.Itoa(partSize))
 	}
+	input = append(input, rowsOf(t, scanDir, "corrupted_objects.txt")...)
 	input = append(input, srcBkt+"\x1freg-clean\x1f"+staleETag+"\x1f0\x1f"+strconv.Itoa(partSize))
 	cfg = env.config()
 	cfg.OutputDir, cfg.IsCheck = checkDir, true
@@ -316,11 +380,12 @@ func TestRowsFeedBackRealS3(t *testing.T) {
 	if err := run(cfg, srcBkt, "", writeList(input...), "", "", "", &buf); err != nil {
 		t.Fatalf("-check-file: %v\n%s", err, buf.String())
 	}
-	if out := buf.String(); !strings.Contains(out, "ok_obj: 1 corrupt_obj: 0 ok_mp: 1 corrupt_mp: 1 check_failed: 0 mp_check_failed: 0 parse_failed: 0") {
+	if out := buf.String(); !strings.Contains(out, "ok_obj: 1 corrupt_obj: 2 ok_mp: 1 corrupt_mp: 1 check_failed: 0 mp_check_failed: 0 parse_failed: 0") {
 		t.Fatalf("-check-file did not end as expected:\n%s", buf.String())
 	}
 	assertRows(t, checkDir, "corrupted_mp.txt", row("mp-corrupt", 0, partSize))
 	assertRows(t, checkDir, "ok_mp.txt", row("mp-clean", 0, partSize))
+	assertRows(t, checkDir, "corrupted_objects.txt", row("reg-corrupt"), row(oddKey))
 	// The rewritten object was checked as the regular object it is, and
 	// run.log says it was rewritten.
 	assertRows(t, checkDir, "ok_objects.txt", row("reg-clean"))
@@ -340,15 +405,16 @@ func TestRowsFeedBackRealS3(t *testing.T) {
 	if err := run(cfg, srcBkt, "", "", list, "", "", &buf); err != nil {
 		t.Fatalf("-backup-file: %v\n%s", err, buf.String())
 	}
-	if out := buf.String(); !strings.Contains(out, "backup_ok: 2 backup_failed: 0 backup_mismatch: 1 parse_failed: 0") {
+	if out := buf.String(); !strings.Contains(out, "backup_ok: 3 backup_failed: 0 backup_mismatch: 1 parse_failed: 0") {
 		t.Fatalf("-backup-file did not end as expected:\n%s", buf.String())
 	}
+	assertRows(t, backupDir, "backup_ok.txt", row("reg-corrupt"), row(oddKey), row("mp-corrupt", 0, partSize))
 	assertRows(t, backupDir, "mismatch.txt", staleRow)
 	mismatchLog, err := os.ReadFile(filepath.Join(backupDir, "mismatch.log"))
 	if err != nil || !strings.Contains(string(mismatchLog), "line_etag="+staleETag) || !strings.Contains(string(mismatchLog), "head_etag="+env.headETag(t, srcBkt, "mp-clean")) {
 		t.Errorf("mismatch.log does not carry both ETags of mp-clean (err=%v):\n%s", err, mismatchLog)
 	}
-	for _, key := range []string{"reg-corrupt", "mp-corrupt"} {
+	for _, key := range []string{"reg-corrupt", "mp-corrupt", oddKey} {
 		if got := env.headETag(t, dstBkt, key); got != env.headETag(t, srcBkt, key) {
 			t.Errorf("the backup of %s has etag %q, the source %q", key, got, env.headETag(t, srcBkt, key))
 		}

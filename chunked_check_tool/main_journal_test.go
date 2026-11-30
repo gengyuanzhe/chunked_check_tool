@@ -9,7 +9,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -190,14 +189,15 @@ func TestRunResumeJournalListsOnlyWhatTheSnapshotSays(t *testing.T) {
 	f.pages["b/sub/|"] = pageXML(map[string]string{"b/sub/z": "z body"})
 	f.objs["a/x"], f.objs["b/y"], f.objs["b/sub/z"] = "x body", "y body", "z body"
 	dir := t.TempDir()
-	journal := writeJournal(t, "discovered\x1fa%2F\ndiscovered\x1fb%2Fsub%2F\ncursor\x1fb%2F\x1fB1\nlisted\x1fb%2F\x1fB1\x1f\n")
+	journal := writeJournal(t, "discovered\x1fa/\ndiscovered\x1fb/sub/\ncursor\x1fb/\x1fB1\nlisted\x1fb/\x1fB1\x1f\n")
 	var buf bytes.Buffer
 	if err := run(listingConfig(f, dir), "srcbucket", "", "", "", "", journal, &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	// A result row is the bucket, the escaped key, and the object's ETag.
 	row := func(key, body string) string {
-		return "srcbucket\x1f" + url.QueryEscape(key) + "\x1f" + md5Hex([]byte(body)) + "\n"
+		// a/x and b/sub/z are their own S3 form: letters and '/' are not escaped
+		return "srcbucket\x1f" + key + "\x1f" + md5Hex([]byte(body)) + "\n"
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "_unknown", "ok_objects.txt")); err != nil ||
 		!strings.Contains(string(data), row("a/x", "x body")) ||

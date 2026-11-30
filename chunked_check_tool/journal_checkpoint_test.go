@@ -96,7 +96,7 @@ func TestWriteJournalSnapshotWritesQueueRows(t *testing.T) {
 	if err := writeJournalSnapshot(filepath.Join(dir, "journal.txt"), q, NewJournalTracker(), noopFlusher{}); err != nil {
 		t.Fatal(err)
 	}
-	assertFileContent(t, dir, "journal.txt", "discovered\x1fa%2F\ndiscovered\x1fb%2F\ncursor\x1fc%2F\x1ftok\n")
+	assertFileContent(t, dir, "journal.txt", "discovered\x1fa/\ndiscovered\x1fb/\ncursor\x1fc/\x1ftok\n")
 }
 
 // TestWriteJournalSnapshotWritesInFlightRows — each taken, unfinished prefix
@@ -115,7 +115,7 @@ func TestWriteJournalSnapshotWritesInFlightRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertFileContent(t, dir, "journal.txt",
-		"cursor\x1fa%2F\x1fS\ncursor\x1fc%2F\x1fT1\nlisted\x1fc%2F\x1fT1\x1fT2\nlisted\x1fc%2F\x1fT2\x1fT3\n")
+		"cursor\x1fa/\x1fS\ncursor\x1fc/\x1fT1\nlisted\x1fc/\x1fT1\x1fT2\nlisted\x1fc/\x1fT2\x1fT3\n")
 }
 
 // TestWriteJournalSnapshotReplacesPreviousFile — the new snapshot replaces
@@ -206,7 +206,7 @@ func TestWriteJournalSnapshotSyncsTempFileBeforeRename(t *testing.T) {
 	if len(synced) != 1 || synced[0] != path+".tmp" {
 		t.Errorf("fsynced %v, want exactly [%s]", synced, path+".tmp")
 	}
-	assertFileContent(t, dir, "journal.txt", "discovered\x1fnew%2F\n")
+	assertFileContent(t, dir, "journal.txt", "discovered\x1fnew/\n")
 }
 
 // TestWriteJournalSnapshotFailureKeepsOldFile — any failure before the
@@ -259,7 +259,9 @@ func TestWriteJournalSnapshotFailureKeepsOldFile(t *testing.T) {
 }
 
 // TestWriteJournalSnapshotWritesStraightFromTheQueue — no copy is made:
-// 200,000 queued prefixes are 24 bytes each and take well under a second.
+// 200,000 queued prefixes are 22 bytes each (discovered\x1fd00000001/\n —
+// the '/' of a plain directory name is not escaped) and take well under a
+// second.
 func TestWriteJournalSnapshotWritesStraightFromTheQueue(t *testing.T) {
 	dir := t.TempDir()
 	q := NewQueue()
@@ -277,8 +279,8 @@ func TestWriteJournalSnapshotWritesStraightFromTheQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("200,000 queued prefixes: %d bytes in %v", fi.Size(), took)
-	if fi.Size() != 200_000*24 {
-		t.Errorf("journal size = %d bytes, want %d (24 bytes per row)", fi.Size(), 200_000*24)
+	if fi.Size() != 200_000*22 {
+		t.Errorf("journal size = %d bytes, want %d (22 bytes per row)", fi.Size(), 200_000*22)
 	}
 	if took > 10*time.Second {
 		t.Errorf("snapshot took %v, want far less (a copy or a per-row syscall would show here)", took)
@@ -300,7 +302,7 @@ func TestStartJournalCheckpointsWritesFirstSnapshotSynchronously(t *testing.T) {
 	r := StartJournalCheckpoints(q, NewJournalTracker(), o, NewStats(), path, time.Hour)
 	defer r.Stop()
 	data, err := os.ReadFile(path) // no waiting: it has to be there already
-	if err != nil || string(data) != "discovered\x1froot%2F\n" {
+	if err != nil || string(data) != "discovered\x1froot/\n" {
 		t.Errorf("journal right after Start = %q (err=%v), want the seed", data, err)
 	}
 }
@@ -325,23 +327,23 @@ func TestRunJournalCheckpointsTicksAndWritesFinalSnapshot(t *testing.T) {
 	q.Push("a/")
 	path, _, stop := startJournalLoop(t, dir, q, NewJournalTracker(), 10*time.Millisecond)
 	defer stop()
-	waitJournalContent(t, path, "discovered\x1fa%2F\n")
+	waitJournalContent(t, path, "discovered\x1fa/\n")
 
 	q.Push("b/")
-	waitJournalContent(t, path, "discovered\x1fb%2F\n")
+	waitJournalContent(t, path, "discovered\x1fb/\n")
 
 	failSync.Store(1)
 	q.Push("c/")
 	time.Sleep(50 * time.Millisecond) // several ticks fail
-	if data, _ := os.ReadFile(path); strings.Contains(string(data), "discovered\x1fc%2F\n") {
+	if data, _ := os.ReadFile(path); strings.Contains(string(data), "discovered\x1fc/\n") {
 		t.Errorf("a failed snapshot replaced the file: %q", data)
 	}
 	failSync.Store(0)
-	waitJournalContent(t, path, "discovered\x1fc%2F\n")
+	waitJournalContent(t, path, "discovered\x1fc/\n")
 
 	q.Push("d/")
 	stop()
-	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "discovered\x1fd%2F\n") {
+	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "discovered\x1fd/\n") {
 		t.Errorf("final snapshot = %q (err=%v), want it to contain d/", data, err)
 	}
 }
@@ -393,7 +395,7 @@ func TestJournalCheckpointsCountFailedSnapshots(t *testing.T) {
 
 	failSync.Store(0)
 	q.Push("b/")
-	waitJournalContent(t, path, "discovered\x1fb%2F\n") // so a snapshot has succeeded
+	waitJournalContent(t, path, "discovered\x1fb/\n") // so a snapshot has succeeded
 	failed := stats.Snapshot().JournalSnapshotFailed
 	r.Stop() // writes the last one, which succeeds too
 	if got := stats.Snapshot().JournalSnapshotFailed; got != failed {
@@ -473,7 +475,7 @@ func TestCheckpointOrderAndDurability(t *testing.T) {
 		jdata, _ := os.ReadFile(path)
 		fdata, ferr := os.ReadFile(filepath.Join(dir, "check_failed.txt"))
 		if strings.Contains(string(jdata), "cursor\x1fp\x1fT1") &&
-			ferr == nil && strings.Contains(string(fdata), "test-bkt\x1fobj%2Fk1") {
+			ferr == nil && strings.Contains(string(fdata), "test-bkt\x1fobj/k1") {
 			return
 		}
 		if time.Now().After(deadline) {

@@ -4,7 +4,6 @@ package main
 import (
 	"bytes"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -55,16 +54,18 @@ func TestBackupRelayRealS3(t *testing.T) {
 	dir := t.TempDir()
 	backupPath := filepath.Join(dir, "list.txt")
 	// Rows are written the way the tool writes its result files (which is
-	// what -backup-file reads): fields joined by \x1f, the key QueryEscape'd,
+	// what -backup-file reads): fields joined by \x1f, the key escaped
 	// and the object's ETag after the key — <md5> for a regular object, and
 	// for a multipart one <md5>-<partcnt>, followed by the part offsets. The
 	// ETags are the ones the seeded objects got, as if a check run had
 	// written the list. These keys have nothing to escape.
+	// reg-corrupt and the like are their own S3 form (letters and '-'), so
+	// the key field is the key.
 	reg := func(key, etag string) string {
-		return srcBkt + rowSep + url.QueryEscape(key) + rowSep + etag
+		return srcBkt + rowSep + key + rowSep + etag
 	}
 	mp := func(key, etag string, offsets ...int64) string {
-		fields := []string{srcBkt, url.QueryEscape(key), etag}
+		fields := []string{srcBkt, key, etag}
 		for _, off := range offsets {
 			fields = append(fields, strconv.FormatInt(off, 10))
 		}

@@ -86,7 +86,7 @@ func TestJournalResumeRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Page 1 starts at page 0's token and returned tok3: both are in its row.
-	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "listed\x1froot%2F\x1ftok2\x1ftok3\n") {
+	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "listed\x1froot/\x1ftok2\x1ftok3\n") {
 		t.Errorf("the listed row does not carry the page's end token: %q (err=%v)", data, err)
 	}
 	l2 := NewLister(NewQueue(), nil, NewStats(), &Config{IsCheck: true})
@@ -206,7 +206,7 @@ func TestJournalResumeSecondKillStillSkips(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(path)
-	if err != nil || !strings.Contains(string(data), "listed\x1froot%2F\x1froottok2\x1froottok3\n") {
+	if err != nil || !strings.Contains(string(data), "listed\x1froot/\x1froottok2\x1froottok3\n") {
 		t.Errorf("this round's snapshot lost the listed row: %q (err=%v)", data, err)
 	}
 	// The second kill, the second resume: the same page, from the new snapshot.

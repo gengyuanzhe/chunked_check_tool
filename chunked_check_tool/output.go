@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,11 +17,77 @@ import (
 // Separator (\x1f), migrated from '|'. S3 keys are allowed to contain '|'
 // and occasionally do; \x1f is a control character that essentially never
 // appears in a key. The second guarantee is the escape rule below: server
-// fields are QueryEscape'd on write, so '|', '\n', '\r' and \x1f itself
-// (%7C, %0A, %0D, %1F) can never reach the file raw — the line structure
-// cannot tear. Parse side (resume-list, file inputs, journal) splits on
-// \x1f and unescapes exactly once.
+// fields go through escapeServerField on write, so '|', '\n', '\r' and \x1f
+// itself (%7C, %0A, %0D, %1F) can never reach the file raw — the line
+// structure cannot tear. Parse side (resume-list, file inputs, journal)
+// splits on \x1f and unescapes exactly once.
 const rowSep = "\x1f"
+
+// escapeServerField is how a server field (key, prefix, token, ETag) is
+// written into every record file. It is the encoding S3 answers a LIST with
+// when the request asks for encoding-type=url — the bytes minio and AWS put
+// on the wire, measured on both servers on 2026-11-30 and read in minio's
+// source (s3URLEncode, cmd/api-utils.go, RELEASE.2025-09-06T17-38-46Z):
+//
+//   - A-Z a-z 0-9 and - _ . / * stay as they are
+//   - a space becomes +
+//   - every other byte becomes %XX with upper-case hex (a UTF-8 sequence
+//     byte by byte)
+//
+// So the name a result file holds for an object is the one the wire
+// carries for it — what `aws s3api list-objects --encoding-type url`
+// prints, and what this tool's own LIST (encoding_type_url=true) gets back
+// before it decodes it — and such files can be compared without decoding.
+// Until 2026-11-30 the tool wrote Go's url.QueryEscape instead, which
+// differs in three bytes: it escapes '/' and '*' and keeps
+// '~'. The reading side, url.QueryUnescape, decodes both forms and did not
+// change: result files and journals of either version load.
+//
+// A name with nothing to escape (most keys: letters, digits and - _ . /) is
+// returned as it is, without a copy.
+func escapeServerField(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' || serverFieldSpecial(s[i]) {
+			return escapeServerFieldSlow(s, i)
+		}
+	}
+	return s
+}
+
+// escapeServerFieldSlow escapes s whose first space or special byte is at
+// index first; the bytes before it are copied as they are.
+func escapeServerFieldSlow(s string, first int) string {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(3 * len(s)) // %XX: three bytes is the most one byte can become.
+	b.WriteString(s[:first])
+	for i := first; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == ' ':
+			b.WriteByte('+')
+		case serverFieldSpecial(c):
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&15])
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// serverFieldSpecial reports whether escapeServerField writes c as %XX: c is
+// neither a letter, a digit, one of - _ . / *, nor a space.
+func serverFieldSpecial(c byte) bool {
+	switch {
+	case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		return false
+	case c == '-', c == '_', c == '.', c == '/', c == '*', c == ' ':
+		return false
+	}
+	return true
+}
 
 // ownerLine is one row of a per-owner result file: the ownerID (drives the
 // per-owner output routing), the object key, its ETag, and — for
@@ -557,8 +622,9 @@ func (o *Output) WriteShortResponseWarning(prefix, token string, returned, maxKe
 // renderLineFmt writes bucket\x1f<escaped-key>\x1f<escaped-etag> — the
 // line shape of the per-owner result files (corrupted_objects, ok_objects,
 // mp) and of check_failed.txt / list_parse_failed.txt. key and etag are
-// server fields and are QueryEscape'd (the key may contain \x1f, |, \n; so
-// may an ETag the server garbled); bucket comes from the CLI and stays raw.
+// server fields and go through escapeServerField (the key may contain \x1f,
+// |, \n; so may an ETag the server garbled); bucket comes from the CLI and
+// stays raw.
 // Same separator and escape rule as the other record files (invariant 22)
 // and renderMultipartOffsets, so every row survives hostile keys.
 //
@@ -568,9 +634,9 @@ func (o *Output) WriteShortResponseWarning(prefix, token string, returned, maxKe
 func (o *Output) renderLineFmt(w io.Writer, bucket string, ol ownerLine) {
 	w.Write([]byte(bucket))
 	w.Write([]byte(rowSep))
-	w.Write([]byte(url.QueryEscape(ol.key)))
+	w.Write([]byte(escapeServerField(ol.key)))
 	w.Write([]byte(rowSep))
-	w.Write([]byte(url.QueryEscape(ol.etag)))
+	w.Write([]byte(escapeServerField(ol.etag)))
 }
 
 // renderMultipartOffsets writes
@@ -578,8 +644,9 @@ func (o *Output) renderLineFmt(w io.Writer, bucket string, ol ownerLine) {
 // input shape, so corrupted_mp.txt, ok_mp.txt and mp_check_failed.txt can be
 // fed straight back for re-check or backup. The part count is the one in the
 // ETag: a multipart object's ETag is <md5>-<N> with N its number of parts,
-// which is the number of offsets on the row. The key and the ETag are
-// QueryEscape'd (server fields); bucket and offsets are tool-safe and raw.
+// which is the number of offsets on the row. The key and the ETag go
+// through escapeServerField (server fields); bucket and offsets are
+// tool-safe and raw.
 // strconv.AppendInt into a per-call stack buffer keeps it allocation-free
 // apart from growth.
 //
@@ -594,9 +661,9 @@ func (o *Output) renderMultipartOffsets(w io.Writer, bucket string, ol ownerLine
 	sep := []byte(rowSep)
 	w.Write([]byte(bucket))
 	w.Write(sep)
-	w.Write([]byte(url.QueryEscape(ol.key)))
+	w.Write([]byte(escapeServerField(ol.key)))
 	w.Write(sep)
-	w.Write([]byte(url.QueryEscape(ol.etag)))
+	w.Write([]byte(escapeServerField(ol.etag)))
 	var buf [20]byte
 	for _, off := range ol.offsets {
 		w.Write(sep)
@@ -754,18 +821,19 @@ func orDash(s string) string {
 // `continuationToken`. Token is the cursor of the FAILED page (i.e. the `next`
 // returned by the previous successful page) — empty when the first page failed
 // or when the caller has no resumption cursor (legacy
-// callers). Line format `prefix\x1ftoken` with both fields QueryEscape'd;
+// callers). Line format `prefix\x1ftoken`, both fields escaped by
+// escapeServerField;
 // when token=="" the line is just the escaped prefix, when prefix=="" too
 // the line is empty (the -resume-list root-prefix entry). -resume-list
 // parses these lines and feeds (prefix, token) back into the BFS queue to
 // continue enumeration from the failed page.
 func (o *Output) WriteListFailed(prefix, continuationToken string) {
-	pfx := url.QueryEscape(prefix)
+	pfx := escapeServerField(prefix)
 	if continuationToken == "" {
 		o.listFailedCh <- pfx
 		return
 	}
-	o.listFailedCh <- pfx + rowSep + url.QueryEscape(continuationToken)
+	o.listFailedCh <- pfx + rowSep + escapeServerField(continuationToken)
 }
 func (o *Output) WriteListFailedLog(prefix string, statusCode int, s3Code, reqID string, err error) {
 	if o.listLogger == nil {
@@ -818,10 +886,11 @@ func (o *Output) WriteListParseFailedLog(key, ownerID string, size int64, etag s
 // parse_failed.txt (which is for malformed -check-file / -backup-file input
 // lines). Line format `bucket\x1fkey\x1f<etag>`, the same shape as
 // check_failed.txt: etag is the ETag exactly as the server returned it, the
-// one that did not parse. Both are server fields and are QueryEscape'd.
+// one that did not parse. Both are server fields and are escaped with
+// escapeServerField.
 func (o *Output) WriteListParseFailed(key, etag string) {
 	if o.listParseFailedEnabled {
-		o.listParseFailedCh <- o.bucket + rowSep + url.QueryEscape(key) + rowSep + url.QueryEscape(etag)
+		o.listParseFailedCh <- o.bucket + rowSep + escapeServerField(key) + rowSep + escapeServerField(etag)
 	}
 }
 
@@ -831,7 +900,7 @@ func (o *Output) WriteListParseFailed(key, etag string) {
 // not on the row: the retry HEADs the object for it.
 func (o *Output) WriteCheckFailed(key, etag string) {
 	if o.checkEnabled {
-		o.checkFailedCh <- o.bucket + rowSep + url.QueryEscape(key) + rowSep + url.QueryEscape(etag)
+		o.checkFailedCh <- o.bucket + rowSep + escapeServerField(key) + rowSep + escapeServerField(etag)
 	}
 }
 func (o *Output) WriteCheckFailedLog(key string, statusCode int, s3Code, reqID string, err error) {
@@ -854,7 +923,7 @@ func (o *Output) WriteCheckFailedLog(key string, statusCode int, s3Code, reqID s
 
 // WriteMpCheckFailed records a failed RangeGet on a multipart object's probe.
 // Line format `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1foff1...` (key and
-// ETag QueryEscape'd, offsets raw) — aligned with corrupted_mp.txt and
+// ETag escaped, offsets raw) — aligned with corrupted_mp.txt and
 // -backup-file multipart input, so the file can be fed straight back for
 // backup or re-check.
 func (o *Output) WriteMpCheckFailed(key, etag string, offsets []int64) {
@@ -864,9 +933,9 @@ func (o *Output) WriteMpCheckFailed(key, etag string, offsets []int64) {
 	var b []byte
 	b = append(b, o.bucket...)
 	b = append(b, rowSep...)
-	b = append(b, url.QueryEscape(key)...)
+	b = append(b, escapeServerField(key)...)
 	b = append(b, rowSep...)
-	b = append(b, url.QueryEscape(etag)...)
+	b = append(b, escapeServerField(etag)...)
 	for _, off := range offsets {
 		b = append(b, rowSep...)
 		b = strconv.AppendInt(b, off, 10)

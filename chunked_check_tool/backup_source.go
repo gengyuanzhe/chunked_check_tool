@@ -81,8 +81,10 @@ func splitObjectRow(line, expectedBucket string, lineNum int) (key, etag string,
 // no offsets) and list_parse_failed (the ETag that did not parse).
 //
 // Format (self-describing by field count; fields separated by \x1f, key and
-// ETag QueryEscape'd at the write boundary — plain values without special
-// characters are their own escape form, so handwritten rows keep working):
+// ETag url-decoded on read: the escapeServerField form the tool writes,
+// the url.QueryEscape form it wrote until 2026-11-30, and plain values
+// without special characters, which are their own escape form, so
+// handwritten rows keep working):
 //   - regular:   bkt\x1fkey\x1f<etag>
 //   - multipart: bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset0\x1foffset1\x1f...
 //

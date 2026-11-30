@@ -155,8 +155,8 @@ func TestCheckerHandleCheckFailedLogsStructured(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read check_failed.txt: %v", err)
 	}
-	if line := strings.TrimSpace(string(cfBytes)); line != "test-bkt\x1fpath%2Fobj\x1f0123456789abcdef0123456789abcdef" {
-		t.Errorf("check_failed.txt = %q, want %q", line, "test-bkt\x1fpath%2Fobj\x1f0123456789abcdef0123456789abcdef")
+	if line := strings.TrimSpace(string(cfBytes)); line != "test-bkt\x1fpath/obj\x1f0123456789abcdef0123456789abcdef" {
+		t.Errorf("check_failed.txt = %q, want %q", line, "test-bkt\x1fpath/obj\x1f0123456789abcdef0123456789abcdef")
 	}
 
 	// check_failed.log is slog text-handler output. req_id must appear

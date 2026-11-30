@@ -73,7 +73,7 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
 | `multipart_line.go` | `parseMultipartLine`：mixed 格式的多段行（`bkt\x1fkey\x1f<md5>-<partcnt>\x1foff...`）→ VerifyTask（带 `LineETag`）；`parseMixedLine` 的多段分支委托于此（规则：ETag 是 `<md5>-<partcnt>`、offset 个数等于 ETag 里的分段数、offset0=0、严格递增） |
 | `backup_source.go` | `parseMixedLine`：mixed 格式（`bkt\x1fkey\x1f<etag>` / `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff...`）→ BackupTask（-check-file 与 -backup-file 共用的解析器）；`splitObjectRow` 应用每种行共有的规则（桶名、key 非空、key 和 ETag 两个字段 `QueryUnescape`）并交出 ETag 之后的字段；普通行的 ETag 必须是 32 位小写 hex，多段行委托 `parseMultipartLine` |
 | `mpoffset.go` | offset-etag 检查的三个原语：`withMpOffsetListHeader`（per-call `s3.Options` mutator，经 Build middleware 给**单次** LIST 请求注入 `internal-list-mp-offset: true`；只被 `listPageOnce` 在 LIST 调用点传入——"仅 LIST"是结构保证，无请求形态嗅探。Build 在签名前运行，非 x-amz 名不参与 SigV4 签名）、`parseMultipartOffsetETag(etag, size)`（服务端 ETag 格式 `<md5>-<partcnt>-<off0>|<off1>|...`，**ETag 内部分隔符仍是 `|`**——这是服务端 wire 格式不能改；解析按 `strings.Split(parts[2], "|")`，规则对齐 parseMultipartLine；始终校验每个 offset ≤ Size，Size=0 是合法空对象）、`multipartETagWithoutOffsets`（把带 offsets 的 `<md5>-<partcnt>-<off0>|...` 变回 `<md5>-<partcnt>`；offset 模式下任务和结果行里的 ETag 用它，`resolveOffsets` 调用） |
-| `output.go` | channel + writer goroutine（per-owner 分目录 fan-out + 根目录全局），`FileInputMode` 门控（FileInputCheckFile 强制 mp 输出开启、开 mp.txt 漂移回落、恒开 ok_objects/ok_mp；mode=offset 开 list_parse_failed.txt/log），`bufio.Writer` 64KB，append 模式（OwnerID 为空 → `_unknown/`）。**行分隔与转义**：`const rowSep = "\x1f"`（ASCII Unit Separator，S3 key 可含 `|` 故弃用 pipe），server 字段（key/prefix/token/ETag）写入时 `url.QueryEscape`，bucket 来自 CLI 不转义，offsets 是纯数字不转义，owner 非空时为 `[a-z0-9]+`，不转义（`renderLineFmt` 原样写 bucket，key 和 ETag `QueryEscape`）。**每个对象行的第三个字段都是对象的 ETag**：普通对象是它的 MD5，多段对象是 `<md5>-<partcnt>`（分段数在 ETag 里，不再单独占一个字段）；多段行在 ETag 后面紧跟 offsets。`ListLogger()` 访问器返回 `list_failed.log` 的 slog 给 s3client wire 层用。`WriteShortResponseWarning` 写到 listLogger（非 debug_log 门控——生产信号不能被吞）。`FlushAndSync`：排空各输出 channel、刷盘、对每个已打开的结果文件 fsync，返回第一个错误（journal 快照用它，见不变量 20） |
+| `output.go` | channel + writer goroutine（per-owner 分目录 fan-out + 根目录全局），`FileInputMode` 门控（FileInputCheckFile 强制 mp 输出开启、开 mp.txt 漂移回落、恒开 ok_objects/ok_mp；mode=offset 开 list_parse_failed.txt/log），`bufio.Writer` 64KB，append 模式（OwnerID 为空 → `_unknown/`）。**行分隔与转义**：`const rowSep = "\x1f"`（ASCII Unit Separator，S3 key 可含 `|` 故弃用 pipe），server 字段（key/prefix/token/ETag）写入时过 `escapeServerField`（S3 `encoding-type=url` 的编码规则，见不变量 22），bucket 来自 CLI 不转义，offsets 是纯数字不转义，owner 非空时为 `[a-z0-9]+`，不转义（`renderLineFmt` 原样写 bucket，key 和 ETag `escapeServerField`）。**每个对象行的第三个字段都是对象的 ETag**：普通对象是它的 MD5，多段对象是 `<md5>-<partcnt>`（分段数在 ETag 里，不再单独占一个字段）；多段行在 ETag 后面紧跟 offsets。`ListLogger()` 访问器返回 `list_failed.log` 的 slog 给 s3client wire 层用。`WriteShortResponseWarning` 写到 listLogger（非 debug_log 门控——生产信号不能被吞）。`FlushAndSync`：排空各输出 channel、刷盘、对每个已打开的结果文件 fsync，返回第一个错误（journal 快照用它，见不变量 20） |
 | `queue.go` | 无界队列（slice + mutex + cond），阻塞 `Pop(onPop)`（回调在队列锁内、条目离开队列之后执行），`Close` 广播唤醒所有等待者；`Len` 读计数器、不拿锁（快照持锁写文件期间进度行不被卡住）；`snapshot` 在锁内把条目切片交给回调（快照用，回调不得改切片、不得留引用） |
 | `stats.go` | atomic.Int64 计数器 + `StatsSnapshot` + `PrintSummary`（按 `RunMode` 分模式输出指标集；写入 stdout，被 `mwOut` tee 进 run.log）；`listLatency *LatencyTracker`（窗口化 LIST 延迟，由 `AddListCall` 双写全局+窗口，`SetListLatencyWindow(cfg.LatencyWindowSec)` 配置窗口长度），快照字段 `ListLatencyAvgMs`/`ListLatencyMaxMs`（仅 progress 行使用，summary 仍用全局 `ListAvgLatencyMs`） |
 | `progress.go` | `ProgressPrinter`（按 `RunMode` 输出进度行字段集）+ `localCounter`（每 worker 本地 int，无 per-obj atomic）。默认分支打印 `latency_avg_ms`/`latency_max_ms`（窗口化，反映当前批次健康，全局 `list_avg_ms` 会被早期 spike 稀释） |
@@ -95,7 +95,7 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
   - `list_failed.txt` — S3 LIST 调用失败（节点故障/5xx/超时）。行格式 `prefix\x1ftoken`：token 是失败页的 continuationToken（V1=上一页最后 key，V2=服务端不透明 token），第一页失败时为单字段 `prefix`。**可自动补跑**：`-resume-list <list_failed.txt>` 读这些行，把 `(prefix, token)` seed 进 BFS 队列，`processPrefix` 从 token 续页。
   - `parse_failed.txt` — `-check-file`/`-backup-file`/`-resume-list` 输入解析失败（坏行/bkt 不匹配/whitespace-only 行/无效 `%XX` 转义）。写入整行原始内容。**不可自动补跑**，需人工修输入文件。
   - `list_parse_failed.txt` — **仅 mode=offset + S3 LIST**：multipart ETag 解析失败（服务端未实现 header / ETag 格式不符 / offset > Size）。根目录全局，行格式 `bucket\x1fkey\x1f<etag>`，ETag 是服务端返回的原样（就是没解析出来的那一个；行的写法同 `check_failed.txt`）。**喂回 `-check-file` 没有用**：行里没有 offsets，ETag 也不是普通对象的 ETag，读入时判成坏行、进 `parse_failed.txt`；要检查需人工补 part 边界（ETag 写成 `<md5>-<partcnt>`，后面跟上 offsets）。配套 `list_parse_failed.log`（根目录 slog，字段 `bucket/key/owner/size/etag_len/etag`，完整 ETag 无截断）。**与 mp.txt 的区别**：mp.txt 是 mode=0 主动关闭 / check-file 下没有可用 offsets 的未校验 multipart（HEAD 的 ETag 和行里不一样的多段对象也在这里：它的行里的 offsets 属于旧版本）；list_parse_failed 是 mode=offset 下 ETag 本应解析但失败的对象。
-  - **契约**：整个工具的行格式都基于 `\x1f`（ASCII Unit Separator）分隔（`bkt\x1fkey\x1f<etag>\x1foff...` / `prefix\x1ftoken`），server 字段（key/prefix/token/ETag）写入时 `url.QueryEscape`、读取时 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。bucket 字段来自 CLI 不转义，offsets 是纯数字不转义。**对象行只有一种写法**（2026-11-30 起，用户要求每行带 md5）：第三个字段永远是对象的 ETag——普通对象 `bkt\x1fkey\x1f<md5>`，多段对象 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1foff1\x1f...`。读入时检查它：普通行的 ETag 必须是 32 位小写 hex，多段行的 ETag 必须是 `<md5>-<partcnt>`，并且 offsets 的个数等于 partcnt。行尾没有 ETag 的对象行是旧版本写的，不读：进 `parse_failed.txt`。要处理旧文件，用改动之前的二进制（根 `AGENTS.md` §4）。**为什么弃用 pipe `|`**：S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。旧的 `invalid_keys.txt` 机制（拦截含 `|` 的 key）已整体移除——`\x1f`+转义让任何 key 都能往返，拦截成死代码。
+  - **契约**：整个工具的行格式都基于 `\x1f`（ASCII Unit Separator）分隔（`bkt\x1fkey\x1f<etag>\x1foff...` / `prefix\x1ftoken`），server 字段（key/prefix/token/ETag）写入时 `escapeServerField`（S3 `encoding-type=url` 的编码规则，见不变量 22）、读取时 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。bucket 字段来自 CLI 不转义，offsets 是纯数字不转义。**对象行只有一种写法**（2026-11-30 起，用户要求每行带 md5）：第三个字段永远是对象的 ETag——普通对象 `bkt\x1fkey\x1f<md5>`，多段对象 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1foff1\x1f...`。读入时检查它：普通行的 ETag 必须是 32 位小写 hex，多段行的 ETag 必须是 `<md5>-<partcnt>`，并且 offsets 的个数等于 partcnt。行尾没有 ETag 的对象行是旧版本写的，不读：进 `parse_failed.txt`。要处理旧文件，用改动之前的二进制（根 `AGENTS.md` §4）。**为什么弃用 pipe `|`**：S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。旧的 `invalid_keys.txt` 机制（拦截含 `|` 的 key）已整体移除——`\x1f`+转义让任何 key 都能往返，拦截成死代码。
   - **stats 字段**：`ParseFailed`（输入解析失败计数）、`ListParseFailed`（mode=offset ETag 解析失败计数）。summary 中 ModeListCheck 打 `list_parse_failed`，ModeCheckFile/ModeBackup 打 `parse_failed`。**无 `InvalidKeys`**——机制已移除，含 `|` 的 key 走正常路径。
 
 5. **checker goroutine 绝不退出**：任何错误写 `check_failed`（普通对象）/ `mp_check_failed`（多段分段）后继续。若 checker 退出，`objCh` 无人消费，list worker 永久阻塞。
@@ -133,7 +133,7 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
 
 20. **journal：kill -9 / 整机断电后的断点续跑**（`journal.go` 写、`journal_resume.go` 读，spec `docs/superpowers/specs/2026-11-28-overwrite-journal-snapshot-design.md`；思路讲解见 §8）：
   - **启用条件**：`文件输入=无`——全新扫描、`-resume-list` 恢复轮、`-resume-journal` 恢复轮都记账（`-resume-list` 轮同样长跑、同样会被 kill）。`journal.txt` 落输出目录根，每次快照**整体覆盖**上一份，不再追加；恢复后写新时间戳目录的新 journal（`output_dir_timestamp=false` 时续跑轮的 journal 路径和被杀轮是同一个文件，所以快照循环要等种子读完才启动，见下面顺序不变量 ⑤）。
-  - **文件是某一时刻的完整状态**：三种行（`\x1f` 分隔，server 字段——前缀和 token——`QueryEscape` 转义，字段规则不变；根前缀写成空字段）：`discovered\x1f<前缀>`（这个目录没做完，要从头列）/ `cursor\x1f<前缀>\x1f<token>`（这个目录没做完，要从 token 开始列）/ `listed\x1f<前缀>\x1f<起始 token>\x1f<结束 token>`（`<前缀>` 从起始 token 开始的那一页已经列过；结束 token 是这一页返回的下一页 token，为空表示这一页是最后一页）。每个目录**自己的那一行**（`discovered` 或 `cursor`）通常只出现一次（同一个目录一轮里被列两次时会同时有队列里的行和在途的行，见 §8.7）；`listed` 是引用同一个目录的附加行，每个「已经列过、而游标还没越过」的页一行——这一页的对象还没全部检查完，或者它前面还有一页没检查完；一个目录通常 0 到两三行。文件里先是队列里的目录（按队列顺序），然后是每个在途目录（已被 worker 取走、还没做完的目录；按前缀排序）自己的那一行，紧跟它的 `listed` 行。整个文件是同一时刻的状态，**没有「以最后一行为准」**。旧格式的 `done` 行解析报错（`unknown journal verb "done"`），不做兼容、不迁移（根 `AGENTS.md` §4）。
+  - **文件是某一时刻的完整状态**：三种行（`\x1f` 分隔，server 字段——前缀和 token——`escapeServerField` 转义（规则见不变量 22），字段规则不变；根前缀写成空字段）：`discovered\x1f<前缀>`（这个目录没做完，要从头列）/ `cursor\x1f<前缀>\x1f<token>`（这个目录没做完，要从 token 开始列）/ `listed\x1f<前缀>\x1f<起始 token>\x1f<结束 token>`（`<前缀>` 从起始 token 开始的那一页已经列过；结束 token 是这一页返回的下一页 token，为空表示这一页是最后一页）。每个目录**自己的那一行**（`discovered` 或 `cursor`）通常只出现一次（同一个目录一轮里被列两次时会同时有队列里的行和在途的行，见 §8.7）；`listed` 是引用同一个目录的附加行，每个「已经列过、而游标还没越过」的页一行——这一页的对象还没全部检查完，或者它前面还有一页没检查完；一个目录通常 0 到两三行。文件里先是队列里的目录（按队列顺序），然后是每个在途目录（已被 worker 取走、还没做完的目录；按前缀排序）自己的那一行，紧跟它的 `listed` 行。整个文件是同一时刻的状态，**没有「以最后一行为准」**。旧格式的 `done` 行解析报错（`unknown journal verb "done"`），不做兼容、不迁移（根 `AGENTS.md` §4）。
   - **"完成"的语义**（正确性核心，不变）：目录的某页"完成" = 该页**全部**对象的结果行已推入输出 channel——不是"列举过"、不是"发射过"。页的待终态计数在 `ListPage` 成功时按 `len(objs)` **整页一次性登记**（`RegisterPage`，只上报了一部分对象时该页永远不算完成 → 游标停在它前面）；`Terminal` 由 checker `Handle` 的 **defer** 上报（体 = 结果行已推 channel）；list-only 分类即终态；没有对象的页在登记那一刻就完成。一个目录"做完" = 翻页结束（`MarkPaginationDone`）且每一页都完成；做完的目录**立刻**从进度表删除，不等写盘（每份快照写的都是当前的全部状态，没有需要事后核销的东西）。LIST 失败的目录到不了 `MarkPaginationDone`，留在进度表里，每份快照都写它、续跑时会重列（它的补跑入口仍是 `list_failed.txt` + `-resume-list`）。
   - **顺序不变量**（违反任意一条 = 漏检、重复或死锁）：
     ① **页上的子目录先入队，再登记这一页**（`processPrefix` 的顺序：子目录入队 → `RegisterPage` → 推对象）。快照里只要写了「这一页已经列过」（`listed` 行），或者游标已越过这一页，它的子目录就必须已经在队列里，否则续跑跳过它们，整棵子树漏掉。没有对象的页在登记那一刻就完成，所以「推完对象再入队」也不够：中间被快照，文件会记下这一页已列过，而子目录两边都不在。
@@ -141,7 +141,7 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
     ③ **一次快照的顺序**（`writeJournalSnapshot`）：锁外打开 `journal.txt.tmp` → **锁队列** → 复制进度表（`Snapshot`）→ `Output.FlushAndSync`（排空输出 channel、刷盘、fsync 每个已打开的结果文件）→ 写行到临时文件 → fsync 临时文件 → 改名覆盖 `journal.txt` → **解锁** → 关闭临时文件 → fsync 目录。「先复制进度表、后刷结果文件」：`Terminal` 在结果行推入 channel 之后才计数，复制到的每个完成都有对应的结果行在这次 flush 之前入队，刷完就在盘上，之后写出的游标才可信；反过来（先刷后复制），flush 期间落地的完成会进复制而它的结果行可能没被刷到，文件会声称这一页完成，续跑跳过一个没检查的页（`TestWriteJournalSnapshotCopiesTheTrackerBeforeFlushing`）。「结果文件 fsync 之后才写文件、临时文件 fsync 之后才改名、改名是最后一步」：文件出现时它依赖的结果行都已在盘上；断电后 `journal.txt` 要么是完整的上一份、要么是完整的新一份，读的人永远看不到半份。目录 fsync 放在解锁之后：它只让改名在断电后也生效，失败只记日志（快照已经在位，丢的只是这次改名，退回上一份完整的）。
     ④ **`journalRun.Stop()`（同步等最后一份快照写完）必须在 `out.Close()` 之前**——`FlushAndSync` 要靠 writer goroutine 应答，Close 之后它们已退出，调用会永久阻塞（§9.1 N1）。
     ⑤ **快照循环和列举 worker 都在种子之后启动，第一份快照同步写**（`StartJournalCheckpoints` 先同步写一份再起循环，`run` 这才 `startListWorkers()`）。第一份同步写，种子当场落盘，不等第一个 tick。循环不能早于种子启动：它启动即写的那份空快照会在 `-resume-journal` 文件还没读完时把它覆盖掉（`output_dir_timestamp=false` 时两者是同一个文件）；种子出错时也不能启动，否则一份空快照盖掉那个读不了的文件。列举 worker 不能早启动：一个目录刚入队、它后面的 `listed` 行还没读到，worker 就把这一页的子目录又入了一遍；文件中途有坏行时，前面的目录已经在扫了。
-  - **checkpoint 时机**：三个——种子之后立刻一份（同步；见顺序不变量 ⑤），之后每 `journal_checkpoint_interval_sec` 秒一份（配置项，默认 3600；负数启动报错；间隔作为参数传给 `StartJournalCheckpoints`，没有包级变量：`run()` 取配置值，不经 `LoadConfig` 构造的 Config 里它是 0，回退到默认值，测试直接传入自己要的间隔），扫描结束后一份（`Stop()`，在 `out.Close()` 之前）。没有 LIST 失败时，扫描正常结束、队列和进度表都空了，最后的 `journal.txt` 是**空文件**，不留 `journal.txt.tmp`。每份快照在 run.log 记一行 `journal: snapshot <路径>: queued=N in_flight=M bytes=B took=T`。游标行按 `\x1f` 切分两个 `QueryEscape` 字段，V1 的 NextMarker 是真实 key 可能含 `|`/`\n`——转义让它们也能逐字节往返。
+  - **checkpoint 时机**：三个——种子之后立刻一份（同步；见顺序不变量 ⑤），之后每 `journal_checkpoint_interval_sec` 秒一份（配置项，默认 3600；负数启动报错；间隔作为参数传给 `StartJournalCheckpoints`，没有包级变量：`run()` 取配置值，不经 `LoadConfig` 构造的 Config 里它是 0，回退到默认值，测试直接传入自己要的间隔），扫描结束后一份（`Stop()`，在 `out.Close()` 之前）。没有 LIST 失败时，扫描正常结束、队列和进度表都空了，最后的 `journal.txt` 是**空文件**，不留 `journal.txt.tmp`。每份快照在 run.log 记一行 `journal: snapshot <路径>: queued=N in_flight=M bytes=B took=T`。游标行按 `\x1f` 切分两个转义后的字段，V1 的 NextMarker 是真实 key 可能含 `|`/`\n`——转义让它们也能逐字节往返。
   - **出错**：快照在改名之前出任何错（打开或写临时文件、fsync、结果文件 flush 或 fsync 失败——磁盘满等）→ 删掉临时文件、run.log 记一条错误、**上一份快照原样保留、扫描继续**（`snapshotNow`）；被杀后从上一份恢复。日志的尾注分两种：有上一份时是 `the previous snapshot is kept`；这一轮的第一份就失败时没有上一份，是 `no snapshot exists yet`。每失败一次，汇总里的 `journal_snapshot_failed` 加一（第一份和最后一份失败也算）。扫描不受影响、照常做完、退出码不变，别的数字都正常，所以这一行是 `run.log` 之外唯一的迹象：它不是 0 时，这一轮的 `journal.txt` 可能是旧的，也可能根本不存在（第一份就失败时），要去 `run.log` 里看 `journal: snapshot` 的错误行。错误以 `flush results: flush` 开头的要格外注意：那是结果文件刷盘失败，那个文件后面的行都写不进去了（§9 的 bufio 条目）。`journal.txt.tmp` 被杀时会留下半个，下一次快照打开时截断重写，不用清理。
   - **内存**：进度表只放「已取出、没做完」的目录（数量 ≈ 列举并发度 + LIST 失败的目录），游标越过的页簿记随手丢；`listedPages` 只放被杀时已列未完的页（通常几十条）。两者都不随桶的规模、也不随这一轮做过多少目录增长。队列本身的内存不在其内（spec §7 实测外推：1 亿目录约 3.2 GB，和 journal 无关；把队列放到盘上是预留的优化，这次没做，见 §9.1）。
   - **恢复**（`seedFromJournal`，逐行读、不建全量表）：`discovered` 行 → `Seed`（从头列）；`cursor` 行 → `SeedWithToken`；`listed` 行 → `Lister.AddListedPage`（「前缀、起始 token、结束 token」三元组进小表）。**任何读错误**——打不开、读出错（例如单行超过 1 MiB）、最后一行没有换行（残行：快照只经改名产生，被杀不可能留半行，遇到就是文件被截断过，而缺的尾巴正是排在最后的在途目录）、坏行（含旧 `done` 行）、一个目录行都没有（空文件、或只有 `listed` 行）——都**什么都不扫**：没有列举 worker、没有快照循环，run.log 记一条 `journal: not started because seeding failed`，汇总照常打印，退出码 1，这一轮**不写快照**，原来的文件保持不动（`output_dir_timestamp=false` 时它正是本该被覆盖的那个文件，不能拿空快照盖掉报错所指的文件）。**重列时子目录什么时候跳过**：重列到小表里有的页——同一个前缀、从同一个起始 token 请求、并且这一页返回的下一页 token 也和记的一样——页上的子目录不再入队（它们是同一份快照里的行，种子阶段已经入队）；**两头都比**的原因：被杀那一轮只列到它当时的结束位置，续跑时同一页的边界若往后挪了（`max_keys` 调大、两轮之间桶里有删除、分页 bug 时有时无），页的尾巴上是它从没列过的内容，那里的子目录既不在队列也不在进度表，只按起始 token 认页会把它们一起跳过、整棵漏掉。对不上的页子目录照常入队，最多重复，不会漏；页上的对象照常重新检查（结果文件里出现两次）。**续跑轮自己的第一份快照**是在它的进度表还空着时写的，所以没有 `listed` 行：在它和「重列那些页」之间再被杀，下一次续跑会把那些子目录再入队一次——重复，不是漏。**同一个目录在一轮里可能被列两次**（服务端分页 bug 让同一个子目录在下一页再出现；或续跑时页的边界对不上，子目录被再次入队，而其中有的目录自己已经有了一行）。工具不去重（那要记住所有入过队的目录）；为了保证这样也不漏，进度表给每一页记下**它自己的起始 token**（`RegisterPage` 的参数，不是上一页的结束 token），两次列举的页各记各的，快照里的游标和 `listed` 行不会把两次列举混在一起（`TestTrackerKeepsTwoListingsOfOnePrefixApart`）。**对服务端的要求**：跳过要成立，同一个页边界必须返回逐字节相同的 token——V1 的 marker 是真实 key，天然成立；V2 的不透明 token 取决于服务端，不成立时也只是重复、不会漏。续跑不检查 `max_keys`/`list_api_version` 是否和上一轮相同，只写进文档：要重复最少，就用和被杀那一轮相同的值。**与 `-prefix` 互斥**（journal 即 scope）。
@@ -149,13 +149,13 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
 
 21. **中转 PUT 的 UNSIGNED-PAYLOAD**（`PutObjectStream`/`UploadPart`，`withUnsignedPayload`）：aws SDK v2 **无法**在纯 HTTP 上签名不可 seek 的流——payload-hash middleware 需要读完回卷，aws-chunked trailer 逃逸仅在 TLS 下启用，裸跑必报 "request stream is not seekable"。因此中转 PUT 一律换 `x-amz-content-sha256: UNSIGNED-PAYLOAD`（裸 body 直发、无分帧、无缓冲）。这同时是**特性**：中转的字节保真由 ETag 终验端到端把关，不依赖传输层签名；且 wire 上永远不出现 aws-chunked 帧形态（对落盘了分帧的那台故障服务器而言，任何新上传都不可能再产生同类损坏）。**不要**移除该选项"恢复签名"——会回到不可 seek 报错。seekable 源（`PutObjectLocal` 的文件、测试里的 `bytes.Reader`）走默认 full-payload-hash 裸发。伪服务器解码 PUT body 必须按 `Content-Encoding: aws-chunked` 条件分支（`decodePutBody`），无条件解码会把裸 body 解成空串。
 
-22. **wire 层双重边界编码**（`s3client.go` `wireDecoder` + `output.go` `rowSep`）：server 字段（key/prefix/marker）跨两个边界，每个边界都做一次 `url.QueryEscape`/`QueryUnescape`，且**仅做一次**：
+22. **wire 层双重边界编码**（`s3client.go` `wireDecoder` + `output.go` `rowSep`/`escapeServerField`）：server 字段（key/prefix/marker）跨两个边界，每个边界各做一次解码或编码，且**仅做一次**：
   - **边界 A（wire 出口）**：`encoding_type_url=true` 时 LIST 请求带 `EncodingType=url`，wire 上 server 字段 URL 编码（保护 XML 反序列化免受 `\x1f` 等 XML 1.0 非法控制字符撕裂）。SDK 不解码，出口由 `wireDecoder.decode(raw)` 统一 `QueryUnescape`——`ListPage` 对 `Contents.Key`、`CommonPrefixes.Prefix`、V1 `NextMarker`/Contents-key-fallback 都调 `decode`；**V2 `NextContinuationToken` 不解码**——它是 opaque base64，可能含字面 `+`（probe-verified minio 语义），`QueryUnescape` 会把 `+` 变空格撕裂 token。wire decode 失败（stray `%XX`——server bug）保留原值 best-effort，`listLogger.Warn` 一次/页（非 debug_log 门控——生产信号不能被吞）。
-  - **边界 B（文件写入）**：`output.go` 的 `WriteListFailed`/`WriteCheckFailed`/`WriteMpCheckFailed`/`WriteListParseFailed`/`renderMultipartOffsets`/`renderLineFmt` 对 server 字段（key/prefix/token/ETag）`url.QueryEscape`，读取侧（`resume_list.go`/`backup_source.go`/`multipart_line.go`/`journal.go`）在 `\x1f` 分割后对每段 `QueryUnescape`。bucket 字段来自 CLI、不转义；offsets 是纯数字不转义；owner 非空时为 `[a-z0-9]+`（server 约定），`QueryEscape` 对它是 no-op，作目录名时走 `ownerDirName` 过滤（空/`.`/`..` 精确匹配或含 `/`/`\` → `_unknown`）是防越狱防御，不是编码。
-  - **ETag 也是 server 字段**（2026-11-30）：每个对象行的第三个字段是对象的 ETag，写入时同样 `QueryEscape`、读取时同样 `QueryUnescape`。正常的 ETag（32 位 hex、`-`、数字）转义前后一样；服务端返回含 `|`、`\x1f` 的 ETag 时（`list_parse_failed.txt` 会原样记下它），转义保证行结构不散。
+  - **边界 B（文件写入）**：server 字段（key/prefix/token/ETag）写进任何记录文件时都过 `output.go` 的 `escapeServerField`（2026-11-30 起）。**它就是 S3 `encoding-type=url` 的编码规则**：字母、数字和 `- _ . / *` 原样，空格写成 `+`，其余每个字节写成大写的 `%XX`（非 ASCII 按 UTF-8 逐字节）。例子：`dir one/two three.txt` 写成 `dir+one/two+three.txt`。规则的来源有两个，互相印证：2026-11-30 在 AWS（ap-northeast-2）和本地 minio 上实测，17 个名字（含空格、`/`、`+`、`%`、`~`、`*`、`&`）两边给出的编码逐个相同；minio 的源码（`cmd/api-utils.go` 的 `s3URLEncode`，RELEASE.2025-09-06T17-38-46Z）对全部 256 个字节规定了同一条规则。**为什么要跟服务端一致**：结果文件里对象的名字，就是 wire 上（LIST 带 `encoding-type=url` 时）服务端给出的名字：`aws s3api list-objects --encoding-type url` 打印出来的、本工具自己开着 `encoding_type_url` 的 LIST 收到后还没解码的，都是它，逐字节相同，拿编码后的名字直接对比的工具（比如和 `aws s3api` 的输出按字符串对账）能对上；解码后再用的工具本来就两种写法都读得回，不受影响。**和旧写法的差别只有 3 个字节**：2026-11-30 之前用的是 Go 的 `url.QueryEscape`，它把 `/` 写成 `%2F`、`*` 写成 `%2A`、`~` 原样保留。读入侧（`resume_list.go`/`backup_source.go`/`multipart_line.go`/`journal.go`，在 `\x1f` 分割后对每段 `url.QueryUnescape`）没有改，两种写法它都解得开，所以旧的结果文件和 journal 照常读得回。调用点：`output.go` 的 `WriteListFailed`/`WriteCheckFailed`/`WriteMpCheckFailed`/`WriteListParseFailed`/`renderMultipartOffsets`/`renderLineFmt`，`journal.go` 的 `formatJournalEvent`。bucket 字段来自 CLI、不转义；offsets 是纯数字不转义；owner 非空时为 `[a-z0-9]+`（server 约定），不写进行里，只作目录名，走 `ownerDirName` 过滤（空/`.`/`..` 精确匹配或含 `/`/`\` → `_unknown`）——那是防越狱防御，不是编码。回归钉：`TestEscapeServerFieldIsTheS3Encoding`（全部 256 个字节，加两个服务端列出来的原始应答）、`TestEscapeServerFieldDiffersFromQueryEscapeInThreeBytes`、`TestEscapeServerFieldReadsBack`、`TestEscapeServerFieldPlainNameAllocatesNothing`（名字里没有要转义的字符时原样返回、不分配）、`TestReadersAcceptBothEscapings`；真实端点上的整条链路是 `TestRowsFeedBackRealS3`（§7.2）。
+  - **ETag 也是 server 字段**（2026-11-30）：每个对象行的第三个字段是对象的 ETag，写入时同样过 `escapeServerField`、读取时同样 `QueryUnescape`。正常的 ETag（32 位 hex、`-`、数字）转义前后一样；服务端返回含 `|`、`\x1f` 的 ETag 时（`list_parse_failed.txt` 会原样记下它），转义保证行结构不散。
   - **行分隔符 `rowSep = "\x1f"`**（ASCII Unit Separator）：S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。`\x1f` 是 ASCII 控制字符，不可能出现在 S3 key 里。
   - **`invalid_keys.txt` 已整体移除**：`\x1f`+转义让任何 key 都能往返，旧"拦截含 `|` 的 key 到 invalid_keys"成死代码。`InvalidKeys` stats 字段、`invalidKeysCh`、`WriteInvalidKey`、`strings.Contains(o.Key, "|")` 短路检查全部删除。
-  - **单版本策略**：旧格式（`|` 分隔、未转义）的文件不可读，行尾没有 ETag 的对象行（2026-11-30 之前写的）也不可读——记录文件只用最新版本，不做旧格式兼容。例外：`-resume-list` 手写纯 prefix 行仍是活功能（空 token 时单字段 prefix 是合法条目）。
+  - **单版本策略**：旧格式（`|` 分隔、未转义）的文件不可读，行尾没有 ETag 的对象行（2026-11-30 之前写的）也不可读——记录文件只用最新版本，不做旧格式兼容。例外：`-resume-list` 手写纯 prefix 行仍是活功能（空 token 时单字段 prefix 是合法条目）。转义写法新旧两种都读得回：2026-11-30 之前的 `url.QueryEscape` 写法和现在的 `escapeServerField` 写法，`QueryUnescape` 都解得开；读入侧没有为旧写法加任何代码。
   - **probe-verified minio 语义**（RELEASE.2025-09-06T17-38-46Z）：V1 `NextMarker` 出口编码、V2 `NextContinuationToken` 不透明 base64 不解码、`url.QueryUnescape` 对字面 `+` 的处理（wire 上 `+` 恒为空格，字面 `+` key 在 wire 上已转义为 `%2B`，无歧义）。
 
 23. **short-response quirk 检测**（`lister.go` `checkShortResponse`）：S3 LIST 返回 `IsTruncated=true` 但 `entries < max_keys` 是矛盾信号——服务端分页错误。`checkShortResponse(out, prefix, token, entries, truncated, maxKeys)` 在列举器的每个 LIST 页调用：`maxKeys <= 0`（无 LoadConfig 的直接 Config）禁用检测；`!truncated` 直接返回（非末页无需检查）；`entries >= maxKeys` 直接返回（正常情况）；否则 `out.WriteShortResponseWarning(prefix, token, returned, maxKeys)` 写到 `listLogger`（非 debug_log 门控）——生产信号不能被吞。`max_keys` 不配时默认 1000（`LoadConfig` 填入）；为 0 的只有不经 `LoadConfig` 直接构造的 Config。
@@ -239,21 +239,21 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
 | `backup_failed.txt` | 备份失败的原始输入行（可自喂重试） | `-backup-file`：HEAD 失败（stage=head）/中转失败（stage=upload）/ETag 终验失败（stage=etag，坏副本保留） |
 | `backup_failed.log` | 备份失败结构化错误（stage/head→upload→etag） | 同上 |
 | `mismatch.txt` | HEAD 的 ETag 和行里不一样的原始行（对象在写这一行之后被改写过） | `-backup-file`：HEAD 的 ETag ≠ 行里的 ETag，类型不同只是其中一种；不中转；可直喂 `-check-file` 重查当前状态 |
-| `journal.txt` | 扫描进度快照：`discovered\x1f<prefix>` / `cursor\x1f<prefix>\x1f<token>` / `listed\x1f<prefix>\x1f<起始 token>\x1f<结束 token>`（覆盖式：每 `journal_checkpoint_interval_sec` 秒（默认 3600）把所有未完成的目录整体重写一遍——先是队列里的目录，再是每个在途目录自己的那一行和它的 `listed` 行；每个目录自己的那一行通常只出现一次（例外见 §8.7），`listed` 是附加行；server 字段 `QueryEscape` 转义；没有 LIST 失败时，扫描正常结束留下的也是空文件） | 非文件输入的运行（含 -resume-list/-resume-journal 恢复轮）；恢复 = `-resume-journal` 直喂（逐行读，不建全量表）；详见不变量 20 |
+| `journal.txt` | 扫描进度快照：`discovered\x1f<prefix>` / `cursor\x1f<prefix>\x1f<token>` / `listed\x1f<prefix>\x1f<起始 token>\x1f<结束 token>`（覆盖式：每 `journal_checkpoint_interval_sec` 秒（默认 3600）把所有未完成的目录整体重写一遍——先是队列里的目录，再是每个在途目录自己的那一行和它的 `listed` 行；每个目录自己的那一行通常只出现一次（例外见 §8.7），`listed` 是附加行；server 字段 `escapeServerField` 转义；没有 LIST 失败时，扫描正常结束留下的也是空文件） | 非文件输入的运行（含 -resume-list/-resume-journal 恢复轮）；恢复 = `-resume-journal` 直喂（逐行读，不建全量表）；详见不变量 20 |
 | `journal.txt.tmp` | 正在写的快照：写完、fsync 之后改名覆盖 `journal.txt`；只在写快照的时候存在 | 写快照时被 kill 会留下半个，不影响续跑（续跑只读 `journal.txt`），下一次快照打开时截断重写 |
 
 `is_check=false` 时不校验普通对象，不写任何对象文件，不创建 owner 目录，仅写 `list_failed.*`。`is_check=true && multipart_check_mode=0`（非文件检查模式）时 `corrupted_mp.txt` / `ok_mp.txt` / `mp_check_failed.*` 不创建。文件输入模式的 owner 恒为空 → 结果全落 `_unknown/`。
 
 ### 结果文件行格式
 
-所有结果/处理文件统一用 `\x1f` 分隔、server 字段（key/prefix/token/ETag）`url.QueryEscape` 转义（见不变量 22）。**每个对象行的第三个字段都是对象的 ETag**：普通对象是它的 MD5，多段对象是 `<md5>-<partcnt>`。per-owner 结果文件行格式 `bucket\x1f<escaped-key>\x1f<escaped-etag>`（bucket 来自 CLI 不转义）：`corrupted_objects.txt`、`ok_objects.txt` 的 ETag 是 `<md5>`；`mp.txt` 的是 `<md5>-<partcnt>`，没有 offsets；`corrupted_mp.txt`、`ok_mp.txt` 在 ETag 后面带真实 offsets（`bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1f...`）。处理文件（`list_failed`/`parse_failed`/`check_failed`/`mp_check_failed` 的 .txt 与 .log）按各自补跑链路需要的 `\x1f` 分隔格式写入：
+所有结果/处理文件统一用 `\x1f` 分隔、server 字段（key/prefix/token/ETag）`escapeServerField` 转义（S3 `encoding-type=url` 的编码规则：`/`、`*` 原样，空格 `+`，其余 `%XX`；见不变量 22）。**每个对象行的第三个字段都是对象的 ETag**：普通对象是它的 MD5，多段对象是 `<md5>-<partcnt>`。per-owner 结果文件行格式 `bucket\x1f<escaped-key>\x1f<escaped-etag>`（bucket 来自 CLI 不转义）：`corrupted_objects.txt`、`ok_objects.txt` 的 ETag 是 `<md5>`；`mp.txt` 的是 `<md5>-<partcnt>`，没有 offsets；`corrupted_mp.txt`、`ok_mp.txt` 在 ETag 后面带真实 offsets（`bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1f...`）。处理文件（`list_failed`/`parse_failed`/`check_failed`/`mp_check_failed` 的 .txt 与 .log）按各自补跑链路需要的 `\x1f` 分隔格式写入：
 - `list_failed.txt` = `prefix\x1ftoken`（token 为空时单字段 prefix）— `-resume-list` 解析此格式
 - `parse_failed.txt` = 原始输入行（整行，不切分）
 - `check_failed.txt` = `bkt\x1fkey\x1f<md5>` — 普通对象行的写法，可直喂 `-check-file`/`-backup-file`
 - `mp_check_failed.txt` = `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1f...` — 多段对象行的写法，可直喂 `-backup-file`/`-check-file`
 - `list_parse_failed.txt` = `bkt\x1fkey\x1f<服务端返回的原始 ETag>` — 行的写法同 check_failed.txt；没有 offsets，读不回来（见不变量 4a）
 - `.log` 文件用 slog text handler，结构化字段（req_id/bucket/key/http_code/s3_code/err）
-- `journal.txt` = `discovered\x1f<prefix>` / `cursor\x1f<prefix>\x1f<token>` / `listed\x1f<prefix>\x1f<起始 token>\x1f<结束 token>`（结束 token 为空 = 最后一页）— server 字段（prefix/token）`QueryEscape`；根前缀是空字段（`discovered\x1f`、`cursor\x1f\x1f<token>`、`listed\x1f\x1f<起始 token>\x1f<结束 token>`）
+- `journal.txt` = `discovered\x1f<prefix>` / `cursor\x1f<prefix>\x1f<token>` / `listed\x1f<prefix>\x1f<起始 token>\x1f<结束 token>`（结束 token 为空 = 最后一页）— server 字段（prefix/token）`escapeServerField`；根前缀是空字段（`discovered\x1f`、`cursor\x1f\x1f<token>`、`listed\x1f\x1f<起始 token>\x1f<结束 token>`）
 
 ### 启动输出 / run.log
 
@@ -344,9 +344,9 @@ go build -o /tmp/chunked_check_tool .
 | 输出 | 内容 |
 |---|---|
 | `out/run.log`（=== summary === 段） | `list_all: 8 (list_obj: 6 list_mp: 2)` `ok_obj: 5 corrupt_obj: 1 ok_mp: 0 corrupt_mp: 0 list_failed: 0 list_parse_failed: 0 check_failed: 0 mp_check_failed: 0` |
-| `out/<ownerID>/corrupted_objects.txt` | `testbucket\x1fcorrupted%2Fcorrupted.bin\x1f<ETAG corrupted/corrupted.bin>` |
-| `out/<ownerID>/ok_objects.txt` | 5 行 `testbucket\x1fdata%2F2026%2F01%2Ffile_0N.bin\x1f<ETAG data/2026/01/file_0N.bin>` |
-| `out/<ownerID>/mp.txt` | 2 行：`testbucket\x1fmp%2Fclean.bin\x1f<ETAG mp/clean.bin>`、`testbucket\x1fmp%2Fcorrupt.bin\x1f<ETAG mp/corrupt.bin>` |
+| `out/<ownerID>/corrupted_objects.txt` | `testbucket\x1fcorrupted/corrupted.bin\x1f<ETAG corrupted/corrupted.bin>` |
+| `out/<ownerID>/ok_objects.txt` | 5 行 `testbucket\x1fdata/2026/01/file_0N.bin\x1f<ETAG data/2026/01/file_0N.bin>` |
+| `out/<ownerID>/mp.txt` | 2 行：`testbucket\x1fmp/clean.bin\x1f<ETAG mp/clean.bin>`、`testbucket\x1fmp/corrupt.bin\x1f<ETAG mp/corrupt.bin>` |
 | `out/{list_failed,check_failed,mp_check_failed}.txt` | 空 |
 | `out/run.log` | 含配置快照（ak/sk `***`）+ 进度行 + summary |
 
@@ -361,8 +361,8 @@ printf 'testbucket\x1fmp/clean.bin\x1f2\x1f0\x1f5242880\ntestbucket\x1fmp/corrup
 
 | 文件 | 内容 |
 |---|---|
-| `out/_unknown/corrupted_mp.txt` | `testbucket\x1fmp%2Fcorrupt.bin\x1f2\x1f0\x1f5242880` |
-| `out/_unknown/ok_mp.txt` | `testbucket\x1fmp%2Fclean.bin\x1f2\x1f0\x1f5242880` |
+| `out/_unknown/corrupted_mp.txt` | `testbucket\x1fmp/corrupt.bin\x1f2\x1f0\x1f5242880` |
+| `out/_unknown/ok_mp.txt` | `testbucket\x1fmp/clean.bin\x1f2\x1f0\x1f5242880` |
 
 **multipart_check_mode=1 负向验证**（本地 minio 不识别 `internal-list-mp-offset`，正好验证回落路径）：cfg 改 `multipart_check_mode: 1` 重跑主扫描——minio 返回普通 `<md5>-<N>` ETag → 解析失败 → 两个多段对象都落 `out/list_parse_failed.txt`（根目录），summary `list_parse_failed: 2`；不创建 `mp.txt`、`corrupted_mp.txt`、`ok_mp.txt`。header 实际已发出（`TestMpOffsetHeaderListOnly` 单测覆盖）。**正向路径**（offset 检查全链路）需服务端实现该 header 后在真实集群验证：corrupted_mp.txt 行 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1f...` 可直喂 `-backup-file`。
 
@@ -482,10 +482,10 @@ EOF
 
 | 文件 | 内容 |
 |---|---|
-| `corrupted_objects.txt` | `testbucket\x1fcorrupted%2Fcorrupted.bin\x1f<ETAG corrupted/corrupted.bin>` |
-| `corrupted_mp.txt` | `testbucket\x1fmp%2Fcorrupt.bin\x1f<ETAG mp/corrupt.bin>\x1f0\x1f5242880`（ETag，再是 offsets，可直喂 -backup-file） |
-| `ok_mp.txt` / `ok_objects.txt` | `testbucket\x1fmp%2Fclean.bin\x1f<ETAG mp/clean.bin>\x1f0\x1f5242880` / `testbucket\x1fdata%2F2026%2F01%2Ffile_01.bin\x1f<ETAG data/2026/01/file_01.bin>` |
-| `mp.txt` | `testbucket\x1fmp%2Fclean.bin\x1f<ETAG mp/clean.bin>`（漂移行：行是普通行、HEAD 是多段 → 没有 offsets，不认干净） |
+| `corrupted_objects.txt` | `testbucket\x1fcorrupted/corrupted.bin\x1f<ETAG corrupted/corrupted.bin>` |
+| `corrupted_mp.txt` | `testbucket\x1fmp/corrupt.bin\x1f<ETAG mp/corrupt.bin>\x1f0\x1f5242880`（ETag，再是 offsets，可直喂 -backup-file） |
+| `ok_mp.txt` / `ok_objects.txt` | `testbucket\x1fmp/clean.bin\x1f<ETAG mp/clean.bin>\x1f0\x1f5242880` / `testbucket\x1fdata/2026/01/file_01.bin\x1f<ETAG data/2026/01/file_01.bin>` |
+| `mp.txt` | `testbucket\x1fmp/clean.bin\x1f<ETAG mp/clean.bin>`（漂移行：行是普通行、HEAD 是多段 → 没有 offsets，不认干净） |
 | `check_failed.txt` | `testbucket\x1fno-such-key\x1f<ETAG corrupted/corrupted.bin>`（普通行 HEAD 404，按行的类型分流） |
 | `parse_failed.txt` | `testbucket\x1fbad\x1f<ETAG data/2026/01/file_01.bin>-1\x1f100` |
 
@@ -521,7 +521,7 @@ S3_ENDPOINT=127.0.0.1:9100 S3_AK=minioadmin S3_SK=minioadmin123 \
 
 桶名默认 `verify-src`、`verify-dst`（不存在时测试自己建），可以用 `S3_BUCKET`、`S3_BACKUP_BUCKET` 换。
 
-`TestRowsFeedBackRealS3`（`real_s3_test.go`）在同一个端点上跑整条链路，不手写任何行：扫描写出带对象 ETag 的结果行，这些行（多段的补上 offsets）喂给 `-check-file`，两步写出的损坏对象行再喂给 `-backup-file`，核对每个备份的 ETag。上一步写的行读不回来，它就失败。另有两行是给「被改写过」的对象的（行里的 ETag 不是对象现在的）：`-check-file` 按对象现在的样子检查，`-backup-file` 不中转、行进 `mismatch.txt`。桶名默认 `rows-src`、`rows-dst`（`S3_ROWS_BUCKET`、`S3_ROWS_BACKUP_BUCKET` 可换）。两个测试一起跑：把上面命令里的 `-run TestBackupRelayRealS3` 换成 `-run RealS3`。改了行格式、读入规则或中转逻辑之后跑一次。2026-11-30 发现它是坏的：行格式 11-24 从 `|` 改成 `\x1f`（`bf90354`）时它的输入清单没跟着改，6 行全部进 `parse_failed.txt`；因为没人单独跑它，一直没被发现。已修（输入行和期望行都改成用 `rowSep` 和 `QueryEscape` 拼），并在本地 minio 上跑通。
+`TestRowsFeedBackRealS3`（`real_s3_test.go`）在同一个端点上跑整条链路，不手写任何行：扫描写出带对象 ETag 的结果行，这些行（多段的补上 offsets）喂给 `-check-file`，两步写出的损坏对象行再喂给 `-backup-file`，核对每个备份的 ETag。上一步写的行读不回来，它就失败。另有两行是给「被改写过」的对象的（行里的 ETag 不是对象现在的）：`-check-file` 按对象现在的样子检查，`-backup-file` 不中转、行进 `mismatch.txt`。桶名默认 `rows-src`、`rows-dst`（`S3_ROWS_BUCKET`、`S3_ROWS_BACKUP_BUCKET` 可换）。两个测试一起跑：把上面命令里的 `-run TestBackupRelayRealS3` 换成 `-run RealS3`。改了行格式、读入规则或中转逻辑之后跑一次。2026-11-30 发现它是坏的：行格式 11-24 从 `|` 改成 `\x1f`（`bf90354`）时它的输入清单没跟着改，6 行全部进 `parse_failed.txt`；因为没人单独跑它，一直没被发现。已修（输入行和期望行都改成用 `rowSep` 和 `QueryEscape` 拼），并在本地 minio 上跑通。同一天稍晚，结果文件的转义改成服务端的规则（不变量 22）之后，它又多核对三件事：期望行里的 key 不再由测试自己转义，而是取端点自己带着 `encoding-type=url` 列出来的名字（`wireKeys`），所以在真实端点上它核对的是「工具写进文件的名字 = 服务端列出来的名字」；一个名字含空格和 `/ * ~ + %` 的对象走完扫描、`-check-file`、`-backup-file` 三步；开着 `encoding_type_url` 再扫描一遍，写出的行和不开时逐个相同。
 
 ### 7.3 LIST 失败后的 -resume-list 闭环
 
@@ -629,7 +629,8 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 **依据的代码事实**
 
 - `backup_ok.txt` 的行在 ETag 终验通过后才写，是"真完成集合"的子集——周期 Flush（≤3s）内丢的行只会让对象多备一次（幂等覆盖），不会漏备。`ok_*` / `corrupted_*` 的行同理，探测出结果后才写。
-- 结果行的 key 和输入行的 key 都是 `url.QueryEscape` 后的形态，逐字节相同。工具生成的文件天然满足；手写的行要保证转义形式一致。
+- 结果行的 key 和输入行的 key 都是 `escapeServerField` 后的形态，逐字节相同。工具生成的文件天然满足；手写的行要保证转义形式一致。
+- **升级前后的文件混在一起**：2026-11-30 之前的二进制把 `/` 写成 `%2F`、`*` 写成 `%2A`、`~` 原样保留，现在的写法正好相反（不变量 22）。拿旧一轮的结果文件和新二进制写的输入做差集（或者反过来）时，名字里含这三个字符的对象对不上，会被当成没做完，留在重跑输入里——结果是多重跑一遍，不会漏。§7.5 的完备性并集是先解码再比，不受影响。
 - 关联（join）输出的行总是把关联字段放在最前，所以第 3 步要把前两个字段换回来。这一步只处理留在重跑输入里的行。
 
 **注意事项**
@@ -684,7 +685,7 @@ ls $RESUME_DIR/journal.txt.tmp        # 期望不存在
 # 完备性并集。结果文件末行没有换行符 = 被 kill 时写了一半，去掉这一行；文件不存在则不输出
 # （某一轮没有这种结果文件时不能报错，也不能重复读上一轮的——所以不用 /tmp 里的中间文件）。
 # 周期 flush ≤3s 的尾部损失是设计内行为；该对象由恢复轮重列补回
-# <ownerID> 见 7.1（LIST 响应里的 Owner.ID，为空时是 _unknown）。结果行的第 2 个字段是 `QueryEscape` 后的 key，
+# <ownerID> 见 7.1（LIST 响应里的 Owner.ID，为空时是 _unknown）。结果行的第 2 个字段是转义后的 key（`escapeServerField`），
 # mc ls 给的是原始 key，所以 cut 出第 2 列之后要把转义还原
 drop_torn() { { if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then sed '$d' "$1"; else cat "$1"; fi; } 2>/dev/null; }
 for f in $KILL_DIR/<ownerID>/ok_objects.txt $KILL_DIR/<ownerID>/corrupted_objects.txt \
@@ -719,7 +720,7 @@ diff union.txt mckeys.txt      # 期望空（有 mp.txt 的配置把它也并进
 - 续跑从游标开始：第二、三轮根的第一次 LIST 用的就是快照里的 token（10773、21574）；`listed` 记的页（1290、1289）全部从起始 token 重列、结束 token 不变；续跑轮的第一份快照 `queued=1007 in_flight=0 bytes=22146`，正好是上一份快照的 1007 个目录行。
 - 没有目录在同一轮里被列两遍：每轮每个 `e…-b/` 目录最多一次 LIST，根的 token 序列连续不重复；第三轮根从 21574 列到 23996 共 347 页，正好是剩下的页。前一轮列过、后一轮又列的目录（第二轮 1013 个：1006 个是被杀时在途的，对象没查完，必须重列；7 个在根最后一条 `listed` 之后的页上，是快照之后、被杀之前列的，设计内重做），没有一个是快照之前已经做完的。
 - 完备性：三轮的 `_unknown/ok_objects.txt` 共 24011 行，去重 24000（重查 11 行），key 集合与桶的 24000 个 key 逐个相同；`check_failed.txt`、`list_failed.txt` 为空，没有 `corrupted_objects.txt`、`mp.txt`。
-- 100 万行快照：`discovered\x1fd00000001%2F` 到 `d01000000%2F`，1000000 行、24000000 字节，用它 `-resume-journal`，第一份快照 `queued=1000000 in_flight=0 bytes=24000000 took=78ms`（约 308 MB/s，含文件的 fsync；从启动到这行日志 0.17 秒），写出的 `journal.txt` 与输入逐字节相同。按比例外推（**外推，不是实测**）：1000 万行（10 倍）约 240 MB、0.8 秒；1 亿行（100 倍）约 2.4 GB、8 秒。
+- 100 万行快照：`discovered\x1fd00000001%2F` 到 `d01000000%2F`，1000000 行、24000000 字节，用它 `-resume-journal`，第一份快照 `queued=1000000 in_flight=0 bytes=24000000 took=78ms`（约 308 MB/s，含文件的 fsync；从启动到这行日志 0.17 秒），写出的 `journal.txt` 与输入逐字节相同。按比例外推（**外推，不是实测**）：1000 万行（10 倍）约 240 MB、0.8 秒；1 亿行（100 倍）约 2.4 GB、8 秒。（这是 2026-11-28 的记录，当时一行 24 字节；现在 `/` 不再转义，同样的目录名一行 22 字节，见 §8.9。）
 - 断言本身也验过：另建 5 个只改一行的变体（续跑无视游标、不认 `listed` 行、游标提前一页、游标跳到最后一条 `listed` 之后、丢掉 `discovered` 行），跑同一个脚本都有断言失败；丢 `discovered` 行的那次完备性断言报缺 1644 个对象。
 - 整机断电没有实跑，fsync 的顺序由单测钉住；私有存储没有参与，假 S3 只是替身——它的 token 是条目下标，页边界每轮相同，`listed` 行跳过子目录依赖这一点（§8.6），私有存储上成不成立没有验证。
 
@@ -773,7 +774,7 @@ LIST 调用失败的目录不算做完：它到不了「翻页结束」，留在
 
 ### 8.3 三种行的含义
 
-字段用 `\x1f` 分隔，前缀和 token 按 `url.QueryEscape` 转义，根前缀写成空字段。
+字段用 `\x1f` 分隔，前缀和 token 转义后写入（`escapeServerField`），根前缀写成空字段。
 
 | 行 | 含义 | 续跑时 |
 |---|---|---|
@@ -788,11 +789,11 @@ LIST 调用失败的目录不算做完：它到不了「翻页结束」，留在
 例子。队列里有 `a/`、`b/`；`c/` 正在被列：第 1 页的对象全部检查完，第 1 页返回的 token 是 `T1`；第 2 页（从 `T1` 到 `T2`）和第 3 页（从 `T2` 到 `T3`）已经列出来，对象还没检查完：
 
 ```
-discovered\x1fa%2F
-discovered\x1fb%2F
-cursor\x1fc%2F\x1fT1
-listed\x1fc%2F\x1fT1\x1fT2
-listed\x1fc%2F\x1fT2\x1fT3
+discovered\x1fa/
+discovered\x1fb/
+cursor\x1fc/\x1fT1
+listed\x1fc/\x1fT1\x1fT2
+listed\x1fc/\x1fT2\x1fT3
 ```
 
 续跑时 `c/` 从 `T1` 开始列，重列第 2 页和第 3 页。只要每一页返回的下一页 token 和 `listed` 行里记的一样，这一页的子目录（上次已经入队，本文件里有它们的行）就不入队；页上的对象重新检查。
@@ -886,13 +887,13 @@ listed\x1fc%2F\x1fT2\x1fT3
 
 ### 8.9 代价
 
-每份快照把整个文件重写一遍。文件大小由没做完的目录数决定：按 10 个字符的目录名、每行 24 字节算，1 亿目录约 2.4 GB（目录名 30 个字符时约 4.4 GB；spec §7 的实测外推，1 亿的规模没有实测）。在「目录很多、每个目录里对象很少」的桶上，一页 LIST 列出 1000 个子目录而 worker 一次只消化一个目录，队列开始后不久就涨到接近全部的目录数，几乎每一份快照都是满的。
+每份快照把整个文件重写一遍。文件大小由没做完的目录数决定：按 10 个字符的目录名、每行 22 字节算，1 亿目录约 2.2 GB（目录名 30 个字符时约 4.2 GB；spec §7 的实测外推，1 亿的规模没有实测）。在「目录很多、每个目录里对象很少」的桶上，一页 LIST 列出 1000 个子目录而 worker 一次只消化一个目录，队列开始后不久就涨到接近全部的目录数，几乎每一份快照都是满的。
 
-写一份的时间，两个来源的实测都已含文件的 fsync：本机单测（`TestWriteJournalSnapshotWritesStraightFromTheQueue`）20 万行 4.8 MB 用 22–37 ms，约 130–215 MB/s；真实二进制 100 万行 24 MB 用 78 ms，约 308 MB/s（§7.5 末尾的实跑记录）。按这两个速率外推（**外推，不是实测**），1 亿行约 2.4 GB 要 8–18 秒；这段时间列举是停着的（检查不受影响）。默认 1 小时一次，占比很小。
+写一份的时间，两个来源的实测都已含文件的 fsync：本机单测（`TestWriteJournalSnapshotWritesStraightFromTheQueue`）20 万行 4.4 MB 用 16–27 ms，约 160–270 MB/s；真实二进制 100 万行 24 MB 用 78 ms，约 308 MB/s（§7.5 末尾的实跑记录，当时的行是 24 字节）。按这两个速率外推（**外推，不是实测**），1 亿行约 2.2 GB 要 7–14 秒；这段时间列举是停着的（检查不受影响）。默认 1 小时一次，占比很小。
 
-写盘的总量等于快照份数乘以每份的大小，间隔是唯一的调节手段：1 亿目录扫 24 小时，间隔 3600 秒（默认）约 24 份、约 58 GB，被杀后最多重做 1 小时；间隔 600 秒约 144 份、约 350 GB，最多重做 10 分钟。
+写盘的总量等于快照份数乘以每份的大小，间隔是唯一的调节手段：1 亿目录扫 24 小时，间隔 3600 秒（默认）约 24 份、约 53 GB，被杀后最多重做 1 小时；间隔 600 秒约 144 份、约 317 GB，最多重做 10 分钟。
 
-没有 LIST 失败的目录时，扫完之后 `journal.txt` 是空文件；有失败时，失败的目录留在这最后一份里（见 §8.4）。写快照的那段时间里（1 亿行约 8 到 18 秒）新旧两个文件并存，约 4.8 GB。
+没有 LIST 失败的目录时，扫完之后 `journal.txt` 是空文件；有失败时，失败的目录留在这最后一份里（见 §8.4）。写快照的那段时间里（1 亿行约 7 到 14 秒）新旧两个文件并存，约 4.4 GB。
 
 队列本身的内存（1 亿目录约 3.2 GB）和 journal 无关，是现在的扫描方式就有的；把队列放到盘上是预留的优化，这次没做（§9.1）。
 
@@ -911,8 +912,8 @@ listed\x1fc%2F\x1fT2\x1fT3
 
 ```
 cursor\x1f\x1f<根前缀第 2 页的 token>
-cursor\x1fb%2F\x1fT1
-listed\x1fb%2F\x1fT1\x1fT2
+cursor\x1fb/\x1fT1
+listed\x1fb/\x1fT1\x1fT2
 ```
 
 续跑时读这个文件：根前缀从第 2 页接着翻；`b/` 从 `T1` 开始列，重列从 `T1` 到 `T2` 的那一页——只要它返回的下一页 token 还是 `T2`，这一页的子目录不再入队，页上的对象重新检查；`a/` 不在文件里，不会被碰。
@@ -930,7 +931,7 @@ listed\x1fb%2F\x1fT1\x1fT2
 
 ### 9.1 journal 遗留项（2026-11-06 review 轮 deferred，M=Minor / N=Nit）
 
-- **M1（已解决 2026-11-24）：key 含 `\n` 或 `|` 破坏 journal 行格式**：已用 `\x1f` 分隔 + `QueryEscape`/`QueryUnescape` 转义统一解决（全工具规则，见不变量 22），`TestSnapshotEmitsCursorWithPipeOrNewlineToken` 是回归钉。
+- **M1（已解决 2026-11-24）：key 含 `\n` 或 `|` 破坏 journal 行格式**：已用 `\x1f` 分隔 + 转义统一解决（现在是 `escapeServerField` 写、`QueryUnescape` 读）（全工具规则，见不变量 22），`TestSnapshotEmitsCursorWithPipeOrNewlineToken` 是回归钉。
 - **N1：`FlushAndSync` 在 `out.Close()` 之后调用会永久阻塞**：写手 goroutine 已退出、flush 请求无人应答。现有接线不可达：不变量 20 的 ④（`journalRun.Stop()` 先于 `out.Close()`）锁死时序。**修复触发条件**：未来有人改动关停顺序或新增 `FlushAndSync` 调用点时，顺手加"Close 后返回而非阻塞"守卫。
 - **N2（已解决 2026-11-28）：journal.go 内存注释措辞过头**：旧（只追加）设计的进度表还留着「发现了、还没写进文件」和「做完了、还没写进文件」两类目录，注释里的「不随桶规模增长」说过头了——上限是一个 checkpoint 间隔内新发现的前缀量。改成覆盖式快照后进度表只放「已取出、没做完」的目录（数量 ≈ 列举并发度 + LIST 失败的目录），做完即删，内存不随一轮做过多少目录增长，注释（`JournalTracker` 的 Memory 段）和实现一致。
 - **队列放到盘上是预留的优化，这次没做**：1 亿目录在队列里约 3.2 GB（spec §7 实测外推），这和 journal 无关，也不在本次改动范围。将来的做法：子目录入队时追加写进 `todo.log`，内存只留接下来要处理的一小段，快照只记「处理到哪个位置」和在途目录；本设计的规则（子目录先入队再登记这一页、spec §5.6 的三条不漏、`listed` 行）原样保留。代价是运行中途依赖磁盘、续跑要带走两个文件。用户 2026-11-28 决定这次不做；做法和代价见 `docs/superpowers/specs/2026-11-28-overwrite-journal-snapshot-design.md` §7。
