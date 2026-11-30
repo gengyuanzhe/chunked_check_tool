@@ -755,8 +755,10 @@ func TestS3ClientMultipartFlow(t *testing.T) {
 
 // TestListPageSendsOnlyTheV1Request — through the real aws client a LIST is
 // a ListObjects (V1) request: nothing of the V2 API is on the wire (no
-// list-type, continuation-token, fetch-owner or start-after), and the page
-// after a truncated one asks for the NextMarker the one before returned.
+// list-type, continuation-token, fetch-owner or start-after); every LIST
+// carries the prefix, the "/" delimiter and max_keys, which say what a page
+// is; and the page after a truncated one asks for the NextMarker the one
+// before returned.
 func TestListPageSendsOnlyTheV1Request(t *testing.T) {
 	var mu sync.Mutex
 	var queries []url.Values
@@ -769,14 +771,14 @@ func TestListPageSendsOnlyTheV1Request(t *testing.T) {
 		if first {
 			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-<Name>bkt</Name><Prefix></Prefix><MaxKeys>1000</MaxKeys><Delimiter>/</Delimiter><IsTruncated>true</IsTruncated><NextMarker>dir/</NextMarker>
+<Name>bkt</Name><Prefix>p/</Prefix><MaxKeys>1000</MaxKeys><Delimiter>/</Delimiter><IsTruncated>true</IsTruncated><NextMarker>dir/</NextMarker>
 <Contents><Key>k1</Key><LastModified>2026-09-13T00:00:00.000Z</LastModified><ETag>&quot;0123456789abcdef0123456789abcdef&quot;</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>
 </ListBucketResult>`)
 			return
 		}
 		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-<Name>bkt</Name><Prefix></Prefix><MaxKeys>1000</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>
+<Name>bkt</Name><Prefix>p/</Prefix><MaxKeys>1000</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>
 </ListBucketResult>`)
 	}))
 	defer srv.Close()
@@ -787,14 +789,14 @@ func TestListPageSendsOnlyTheV1Request(t *testing.T) {
 	}
 	c := NewS3Client(client, "bkt", NewStats(), nil, -1, &Config{})
 
-	_, _, next, err := c.ListPage(context.Background(), "", "", true, 1000)
+	_, _, next, err := c.ListPage(context.Background(), "p/", "", true, 1000)
 	if err != nil {
 		t.Fatalf("ListPage: %v", err)
 	}
 	if next != "dir/" {
 		t.Errorf("first page next = %q, want its NextMarker", next)
 	}
-	if _, _, next, err = c.ListPage(context.Background(), "", next, true, 1000); err != nil {
+	if _, _, next, err = c.ListPage(context.Background(), "p/", next, true, 1000); err != nil {
 		t.Fatalf("ListPage second page: %v", err)
 	}
 	if next != "" {
@@ -806,10 +808,15 @@ func TestListPageSendsOnlyTheV1Request(t *testing.T) {
 	if len(queries) != 2 {
 		t.Fatalf("%d LIST requests reached the server, want 2", len(queries))
 	}
-	for _, q := range queries {
+	for i, q := range queries {
 		for _, v2Param := range []string{"list-type", "continuation-token", "fetch-owner", "start-after"} {
 			if q.Has(v2Param) {
 				t.Errorf("a LIST request carries %s (the V2 API): %s", v2Param, q)
+			}
+		}
+		for param, want := range map[string]string{"prefix": "p/", "delimiter": "/", "max-keys": "1000"} {
+			if got := q.Get(param); got != want {
+				t.Errorf("LIST request %d carries %s=%q, want %q: %s", i+1, param, got, want, q)
 			}
 		}
 	}

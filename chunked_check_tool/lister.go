@@ -118,8 +118,8 @@ func (l *Lister) Run(wg *sync.WaitGroup, objCh chan<- VerifyTask, workerIdx int,
 	}
 }
 
-// splitQueueItem splits a queue value into the prefix and the resumeMarker
-// marker listing it starts from ("" = from the top). Queue values are
+// splitQueueItem splits a queue value into the prefix and the marker
+// listing it starts from ("" = from the top). Queue values are
 // "prefix" (a plain Seed, or a sub-prefix found by a page) or
 // "prefix\x00marker" (SeedWithMarker). NUL cannot appear in S3 keys, so the
 // split is unambiguous.
