@@ -58,9 +58,10 @@ func recoveryRound(pool *NodePool, probe func(idx int) bool, successes map[int]i
 	}
 }
 
-// startNodeRecovery launches the background prober goroutine. Interval <= 0
-// (node_recover_probe_interval: 0) keeps the legacy behavior: no prober,
-// isolation is permanent for the process lifetime. The goroutine exits on
+// startNodeRecovery launches the background prober goroutine. An interval
+// <= 0 starts no prober, so isolation is permanent for the process
+// lifetime; a loaded config never carries one, because LoadConfig fills 0
+// with the default. The goroutine exits on
 // ctx cancellation (SIGINT/SIGTERM or run end).
 func startNodeRecovery(ctx context.Context, pool *NodePool, cfg *Config, bucket string) {
 	if cfg.NodeRecoverProbeInterval <= 0 {

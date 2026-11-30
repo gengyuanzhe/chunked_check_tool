@@ -52,7 +52,9 @@ type Config struct {
 	// RangeGetAt(0, threshold) reading the whole object and matches both
 	// chunkSigRe and trailerRe against that single body. Objects larger
 	// than threshold fall back to the multi-probe matrix (head + boundary
-	// + tail). 0 disables the fast-path entirely (always multi-probe).
+	// + tail). A 0 in the config file is the default, 1024: LoadConfig
+	// fills it in, so the fast-path is always on. A negative value is
+	// rejected.
 	WholeObjectProbeThreshold int    `yaml:"whole_object_probe_threshold"`
 	NodeIsolateThreshold      int64  `yaml:"node_isolate_threshold"`
 	NodeRecoverProbeInterval  int64  `yaml:"node_recover_probe_interval"`
@@ -142,9 +144,9 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.ProgressInterval <= 0 {
 		cfg.ProgressInterval = 5000
 	}
-	// Small-object fast-path threshold. 0 in YAML disables the fast-path;
-	// absent (also 0 after unmarshal) falls back to the default. Negative
-	// values are rejected below.
+	// Small-object fast-path threshold. 0 in YAML and an absent field are
+	// the same thing here, both take the default. Negative values are
+	// rejected below.
 	if cfg.WholeObjectProbeThreshold == 0 {
 		cfg.WholeObjectProbeThreshold = 1024
 	}
@@ -163,8 +165,8 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.NodeIsolateThreshold < 0 {
 		return nil, fmt.Errorf("node_isolate_threshold must be >= 1 (got %d)", cfg.NodeIsolateThreshold)
 	}
-	// Node recovery probe interval in seconds; 0 disables recovery (isolation
-	// is then permanent for the process lifetime). Default 60.
+	// Node recovery probe interval in seconds. 0 and an absent field both
+	// take the default, 60.
 	if cfg.NodeRecoverProbeInterval == 0 {
 		cfg.NodeRecoverProbeInterval = 60
 	}
@@ -172,9 +174,9 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("node_recover_probe_interval must be >= 0 seconds (got %d)", cfg.NodeRecoverProbeInterval)
 	}
 	// DialTimeout caps a single TCP dial attempt against an endpoint. Default
-	// 10s: without it, a black-hole IP (unrouted, no RST) hangs ~75s on macOS
-	// / ~127s on Linux (OS default SYN retries). 0 = use Go net/http default
-	// (no cap, fall back to OS). Negative is invalid.
+	// 10s, and 0 in the config file is the same as leaving it out: without a
+	// cap a black-hole IP (unrouted, no RST) hangs ~75s on macOS / ~127s on
+	// Linux (OS default SYN retries). Negative is invalid.
 	if cfg.DialTimeout == 0 {
 		cfg.DialTimeout = 10
 	}
