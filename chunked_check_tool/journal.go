@@ -20,8 +20,9 @@ import (
 //
 // journal.txt is a full snapshot of what is not finished yet: every
 // directory still in the queue, and every directory a worker has taken but
-// not finished, with the pages that were listed but whose objects are not
-// all checked. Every checkpoint overwrites the file with the state as it is
+// not finished, with the pages it listed that the cursor has not passed
+// yet: their objects are not all checked, or a page before them is not.
+// Every checkpoint overwrites the file with the state as it is
 // now (see writeJournalSnapshot). Nothing accumulates: a finished directory
 // leaves the progress table at once and is simply absent from the next
 // snapshot. After a kill -9 the next run reads the file back and goes on
@@ -40,12 +41,13 @@ type journalEventKind int
 const (
 	journalEventDiscovered journalEventKind = iota
 	journalEventCursor
-	// journalEventListed is a page that was listed but is not complete. Its
-	// row is listed<prefix><start token><end token>: the page was requested
-	// from the start token, and the end token is the one it returned (empty
-	// when it was the last page). A resume skips the page's sub-prefixes only
-	// when it lists a page with both tokens the same (see
-	// Lister.AddListedPage).
+	// journalEventListed is a page that was listed and that the cursor has
+	// not passed yet: its objects are not all checked, or a page before it
+	// is not complete. Its row is
+	// listed<prefix><start token><end token>: the page was requested from the
+	// start token, and the end token is the one it returned (empty when it
+	// was the last page). A resume skips the page's sub-prefixes only when it
+	// lists a page with both tokens the same (see Lister.AddListedPage).
 	//
 	// "done", the verb of the append-only format this replaces, is not a
 	// verb here: a finished directory is absent from a snapshot, never
@@ -331,10 +333,11 @@ func (st *journalPrefixState) isDone() bool {
 	return st.paginationDone && st.maxSeq >= 0 && st.position == st.maxSeq
 }
 
-// journalListedPage is one page that was listed but is not complete: the
-// token its request started from and the token it returned ("" when it was
-// the last page). A resume skips the page's sub-prefixes only when it lists
-// a page with both the same (see Lister.AddListedPage).
+// journalListedPage is one page that was listed and that the cursor has not
+// passed yet (see journalInFlight.Listed): the token its request started
+// from and the token it returned ("" when it was the last page). A resume
+// skips the page's sub-prefixes only when it lists a page with both the
+// same (see Lister.AddListedPage).
 type journalListedPage struct {
 	Start string
 	Next  string
