@@ -366,7 +366,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	// that first synchronous snapshot puts the seeds on disk now, not at the
 	// first tick: an early kill -9 resumes instead of restarting the scan.
 	if seedErr == nil {
-		journalRun = StartJournalCheckpoints(q, journal, out, journalPath, journalInterval)
+		journalRun = StartJournalCheckpoints(q, journal, out, stats, journalPath, journalInterval)
 		// The list workers start only now, right after that first snapshot.
 		// A -resume-journal run reads its file into the queue line by line,
 		// and a directory's listed row comes behind its cursor row: a worker

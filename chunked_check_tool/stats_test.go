@@ -139,6 +139,51 @@ func TestStatsPrintSummaryListOnlyMode(t *testing.T) {
 	}
 }
 
+// TestStatsJournalSnapshotFailed — the counter behind journal_snapshot_failed:
+// zero on a new Stats, then one per failed snapshot.
+func TestStatsJournalSnapshotFailed(t *testing.T) {
+	s := NewStats()
+	if got := s.Snapshot().JournalSnapshotFailed; got != 0 {
+		t.Errorf("journal_snapshot_failed = %d on a new Stats, want 0", got)
+	}
+	s.IncrJournalSnapshotFailed()
+	s.IncrJournalSnapshotFailed()
+	if got := s.Snapshot().JournalSnapshotFailed; got != 2 {
+		t.Errorf("journal_snapshot_failed = %d after two failed snapshots, want 2", got)
+	}
+}
+
+// TestStatsPrintSummaryJournalSnapshotFailed — the two bucket modes write
+// journal snapshots and their summary says how many failed, 0 included: the
+// summary is where a finished run is judged, and a failed snapshot is
+// otherwise only a line in run.log. The file-input modes write no snapshots
+// and print nothing about them.
+func TestStatsPrintSummaryJournalSnapshotFailed(t *testing.T) {
+	s := NewStats()
+	s.IncrJournalSnapshotFailed()
+	s.IncrJournalSnapshotFailed()
+	s.IncrJournalSnapshotFailed()
+	for _, mode := range []RunMode{ModeListCheck, ModeListOnly} {
+		var buf strings.Builder
+		s.PrintSummary(&buf, mode)
+		if !strings.Contains(buf.String(), "\njournal_snapshot_failed: 3\n") {
+			t.Errorf("mode %d: summary has no journal_snapshot_failed: 3 line\nfull:\n%s", mode, buf.String())
+		}
+	}
+	for _, mode := range []RunMode{ModeCheckFile, ModeBackup} {
+		var buf strings.Builder
+		s.PrintSummary(&buf, mode)
+		if strings.Contains(buf.String(), "journal_snapshot_failed") {
+			t.Errorf("mode %d: summary mentions journal snapshots, but this mode writes none\nfull:\n%s", mode, buf.String())
+		}
+	}
+	var buf strings.Builder
+	NewStats().PrintSummary(&buf, ModeListCheck)
+	if !strings.Contains(buf.String(), "\njournal_snapshot_failed: 0\n") {
+		t.Errorf("summary of a run without a failed snapshot has no journal_snapshot_failed: 0 line\nfull:\n%s", buf.String())
+	}
+}
+
 func TestStatsPrintSummaryCheckFileMode(t *testing.T) {
 	s := NewStats()
 	for i := 0; i < 4; i++ {

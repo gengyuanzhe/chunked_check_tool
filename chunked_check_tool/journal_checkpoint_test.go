@@ -28,7 +28,7 @@ func startJournalLoop(t *testing.T, dir string, q *Queue, tr *JournalTracker, in
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		runJournalCheckpoints(ctx, q, tr, o, path, interval)
+		runJournalCheckpoints(ctx, q, tr, o, NewStats(), path, interval)
 		close(done)
 	}()
 	return path, o, func() {
@@ -297,7 +297,7 @@ func TestStartJournalCheckpointsWritesFirstSnapshotSynchronously(t *testing.T) {
 	q := NewQueue()
 	q.Push("root/")
 	path := filepath.Join(dir, "journal.txt")
-	r := StartJournalCheckpoints(q, NewJournalTracker(), o, path, time.Hour)
+	r := StartJournalCheckpoints(q, NewJournalTracker(), o, NewStats(), path, time.Hour)
 	defer r.Stop()
 	data, err := os.ReadFile(path) // no waiting: it has to be there already
 	if err != nil || string(data) != "discovered\x1froot%2F\n" {
@@ -346,6 +346,61 @@ func TestRunJournalCheckpointsTicksAndWritesFinalSnapshot(t *testing.T) {
 	}
 }
 
+// TestJournalCheckpointsCountFailedSnapshots — every snapshot that fails is
+// counted, whichever of the three timings it had: the first one, a periodic
+// one, the last one. One that succeeds is not. The count is what the summary
+// prints as journal_snapshot_failed, the only trace of the failures outside
+// run.log.
+func TestJournalCheckpointsCountFailedSnapshots(t *testing.T) {
+	var logs bytes.Buffer // every failed tick logs a line; keep the test output clean
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(oldWriter); log.SetFlags(oldFlags) })
+	var failSync atomic.Int32
+	oldSync, oldDirSync := journalFileSync, journalDirSync
+	t.Cleanup(func() { journalFileSync, journalDirSync = oldSync, oldDirSync })
+	journalFileSync = func(*os.File) error {
+		if failSync.Load() == 1 {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	journalDirSync = func(string) error { return nil }
+
+	dir := t.TempDir()
+	o, err := NewOutput(&Config{OutputDir: dir, IsCheck: true}, "test-bkt", FileInputNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { o.Close() })
+	q := NewQueue()
+	q.Push("a/")
+	stats := NewStats()
+	path := filepath.Join(dir, "journal.txt")
+	failSync.Store(1)
+	r := StartJournalCheckpoints(q, NewJournalTracker(), o, stats, path, 5*time.Millisecond)
+	if got := stats.Snapshot().JournalSnapshotFailed; got != 1 {
+		t.Errorf("failed snapshots = %d right after the first one failed, want 1", got)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for stats.Snapshot().JournalSnapshotFailed < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("failed snapshots = %d after 2s of 5ms ticks, want at least 3", stats.Snapshot().JournalSnapshotFailed)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	failSync.Store(0)
+	q.Push("b/")
+	waitJournalContent(t, path, "discovered\x1fb%2F\n") // so a snapshot has succeeded
+	failed := stats.Snapshot().JournalSnapshotFailed
+	r.Stop() // writes the last one, which succeeds too
+	if got := stats.Snapshot().JournalSnapshotFailed; got != failed {
+		t.Errorf("failed snapshots = %d after successful ones, want %d: a success is not a failure", got, failed)
+	}
+}
+
 // TestRunJournalCheckpointsLogsEachSnapshot — one line per snapshot with the
 // numbers an operator needs on a 100M-directory bucket.
 func TestRunJournalCheckpointsLogsEachSnapshot(t *testing.T) {
@@ -383,7 +438,7 @@ func TestSnapshotNowFailureLogNamesWhatIsKept(t *testing.T) {
 	journalFileSync = func(*os.File) error { return errors.New("disk full") }
 
 	path := filepath.Join(t.TempDir(), "journal.txt")
-	snapshotNow(path, NewQueue(), NewJournalTracker(), noopFlusher{})
+	snapshotNow(path, NewQueue(), NewJournalTracker(), noopFlusher{}, NewStats())
 	if got := buf.String(); !strings.Contains(got, "no snapshot exists yet") || strings.Contains(got, "the previous snapshot is kept") {
 		t.Errorf("log for a failed first snapshot = %q, want it to say that no snapshot exists yet", got)
 	}
@@ -392,7 +447,7 @@ func TestSnapshotNowFailureLogNamesWhatIsKept(t *testing.T) {
 	if err := os.WriteFile(path, []byte("discovered\x1fold%2F\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	snapshotNow(path, NewQueue(), NewJournalTracker(), noopFlusher{})
+	snapshotNow(path, NewQueue(), NewJournalTracker(), noopFlusher{}, NewStats())
 	if got := buf.String(); !strings.Contains(got, "the previous snapshot is kept") || strings.Contains(got, "no snapshot exists yet") {
 		t.Errorf("log for a failed later snapshot = %q, want it to say the previous snapshot is kept", got)
 	}

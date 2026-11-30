@@ -538,8 +538,15 @@ func writeJournalSnapshot(journalPath string, q *Queue, tr *JournalTracker, out 
 // unless there is no previous file yet: when the first snapshot of a run
 // fails there is nothing to keep, and the log says so instead of pointing
 // at a file that does not exist.
-func snapshotNow(journalPath string, q *Queue, tr *JournalTracker, out resultFlusher) {
+//
+// Each failure is also counted in stats, which prints the count in the
+// summary as journal_snapshot_failed. That line is the only trace of the
+// failures outside run.log: the scan itself is not affected and ends with
+// ordinary numbers, so a run whose every snapshot failed — a disk that
+// filled up, say — looks like any other.
+func snapshotNow(journalPath string, q *Queue, tr *JournalTracker, out resultFlusher, stats *Stats) {
 	if err := writeJournalSnapshot(journalPath, q, tr, out); err != nil {
+		stats.IncrJournalSnapshotFailed()
 		note := "the previous snapshot is kept"
 		if _, statErr := os.Stat(journalPath); os.IsNotExist(statErr) {
 			note = "no snapshot exists yet"
@@ -555,23 +562,23 @@ func snapshotNow(journalPath string, q *Queue, tr *JournalTracker, out resultFlu
 // BEFORE out.Close() — FlushAndSync must never meet closed channels.
 //
 // interval is the time between two ticks: journal_checkpoint_interval_sec.
-func runJournalCheckpoints(ctx context.Context, q *Queue, tr *JournalTracker, out resultFlusher, journalPath string, interval time.Duration) {
-	snapshotNow(journalPath, q, tr, out)
-	snapshotLoop(ctx, q, tr, out, journalPath, interval)
+func runJournalCheckpoints(ctx context.Context, q *Queue, tr *JournalTracker, out resultFlusher, stats *Stats, journalPath string, interval time.Duration) {
+	snapshotNow(journalPath, q, tr, out, stats)
+	snapshotLoop(ctx, q, tr, out, stats, journalPath, interval)
 }
 
 // snapshotLoop writes a snapshot every interval until ctx is cancelled,
 // then one last one and returns.
-func snapshotLoop(ctx context.Context, q *Queue, tr *JournalTracker, out resultFlusher, journalPath string, interval time.Duration) {
+func snapshotLoop(ctx context.Context, q *Queue, tr *JournalTracker, out resultFlusher, stats *Stats, journalPath string, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			snapshotNow(journalPath, q, tr, out)
+			snapshotNow(journalPath, q, tr, out, stats)
 			return
 		case <-ticker.C:
-			snapshotNow(journalPath, q, tr, out)
+			snapshotNow(journalPath, q, tr, out, stats)
 		}
 	}
 }
@@ -591,16 +598,16 @@ type JournalRunner struct {
 // killed run's journal file, which is this run's journal path whenever both
 // runs share an output dir; the loop's first snapshot must not overwrite
 // that file while it is still being read.
-func StartJournalCheckpoints(q *Queue, tr *JournalTracker, out *Output, journalPath string, interval time.Duration) *JournalRunner {
+func StartJournalCheckpoints(q *Queue, tr *JournalTracker, out *Output, stats *Stats, journalPath string, interval time.Duration) *JournalRunner {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &JournalRunner{
 		cancel: cancel,
 		done:   make(chan struct{}),
 	}
-	snapshotNow(journalPath, q, tr, out)
+	snapshotNow(journalPath, q, tr, out, stats)
 	go func() {
 		defer close(r.done)
-		snapshotLoop(ctx, q, tr, out, journalPath, interval)
+		snapshotLoop(ctx, q, tr, out, stats, journalPath, interval)
 	}()
 	return r
 }

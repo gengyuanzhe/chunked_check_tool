@@ -297,6 +297,8 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 - S3 扫描：`-resume-journal <被杀那一轮的目录>/journal.txt`，最多重做一个快照间隔的进度（默认 1 小时，见 `journal_checkpoint_interval_sec`）。`journal.txt` 是覆盖式快照，只有还没做完的目录，每次快照整体重写并 fsync（整机断电也能续跑）。续跑要用和被杀那一轮相同的 `max_keys` 和 `list_api_version`：不同的话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）
 - `-check-file` / `-backup-file`：重跑原输入文件，或用结果文件求差集只跑没有定论的对象（见上文「kill -9 后的续跑」）
 
+S3 扫描的汇总最后一行是 `journal_snapshot_failed: N`，即这一轮写快照失败的次数。不是 0 时到 `run.log` 里找 `journal: snapshot` 的错误行：这一轮的 `journal.txt` 可能是旧的，也可能根本不存在。
+
 **跨轮合并**：`output_dir_timestamp` 默认 true，每轮（含每轮补跑）独立目录；逻辑结果 = 跨目录并集，收敛判据 = 最新一轮失败文件为空。最终备份输入：
 
 ```bash

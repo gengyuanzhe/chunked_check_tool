@@ -33,6 +33,10 @@ type Stats struct {
 	getCalls              atomic.Int64
 	getLatencySumNs       atomic.Int64
 
+	// journalSnapshotFailedCount counts the journal snapshots of this run
+	// that failed — the first and the last included.
+	journalSnapshotFailedCount atomic.Int64
+
 	// listLatency is the windowed LIST latency gauge for progress lines
 	// (latency_avg_ms/latency_max_ms) — distinct from the global
 	// listLatencySumNs/listCalls averages the summary reports.
@@ -82,6 +86,10 @@ type StatsSnapshot struct {
 	BackupMismatch   int64
 	ReadLines        int64
 	TotalSec         float64
+
+	// JournalSnapshotFailed is how many journal snapshots this run failed to
+	// write (journal_snapshot_failed in the summary of the bucket modes).
+	JournalSnapshotFailed int64
 }
 
 func NewStats() *Stats {
@@ -109,6 +117,9 @@ func (s *Stats) IncrBackupOk()         { s.backupOkCount.Add(1) }
 func (s *Stats) IncrBackupFailed()     { s.backupFailedCount.Add(1) }
 func (s *Stats) IncrBackupMismatch()   { s.backupMismatchCount.Add(1) }
 func (s *Stats) IncrReadLine()         { s.readLines.Add(1) }
+
+// IncrJournalSnapshotFailed counts one journal snapshot that failed.
+func (s *Stats) IncrJournalSnapshotFailed() { s.journalSnapshotFailedCount.Add(1) }
 
 func (s *Stats) AddListCall(latency time.Duration) {
 	s.listCalls.Add(1)
@@ -170,14 +181,19 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		BackupMismatch:   s.backupMismatchCount.Load(),
 		ReadLines:        s.readLines.Load(),
 		TotalSec:         time.Duration(s.totalDurationNs.Load()).Seconds(),
+
+		JournalSnapshotFailed: s.journalSnapshotFailedCount.Load(),
 	}
 }
 
 // PrintSummary writes the final === summary === block. The metric set is
 // mode-specific: the bucket modes print list_* + check outcomes, while
 // -check-file / -backup-file print input consumption (read) plus only the
-// outcomes those modes can produce — no S3 LIST happens, so
-// list_all/list_calls would be all-zero noise.
+// outcomes those modes can produce — no S3 LIST happens there, so
+// list_all/list_calls would be all-zero noise. journal_snapshot_failed is
+// printed by the bucket modes only, 0 included: they write journal
+// snapshots, the file-input modes do not, and a failed snapshot is otherwise
+// only a line in run.log.
 func (s *Stats) PrintSummary(w io.Writer, mode RunMode) {
 	snap := s.Snapshot()
 	fmt.Fprintf(w, "=== summary ===\n")
@@ -208,11 +224,13 @@ func (s *Stats) PrintSummary(w io.Writer, mode RunMode) {
 		fmt.Fprintf(w, "ok_obj: %d corrupt_obj: %d ok_mp: %d corrupt_mp: %d list_failed: %d list_parse_failed: %d check_failed: %d mp_check_failed: %d\n",
 			snap.OkObjects, snap.CorruptedObjects, snap.OkMp, snap.CorruptedMp,
 			snap.ListFailed, snap.ListParseFailed, snap.CheckFailed, snap.MpCheckFailed)
+		fmt.Fprintf(w, "journal_snapshot_failed: %d\n", snap.JournalSnapshotFailed)
 	default: // ModeListOnly
 		fmt.Fprintf(w, "list_all: %d (list_obj: %d list_mp: %d) total_sec: %.2f\n",
 			snap.ListedAll, snap.ListedObjects, snap.ListedMp, snap.TotalSec)
 		fmt.Fprintf(w, "list_calls: %d avg_latency_ms: %.2f list_total_sec: %.2f\n",
 			snap.ListCalls, snap.ListAvgLatencyMs, snap.ListTotalSec)
 		fmt.Fprintf(w, "list_failed: %d\n", snap.ListFailed)
+		fmt.Fprintf(w, "journal_snapshot_failed: %d\n", snap.JournalSnapshotFailed)
 	}
 }

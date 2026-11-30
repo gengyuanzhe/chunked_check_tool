@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -99,6 +101,37 @@ func TestRunMode2CompletedScanLeavesAnEmptyJournal(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "_unknown", "ok_objects.txt")); err != nil || strings.Count(string(data), "\n") != 2 {
 		t.Errorf("ok_objects.txt = %q (err=%v), want 2 rows", data, err)
+	}
+}
+
+// TestRunSummaryCountsFailedSnapshots — a run whose snapshots fail ends with
+// the count in its summary. The scan itself is unaffected and ends normally,
+// so nothing else in the output says that this run wrote no usable
+// journal.txt: without the line a disk that filled up hours ago looks like a
+// clean run.
+func TestRunSummaryCountsFailedSnapshots(t *testing.T) {
+	var logs bytes.Buffer
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(oldWriter); log.SetFlags(oldFlags) })
+	oldSync, oldDirSync := journalFileSync, journalDirSync
+	t.Cleanup(func() { journalFileSync, journalDirSync = oldSync, oldDirSync })
+	journalFileSync = func(*os.File) error { return errors.New("disk full") }
+	journalDirSync = func(string) error { return nil }
+
+	f := newFakeListS3()
+	defer f.Close()
+	f.pages["|"] = pageXML(map[string]string{"top": "top body"})
+	f.objs["top"] = "top body"
+	var buf bytes.Buffer
+	if err := run(listingConfig(f, t.TempDir()), "srcbucket", "", "", "", "", "", &buf); err != nil {
+		t.Fatalf("run: %v (a failed snapshot does not fail the scan)", err)
+	}
+	// The first snapshot carries the seeds and the last one the empty end
+	// state; with the default 1-hour interval no periodic one comes between.
+	if !strings.Contains(buf.String(), "\njournal_snapshot_failed: 2\n") {
+		t.Errorf("summary does not say journal_snapshot_failed: 2\nfull:\n%s", buf.String())
 	}
 }
 
