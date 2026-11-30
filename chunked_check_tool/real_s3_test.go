@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -265,6 +266,76 @@ func assertRows(t *testing.T, dir, name string, want ...string) {
 	sort.Strings(want)
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("%s = %q, want %q", name, got, want)
+	}
+}
+
+// TestScanPagesWithV1RealS3 — against a real endpoint the scan pages a
+// prefix with ListObjects (V1). It asks for one entry per page, so that
+// every entry is a page boundary, and must list each object exactly once,
+// with encoding_type_url off and on.
+//
+// The names are chosen for what a boundary can get wrong. The directory
+// "pg/a one/" sorts first, and the object "pg/a two" sorts between that
+// directory and the encoded form of its name ("pg/a+one/"): a marker sent
+// back still encoded skips it (measured on minio and AWS on 2026-11-30).
+// The other names hold the characters encoding-type=url escapes: + ~ %.
+//
+// TestRowsFeedBackRealS3 lists its five objects in one page. This is the
+// test where the tool's own paging meets a real server.
+func TestScanPagesWithV1RealS3(t *testing.T) {
+	// The scan logs each journal snapshot; keep the test output clean.
+	var logs bytes.Buffer
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(oldWriter); log.SetFlags(oldFlags) })
+
+	env := realS3OrSkip(t)
+	bkt := envOr("S3_PAGING_BUCKET", "rows-paging")
+	env.ensureBucket(t, bkt)
+
+	body := filler(4096, 7)
+	var want []string
+	for _, key := range []string{
+		"pg/a one/obj", // the directory pg/a one/
+		"pg/a two",
+		"pg/b",
+		"pg/e+f.bin",
+		"pg/g~h.bin",
+		"pg/i%j.bin",
+	} {
+		env.putRegular(t, bkt, key, body)
+		want = append(want, bkt+"\x1f"+escapeServerField(key)+"\x1f"+md5Hex(body))
+	}
+
+	for _, enc := range []bool{false, true} {
+		dir := t.TempDir()
+		cfg := env.config()
+		cfg.OutputDir, cfg.MaxKeys = dir, 1
+		cfg.IsCheck, cfg.IsSuccessLog, cfg.EncodingTypeURL = true, true, enc
+		var buf bytes.Buffer
+		// A marker that does not move the listing on makes the scan list one
+		// page forever (that is what minio does when the marker goes back
+		// still encoded): the test has to fail, not hang.
+		done := make(chan error, 1)
+		go func() { done <- run(cfg, bkt, "pg/", "", "", "", "", &buf) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("scan (encoding_type_url=%t): %v\n%s", enc, err, buf.String())
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("scan (encoding_type_url=%t) did not finish in 30 s: a page is being listed over and over", enc)
+		}
+		// Six entries under pg/, the directory and five objects, one page each,
+		// and one page inside the directory.
+		out := buf.String()
+		for _, have := range []string{"list_calls: 7 ", "ok_obj: 6 ", "list_failed: 0 ", "check_failed: 0 "} {
+			if !strings.Contains(out, have) {
+				t.Errorf("scan (encoding_type_url=%t): summary lacks %q:\n%s", enc, have, out)
+			}
+		}
+		assertRows(t, dir, "ok_objects.txt", want...)
 	}
 }
 

@@ -36,7 +36,7 @@ spec 隐含、容易漏测的情况，每条钉进所属任务：
 2. **V1 响应里的 owner 被抄出来**（没有 `FetchOwner` 可依赖）→ Task 1 `TestListPagePopulatesOwnerID`（切到 V1）。
 3. **开着 `encoding_type_url` 时，`NextMarker` 解码后再回传** → 已有 `TestListPage_V1DecodesNextMarker`、`TestListPage_V1FallbackKeyDecoded`，Task 1 不动它们。
 4. **被杀后用 V1 的 marker 续列，子目录不列两遍** → Task 1 `TestJournalScanSurvivesKillAndResumesToEnd`（假 S3 改成 V1）。
-5. **真 S3 上 V1 多页完整**：仓库里的真 S3 测试以前走的是 V2 → Task 3。
+5. **真 S3 上 V1 多页完整**：仓库里的真 S3 测试以前走的是 V2，而且 `TestRowsFeedBackRealS3` 只有 5 个对象、一页就列完，从不翻页 → Task 3 新加 `TestScanPagesWithV1RealS3`（执行时发现本条原先没有测试覆盖，见 Task 3）。
 
 有一条 spec 明确决定不处理，所以不写测试：旧版本按 V2 跑出来的 `journal.txt` / `list_failed.txt` 被喂给新版本，游标被当成 marker、可能静默漏一段（spec §4.8）。
 
@@ -282,7 +282,9 @@ bash -c 'exec env MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin123 /
 - [ ] **Step 2: 跑真 S3 测试**
 
 Run: `/Users/gengyuanzhe/sdk/go1.27.1/bin/go test -exec "env S3_ENDPOINT=127.0.0.1:9110 S3_AK=minioadmin S3_SK=minioadmin123" . -run RealS3 -count=1 -v`
-Expected: `--- PASS: TestRowsFeedBackRealS3`、`--- PASS: TestBackupRelayRealS3`。`TestRowsFeedBackRealS3` 的多页扫描用 V1 翻页，结果行和端点自己带 `encoding-type=url` 列出来的名字一致。
+Expected: `--- PASS: TestRowsFeedBackRealS3`、`--- PASS: TestBackupRelayRealS3`。
+
+执行时更正：这一步原来写着「`TestRowsFeedBackRealS3` 的多页扫描用 V1 翻页」，那是错的——它的桶里只有 5 个对象，`max_keys` 是 1000，一页就列完，V2 时代也没翻过页。仓库里没有任何测试在真 S3 上翻页，所以加了 `TestScanPagesWithV1RealS3`（`real_s3_test.go`）：`max_keys=1`，每个条目都是页边界，对象名挑过一个带空格的目录和一个恰好排在它编码后名字之前的对象，`encoding_type_url` 开和关各扫一次。把实现改坏两处它都失败：marker 不解码就回传（30 秒看门狗报「同一页被反复列举」）、不读 `NextMarker`（0.07 秒）。
 
 - [ ] **Step 3: 停 minio，确认 9110 没有监听**
 

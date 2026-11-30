@@ -172,7 +172,7 @@ failover 的三个用例、`TestListPageShortBucketName`、`TestMpOffsetHeaderLi
 - `go test -race ./...`，包括真实 `SIGKILL` 的 journal 测试（它的假 S3 已经改成 V1）。
 - `go vet`；`gofmt -l` 只查改过的文件。
 - 搜残留：`ListObjectsV2|ListAPIVersion|list_api_version|ContinuationToken|continuationToken|startAfter|FetchOwner` 在 `*.go`、`AGENTS.md`、`README.md`、`requirement.md` 里应为零；`token` 只剩 §7.5 的实跑记录。
-- 本地 minio 上跑 `-run RealS3`（另起端口，不碰已有的三个实例）。这是仓库里的真 S3 测试第一次走 V1。
+- 本地 minio 上跑 `-run RealS3`（另起端口，不碰已有的三个实例）。这是仓库里的真 S3 测试第一次走 V1。原有的 `TestRowsFeedBackRealS3` 和 `TestBackupRelayRealS3` 一页就列完，所以另加 `TestScanPagesWithV1RealS3`：`max_keys=1`，在真 S3 上逐页翻完一个前缀，`encoding_type_url` 开和关各一次。
 - 私有存储上的冒烟要用户来跑：确认能翻完整个桶、结果落在 owner 目录下。
 
 ## 7. 留给执行者的
