@@ -146,6 +146,11 @@ func (c *Checker) SetJournal(j *JournalTracker) {
 //     to it and is recorded unverified in mp.txt, never claimed clean — and
 //     run.log gets a line. (A row whose type disagrees with the HEAD is
 //     necessarily this case.)
+//   - the row's ETag, but offsets that do not fit the object (one at or
+//     beyond its size): the row's offsets are wrong, so they are not probed
+//     at; the object is recorded unverified in mp.txt the same way, and
+//     run.log gets a line. Offsets that are wrong but inside the object
+//     cannot be told from right ones and are probed at as they stand.
 func (c *Checker) Handle(task VerifyTask) {
 	if c.journal != nil {
 		// Terminal AFTER the body pushed the result line into its output
@@ -185,6 +190,19 @@ func (c *Checker) Handle(task VerifyTask) {
 				task.Key, task.LineETag, etag)
 			task.IsMultipart = !isNormalETag(etag)
 			task.Offsets = nil
+		} else if task.IsMultipart && size > 0 && !offsetsFitSize(task.Offsets, size) {
+			// The ETag is the row's, so the offsets are meant for this
+			// object — but they do not fit it: a part starts inside the
+			// object, so an offset at or beyond its size is no boundary. A
+			// hand-written row can carry one (the rows of mp.txt and
+			// list_parse_failed.txt get their offsets by hand). Probing only
+			// at the offsets that do fit would pass a corrupt object as
+			// clean, so this row is not trusted either: recorded unverified
+			// in mp.txt. Offsets that are wrong but inside the object cannot
+			// be told from right ones.
+			log.Printf("check-file: the row's offsets do not fit the object of %d bytes, they are not used: key=%q offsets=%v",
+				size, task.Key, task.Offsets)
+			task.Offsets = nil
 		}
 	}
 	// An empty object holds no bytes, so it cannot hold leftover upload
@@ -203,6 +221,19 @@ func (c *Checker) Handle(task VerifyTask) {
 		return
 	}
 	c.verify(task)
+}
+
+// offsetsFitSize says whether every part offset lies inside an object of
+// size bytes: a part is at least one byte long, so each offset is below the
+// size. Call it for a non-empty object only. An empty one has the single
+// offset 0, and Handle records it as clean without probing.
+func offsetsFitSize(offs []int64, size int64) bool {
+	for _, off := range offs {
+		if off >= size {
+			return false
+		}
+	}
+	return true
 }
 
 // verify routes task to probe-and-route. Multipart + nil Offsets means there

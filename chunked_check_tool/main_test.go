@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -98,6 +100,80 @@ func TestRunCheckFileDispatch(t *testing.T) {
 	const wrongBucketRow = "wrongbucket\x1fk\x1f0123456789abcdef0123456789abcdef"
 	if !strings.Contains(string(content), wrongBucketRow) {
 		t.Errorf("parse_failed.txt = %q, want substring %q", string(content), wrongBucketRow)
+	}
+}
+
+// TestRunCheckFileOffsetsBeyondSize — a -check-file row carries the part
+// offsets, and the checker probes at each of them and nowhere else. A row
+// whose offsets do not fit the object (one at or beyond its size) is
+// therefore not trusted once the HEAD has given the size: the object is
+// recorded unverified in mp.txt, as one whose ETag changed is. Until
+// 2026-12-01 such a row was probed at the offsets that did fit and, when
+// those were clean, recorded in ok_mp.txt. The object here is corrupt — its
+// second part opens with a chunk-signature header — and two of the three
+// rows passed it as clean. Offsets that are merely wrong but inside the
+// object cannot be told from right ones; nothing catches those.
+func TestRunCheckFileOffsetsBeyondSize(t *testing.T) {
+	const partSize = 5 << 20
+	const size = partSize + 1<<20
+	const etag = "0123456789abcdef0123456789abcdef-2"
+	head := chunkSigHeader()
+	content := append(filler(partSize, 1), append([]byte(head), filler(1<<20-len(head), 2)...)...)
+	mpRow := "srcbucket\x1fmp-x\x1f" + etag
+
+	for _, tc := range []struct {
+		name    string
+		offsets string
+		file    string // where the object ends up, under _unknown/
+		row     string // its one row there
+		corrupt string // the corrupt_mp count the summary gives
+	}{
+		{"offset beyond the size", "0\x1f" + strconv.FormatInt(size+90000000, 10), "mp.txt", mpRow, "0"},
+		{"offset equal to the size", "0\x1f" + strconv.FormatInt(size, 10), "mp.txt", mpRow, "0"},
+		{"the real offsets", "0\x1f" + strconv.FormatInt(partSize, 10), "corrupted_mp.txt", mpRow + "\x1f0\x1f" + strconv.FormatInt(partSize, 10), "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// run() logs through the standard logger; keep it out of the test log.
+			var logs bytes.Buffer
+			oldWriter, oldFlags := log.Writer(), log.Flags()
+			log.SetOutput(&logs)
+			log.SetFlags(0)
+			t.Cleanup(func() { log.SetOutput(oldWriter); log.SetFlags(oldFlags) })
+
+			f := newFakeBackupS3Server(t)
+			f.objects["mp-x"] = fakeBackupObject{ETag: etag, Content: content}
+			host := strings.TrimPrefix(f.srv.URL, "http://")
+			dir := t.TempDir()
+			cfg := &Config{
+				Endpoints: []string{host}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir,
+				IsCheck: true, ProgressInterval: 1000, CheckConcurrency: 1, ListConcurrency: 1,
+			}
+			checkPath := filepath.Join(dir, "check.txt")
+			if err := os.WriteFile(checkPath, []byte("srcbucket\x1fmp-x\x1f"+etag+"\x1f"+tc.offsets+"\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
+				t.Fatalf("run: %v\n%s", err, buf.String())
+			}
+			if out := buf.String(); !strings.Contains(out, "ok_obj: 0 corrupt_obj: 0 ok_mp: 0 corrupt_mp: "+tc.corrupt+" check_failed: 0 mp_check_failed: 0 parse_failed: 0") {
+				t.Errorf("summary is not what this row should give:\n%s", buf.String())
+			}
+			assertFileContent(t, dir, filepath.Join("_unknown", tc.file), tc.row+"\n")
+			// The object is in that one file and no other. A file the run
+			// opened but never wrote to is fine.
+			for _, name := range []string{"mp.txt", "corrupted_mp.txt", "ok_mp.txt", "ok_objects.txt", "corrupted_objects.txt"} {
+				if name == tc.file {
+					continue
+				}
+				if data, err := os.ReadFile(filepath.Join(dir, "_unknown", name)); err == nil && len(data) > 0 {
+					t.Errorf("_unknown/%s holds a row too; the object belongs in %s only: %q", name, tc.file, data)
+				}
+			}
+			if tc.file == "mp.txt" && (!strings.Contains(logs.String(), `"mp-x"`) || !strings.Contains(logs.String(), "offsets")) {
+				t.Errorf("run.log does not say that the row's offsets were not used: %q", logs.String())
+			}
+		})
 	}
 }
 
