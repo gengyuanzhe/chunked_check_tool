@@ -13,10 +13,10 @@
 go build -o chunked_check_tool .
 
 # Linux amd64（交叉编译，目标机不需要 Go）
-GOOS=linux GOARCH=amd64 go build -o chunked_check_tool-linux-amd64 .
+GOOS=linux GOARCH=amd64 go build -o chunked_check_amd64 .
 
 # Linux arm64
-GOOS=linux GOARCH=arm64 go build -o chunked_check_tool-linux-arm64 .
+GOOS=linux GOARCH=arm64 go build -o chunked_check_arm64 .
 ```
 
 生成的二进制可直接 scp 到 Linux 服务器运行，不需要目标机安装 Go 或任何运行时依赖（静态编译）。
