@@ -41,6 +41,11 @@ func newFakeListS3() *fakeListS3 {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if r.Method == "HEAD" && r.URL.Path == "/srcbucket" {
+			// HEAD bucket (preflight probe).
+			w.WriteHeader(200)
+			return
+		}
 		if r.URL.Path == "/srcbucket" {
 			q := r.URL.Query()
 			key := q.Get("prefix") + "|" + q.Get("marker")

@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 func main() {
@@ -144,6 +147,38 @@ func orEmpty(s string) string {
 	return s
 }
 
+// preflightCheck probes every endpoint with a HEAD bucket request before the
+// scan starts. It catches configuration errors that would otherwise silently
+// fill the failure files: wrong AK/SK (403), wrong endpoint (connection
+// refused / 5xx), or a non-existent bucket (404). Any failure is returned as
+// an error; main() prints it and exits.
+func preflightCheck(cfg *Config, bucket string) error {
+	for _, ep := range cfg.Endpoints {
+		if err := preflightProbeEndpoint(cfg, bucket, ep); err != nil {
+			return fmt.Errorf("preflight: %w", err)
+		}
+	}
+	return nil
+}
+
+// preflightProbeEndpoint issues a HEAD bucket to one endpoint and returns an
+// error describing why it failed, or nil on success. Separated from
+// preflightCheck so tests can exercise the logic without os.Exit.
+func preflightProbeEndpoint(cfg *Config, bucket, ep string) error {
+	client, err := NewAWSClient(ep, cfg.AK, cfg.SK, cfg.Scheme == "https",
+		time.Duration(cfg.DialTimeout)*time.Second, time.Duration(cfg.ResponseHeaderTimeout)*time.Second)
+	if err != nil {
+		return fmt.Errorf("endpoint %s: cannot build client: %w", ep, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		return fmt.Errorf("endpoint %s failed: %w", ep, err)
+	}
+	return nil
+}
+
 // run wires NodePool, Output, Stats, Lister, and Checker workers together.
 //
 // The process installs no signal handler: a Ctrl-C or kill ends it at once,
@@ -167,6 +202,14 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	// see runBackup. Dispatched before any list/check wiring.
 	if backupFile != "" {
 		return runBackup(cfg, bucket, backupFile, stdout)
+	}
+
+	// Preflight: verify every endpoint and the bucket before starting. Catches
+	// wrong AK/SK (403), wrong endpoint (connection refused / 5xx), and
+	// non-existent bucket (404) up front instead of silently failing every
+	// request.
+	if err := preflightCheck(cfg, bucket); err != nil {
+		return err
 	}
 
 	pool := NewNodePool(cfg)
@@ -443,6 +486,9 @@ func newWorker(pool *NodePool, workerIdx int, cfg *Config, bucket string, stats 
 // (HEAD → type validation → relay). See BackupChecker for the per-task
 // routing.
 func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
+	if err := preflightCheck(cfg, bucket); err != nil {
+		return err
+	}
 	pool := NewNodePool(cfg)
 	startNodeRecovery(context.Background(), pool, cfg, bucket)
 	out, err := NewBackupOutput(cfg, bucket)

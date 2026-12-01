@@ -53,9 +53,11 @@ func TestRunEndToEnd_smoke(t *testing.T) {
 // run(): a single malformed line (bucket mismatch) is rejected before any
 // S3 GET.
 func TestRunCheckFileDispatch(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	host := strings.TrimPrefix(f.srv.URL, "http://")
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "cfg.yaml")
-	cfgContent := "endpoints:\n  - 127.0.0.1:1\n" +
+	cfgContent := "endpoints:\n  - " + host + "\n" +
 		"scheme: http\n" +
 		"ak: test\n" +
 		"sk: test\n" +
@@ -78,7 +80,7 @@ func TestRunCheckFileDispatch(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	err = run(cfg, "mybucket", "", checkPath, "", "", "", &buf)
+	err = run(cfg, "srcbucket", "", checkPath, "", "", "", &buf)
 	if err != nil {
 		t.Fatalf("run returned err: %v (want nil)", err)
 	}
@@ -272,7 +274,11 @@ func TestRunCheckFileEndToEnd(t *testing.T) {
 // reads as a completed retry.
 func TestRunCheckFileUnreadableInputFailsTheRun(t *testing.T) {
 	dir := t.TempDir()
-	cfg := &Config{Endpoints: []string{"127.0.0.1:1"}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir, IsCheck: true,
+	// Use a real fake server so preflight passes; the run must still fail
+	// when the input file does not exist.
+	f := newFakeBackupS3Server(t)
+	host := strings.TrimPrefix(f.srv.URL, "http://")
+	cfg := &Config{Endpoints: []string{host}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir, IsCheck: true,
 		CheckConcurrency: 1, ListConcurrency: 1}
 	var buf bytes.Buffer
 	err := run(cfg, "srcbucket", "", filepath.Join(dir, "no-such-file.txt"), "", "", "", &buf)

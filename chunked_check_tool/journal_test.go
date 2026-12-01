@@ -789,9 +789,11 @@ func (c *perPrefixCountingS3) ListPage(ctx context.Context, prefix, marker strin
 // create journal.txt.
 func TestJournalNotCreatedForFileInput(t *testing.T) {
 	// -check-file: file input, no journal.
+	f := newFakeBackupS3Server(t)
+	host := strings.TrimPrefix(f.srv.URL, "http://")
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "cfg.yaml")
-	cfgContent := "endpoints:\n  - 127.0.0.1:1\nscheme: http\nak: test\nsk: test\nmax_keys: 1000\n" +
+	cfgContent := "endpoints:\n  - " + host + "\nscheme: http\nak: test\nsk: test\nmax_keys: 1000\n" +
 		"list_concurrency: 2\ncheck_concurrency: 2\noutput_dir: " + dir + "\n" +
 		"progress_interval: 1000\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
@@ -806,7 +808,7 @@ func TestJournalNotCreatedForFileInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	if err := run(cfg, "mybucket", "", checkPath, "", "", "", &buf); err != nil {
+	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(cfg.OutputDir, "journal.txt")); !os.IsNotExist(err) {
@@ -857,10 +859,12 @@ func TestSnapshotEmitsCursorWithPipeOrNewlineMarker(t *testing.T) {
 // back to the default and the run completes.
 func TestRunJournalZeroIntervalUsesDefault(t *testing.T) {
 	dir := t.TempDir()
-	// The endpoint refuses connections, so the listing fails fast and the
-	// run returns on its own.
+	// Use a real fake server so preflight passes; the listing itself produces
+	// no objects so journal.txt is written empty.
+	f := newFakeBackupS3Server(t)
+	host := strings.TrimPrefix(f.srv.URL, "http://")
 	cfg := &Config{
-		Endpoints: []string{"127.0.0.1:1"},
+		Endpoints: []string{host},
 		Scheme:    "http",
 		AK:        "test",
 		SK:        "test",
@@ -868,7 +872,7 @@ func TestRunJournalZeroIntervalUsesDefault(t *testing.T) {
 		IsCheck:   true,
 	}
 	var buf bytes.Buffer
-	if err := run(cfg, "mybucket", "", "", "", "", "", &buf); err != nil {
+	if err := run(cfg, "srcbucket", "", "", "", "", "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "journal.txt")); err != nil {

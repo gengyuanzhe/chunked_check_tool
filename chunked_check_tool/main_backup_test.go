@@ -73,6 +73,9 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	q := r.URL.Query()
 	switch {
+	case r.Method == "HEAD" && path == "/srcbucket":
+		// HEAD on the bucket itself (preflight probe).
+		w.WriteHeader(200)
 	case r.Method == "HEAD":
 		obj, ok := f.objects[strings.TrimPrefix(path, "/srcbucket/")]
 		if !ok {
@@ -432,10 +435,9 @@ func TestRunBackupFileETagMismatchEndToEnd(t *testing.T) {
 	}
 }
 
-// TestRunBackupListUploadFailure — when the startup list-file upload fails
-// (unreachable endpoint), the run aborts with a descriptive error before
-// any object is processed.
-func TestRunBackupListUploadFailure(t *testing.T) {
+// TestRunBackupPreflightFailure — when the endpoint is unreachable, preflight
+// aborts with a descriptive error before any object is processed.
+func TestRunBackupPreflightFailure(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{
 		Endpoints:        []string{"127.0.0.1:1"},
@@ -446,6 +448,7 @@ func TestRunBackupListUploadFailure(t *testing.T) {
 		BackupOutputDir:  dir,
 		ProgressInterval: 1000,
 		BackupBucket:     "dstbucket",
+		DialTimeout:      2,
 	}
 	backupPath := filepath.Join(dir, "list.txt")
 	if err := os.WriteFile(backupPath, []byte("srcbucket\x1fk1\x1f0123456789abcdef0123456789abcdef\n"), 0644); err != nil {
@@ -453,8 +456,8 @@ func TestRunBackupListUploadFailure(t *testing.T) {
 	}
 	var buf bytes.Buffer
 	err := run(cfg, "srcbucket", "", "", backupPath, "", "", &buf)
-	if err == nil || !strings.Contains(err.Error(), "upload backup list") {
-		t.Fatalf("run err = %v, want upload backup list failure", err)
+	if err == nil || !strings.Contains(err.Error(), "preflight") {
+		t.Fatalf("run err = %v, want preflight failure", err)
 	}
 }
 

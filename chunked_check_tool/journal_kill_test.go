@@ -211,6 +211,12 @@ func (f *killS3) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	release := f.release
+	if r.Method == "HEAD" && r.URL.Path == "/bkt" {
+		// HEAD bucket (preflight probe). Not a LIST.
+		f.mu.Unlock()
+		w.WriteHeader(200)
+		return
+	}
 	if r.URL.Path == "/bkt" {
 		req := killRequest{kind: "list", prefix: q.Get("prefix"), marker: q.Get("marker"),
 			listType: q.Get("list-type"), delimiter: q.Get("delimiter"), maxKeys: q.Get("max-keys")}
