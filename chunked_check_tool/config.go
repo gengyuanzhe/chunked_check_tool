@@ -126,6 +126,12 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.Scheme == "" {
 		cfg.Scheme = "http"
 	}
+	// scheme is compared with "https" exactly as written (the secure flag of
+	// NewAWSClient), so any other spelling would quietly give a plain http
+	// connection: HTTPS, ftp and http:// alike.
+	if cfg.Scheme != "http" && cfg.Scheme != "https" {
+		return nil, fmt.Errorf("scheme must be http or https (got %q)", cfg.Scheme)
+	}
 	if cfg.OutputDir == "" {
 		cfg.OutputDir = "."
 	}

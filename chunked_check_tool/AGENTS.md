@@ -183,7 +183,7 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `endpoints` | 必填 | ip:port 列表，至少 1 个 |
-| `scheme` | `http` | `http` 或 `https`（后者跳过证书校验） |
+| `scheme` | `http` | `http` 或 `https`（后者跳过证书校验）。只接受这两个词，区分大小写；其他值（`HTTPS`、`ftp`、`http://` 等）启动报错 |
 | `ak` / `sk` | 必填 | SigV4 静态凭证 |
 | `list_concurrency` | `8` | 列举并发度 |
 | `check_concurrency` | `16` | 校验并发度 |

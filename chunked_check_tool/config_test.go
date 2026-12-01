@@ -110,6 +110,53 @@ func TestLoadConfig_SchemeHttps(t *testing.T) {
 	}
 }
 
+// TestLoadConfig_SchemeRange — scheme is http or https, nothing else. The
+// code compares it with "https" exactly as written, so a file that said
+// HTTPS or Https got a plain http connection without a word, and ftp or
+// http:// the same; until 2026-12-01 none of them was rejected. An absent
+// key is http.
+func TestLoadConfig_SchemeRange(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string // the YAML text after "scheme:", "" when the key is absent
+		want  string // the scheme LoadConfig gives; "" when it must refuse the file
+	}{
+		{"absent", "", "http"},
+		{"http", "http", "http"},
+		{"https", "https", "https"},
+		{"ftp", "ftp", ""},
+		{"HTTP", "HTTP", ""},
+		{"HTTPS", "HTTPS", ""},
+		{"Https", "Https", ""},
+		{"http://", "http://", ""},
+		{"ws", "ws", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cfg.yaml")
+			content := "endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n"
+			if tc.value != "" {
+				content += "scheme: " + tc.value + "\n"
+			}
+			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "scheme must be http or https") || !strings.Contains(err.Error(), tc.value) {
+					t.Fatalf("scheme %q: err = %v, want one that says scheme must be http or https and names the value", tc.value, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("scheme %q: %v", tc.value, err)
+			}
+			if cfg.Scheme != tc.want {
+				t.Errorf("scheme %q: LoadConfig gives %q, want %q", tc.value, cfg.Scheme, tc.want)
+			}
+		})
+	}
+}
+
 func TestLoadConfig_MultipartCheckMode(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")

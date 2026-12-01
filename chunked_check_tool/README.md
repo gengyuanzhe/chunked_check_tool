@@ -89,7 +89,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `endpoints` | 必填 | S3 节点 ip:port 列表，至少 1 个 |
-| `scheme` | `http` | `https` 时跳过 TLS 证书校验 |
+| `scheme` | `http` | `http` 或 `https`（后者跳过 TLS 证书校验）。只接受这两个词，区分大小写，其他值启动报错 |
 | `ak` / `sk` | 必填 | 访问凭证（SigV4 静态凭证） |
 | `list_concurrency` | `8` | 列举 worker 数 |
 | `check_concurrency` | `16` | 校验 worker 数 |
