@@ -315,7 +315,7 @@ head -c 65536 /dev/urandom >> /tmp/chunked-e2e/seed/corrupted.bin
 cd /Users/gengyuanzhe/code/S3/golang/chunked_check_tool/chunked_check_tool
 go run /tmp/chunked-e2e/mp-seed/main.go 127.0.0.1:9100 testbucket
 
-# 5. 写 cfg（is_check=true；多段检查关闭，主扫描把多段对象记进 mp.txt）
+# 5. 写 cfg（多段检查关闭，主扫描把多段对象记进 mp.txt）
 cat > /tmp/chunked-e2e/cfg.yaml <<'EOF'
 endpoints:
   - 127.0.0.1:9100
@@ -326,7 +326,6 @@ list_concurrency: 2
 check_concurrency: 4
 output_dir: /tmp/chunked-e2e/out
 output_dir_timestamp: false
-is_check: true
 is_success_log: true
 multipart_check_mode: 0
 max_keys: 1000
@@ -470,7 +469,7 @@ testbucket<US>mp/clean.bin<US><ETAG corrupted/corrupted.bin>
 testbucket<US>no-such-key<US><ETAG corrupted/corrupted.bin>
 testbucket<US>bad<US><ETAG data/2026/01/file_01.bin>-1<US>100
 EOF
-# cfg 关键项：is_check，multipart_check_mode: 0（-check-file 恒写 ok_objects/ok_mp，无需开两个 success_log）
+# cfg 关键项：multipart_check_mode: 0（-check-file 恒写 ok_objects/ok_mp，无需开两个 success_log）
 # （0 验证文件模式无视该配置——mp 输出照常开启，offsets 来自输入行）
 /tmp/chunked_check_tool -c cfg.yaml -bkt testbucket -check-file /tmp/chunked-e2e/check-input.txt
 ```
@@ -652,7 +651,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 # 数据准备（在 7.1 基础 6 对象 + 7.3 bulk2 6000 之上）：
 #   data/2026/02/ 单前缀 3000 对象（3 页，练分页）+ 000multi/ 单前缀 8000 对象（8 页，练中途 cursor）
 #   —— mc cp --recursive . 会把 "." 目录本身嵌一层，实际键为 000multi/000multi/obj_*，无碍
-# cfg 需 is_check: true + is_success_log: true（完备性并集要 ok_objects.txt 的逐对象行）
+# cfg 需 is_success_log: true（完备性并集要 ok_objects.txt 的逐对象行）
 
 # 本地 minio 太快，默认 3600 秒的 tick 永远等不到：cfg-kill.yaml 里把
 # journal_checkpoint_interval_sec 设为 1（负值启动报错；不配 = 默认 3600 秒）

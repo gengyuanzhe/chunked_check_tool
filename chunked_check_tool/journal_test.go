@@ -793,7 +793,7 @@ func TestJournalNotCreatedForFileInput(t *testing.T) {
 	cfgPath := filepath.Join(dir, "cfg.yaml")
 	cfgContent := "endpoints:\n  - 127.0.0.1:1\nscheme: http\nak: test\nsk: test\nmax_keys: 1000\n" +
 		"list_concurrency: 2\ncheck_concurrency: 2\noutput_dir: " + dir + "\n" +
-		"is_check: true\nprogress_interval: 1000\n"
+		"progress_interval: 1000\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
 		t.Fatal(err)
 	}

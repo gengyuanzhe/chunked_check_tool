@@ -823,7 +823,6 @@ list_concurrency: 2
 check_concurrency: 4
 output_dir: %s
 output_dir_timestamp: false
-is_check: true
 is_success_log: true
 multipart_check_mode: 0
 max_keys: %d

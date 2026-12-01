@@ -104,6 +104,14 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
 	var cfg Config
+	// Default ON: is_check. A config file that does not have the key lists
+	// and checks. Until 2026-12-01 the zero value was left in place, so a
+	// file that merely omitted the line listed without checking anything,
+	// although README and AGENTS.md gave the default as true. Same
+	// mechanism as output_dir_timestamp below: yaml.Unmarshal only
+	// overwrites fields present in the YAML doc, so pre-setting true here
+	// means an absent key yields true while an explicit false still wins.
+	cfg.IsCheck = true
 	// Default ON: append a timestamp suffix to output_dir each run unless the
 	// user explicitly sets output_dir_timestamp: false. yaml.Unmarshal only
 	// overwrites fields present in the YAML doc, so pre-setting true here

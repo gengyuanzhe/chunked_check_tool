@@ -37,9 +37,6 @@ output_dir_timestamp: true
 # -backup-file 模式必填，不配启动即报错中止；同样受 output_dir_timestamp 控制。
 backup_output_dir: ./backup_out
 
-# true=列举+校验；false=仅列举（不校验普通对象，不写对象文件，不创建 owner 目录，仅写 list_failed.*）
-is_check: true
-
 # 是否记录正常普通对象到 <ownerID>/ok_objects.txt（-check-file 模式恒记录，不受此项控制）
 is_success_log: false
 

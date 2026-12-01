@@ -33,7 +33,7 @@ func TestRunEndToEnd_smoke(t *testing.T) {
 		"\nak: " + os.Getenv("S3_AK") +
 		"\nsk: " + os.Getenv("S3_SK") +
 		"\nlist_concurrency: 2\ncheck_concurrency: 2\nmax_keys: 1000\noutput_dir: " + dir +
-		"\nis_check: true\nis_success_log: false\nprogress_interval: 1000\n"
+		"\nis_success_log: false\nprogress_interval: 1000\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,6 @@ func TestRunCheckFileDispatch(t *testing.T) {
 		"list_concurrency: 2\n" +
 		"check_concurrency: 2\n" +
 		"output_dir: " + dir + "\n" +
-		"is_check: true\n" +
 		"is_success_log: false\n" +
 		"progress_interval: 1000\nmax_keys: 1000\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {

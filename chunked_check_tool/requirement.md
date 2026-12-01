@@ -50,7 +50,6 @@ sk: <secret-key>
 list_concurrency: 8     # 列举并发度
 check_concurrency: 16   # 校验并发度
 output_dir: ./out       # 默认当前目录
-is_check: true          # true=列举+校验, false=仅列举
 is_success_log: false   # 是否记录正常普通对象
 multipart_check_mode: 0   # 多段检查模式：0=关闭 1=offset 检查
 is_multipart_success_log: false  # 是否记录干净的多段对象

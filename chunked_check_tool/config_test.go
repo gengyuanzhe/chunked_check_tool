@@ -21,7 +21,6 @@ max_keys: 1000
 list_concurrency: 4
 check_concurrency: 8
 output_dir: ./out
-is_check: true
 is_success_log: true
 progress_interval: 50000
 obj_ch_capacity: 5000
@@ -596,6 +595,38 @@ func TestLoadConfig_RetiredListTypeIsIgnored(t *testing.T) {
 	}
 	if _, err := LoadConfig(path); err != nil {
 		t.Fatalf("a config that still carries list_type must load (the key is ignored): %v", err)
+	}
+}
+
+// TestLoadConfig_IsCheckDefaultTrue — is_check defaults to true: a config
+// file that does not have the key lists and checks. README and AGENTS.md
+// say so. Before 2026-12-01 the code gave false, so a file that merely
+// omitted the line listed without checking a single object, and ended
+// normally. An explicit true or false is still read.
+func TestLoadConfig_IsCheckDefaultTrue(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{"absent", "", true},
+		{"true", "is_check: true\n", true},
+		{"false", "is_check: false\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cfg.yaml")
+			content := "endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml
+			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.IsCheck != tc.want {
+				t.Errorf("with %q in the file: IsCheck = %v, want %v", tc.yaml, cfg.IsCheck, tc.want)
+			}
+		})
 	}
 }
 

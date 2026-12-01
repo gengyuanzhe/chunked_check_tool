@@ -68,7 +68,6 @@ list_concurrency: 8                 # 列举并发度
 check_concurrency: 16               # 检查并发度
 output_dir: ./out                   # 输出目录
 output_dir_timestamp: true         # true=output_dir 追加 _YYYYMMDD_HHMMSS 后缀（./out → ./out_20260908_175201）隔离每次运行; false=固定用 output_dir
-is_check: true                      # true=列举+校验, false=仅列举
 is_success_log: false               # 是否记录正常普通对象到 <ownerID>/ok_objects.txt
 max_keys: 1000                       # 每次 LIST 请求的最大键数（默认 1000，范围 1..1000）
 encoding_type_url: true             # true=LIST 请求带 EncodingType=url，wire 上 server 字段 URL 编码（保护 XML 反序列化免受 \x1f 等非法控制字符撕裂）
