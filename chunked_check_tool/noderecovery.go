@@ -1,12 +1,12 @@
 // noderecovery.go — background recovery of isolated nodes.
 //
-// Isolation is permanent for the process lifetime by default (AGENTS §4.10)
-// — too harsh for hour-long runs where an ops restart of one node's S3
-// process would cost its capacity until the run ends. When
-// node_recover_probe_interval > 0 a background prober re-admits an isolated
-// node after nodeRecoverSuccesses consecutive healthy probes, resetting its
-// fault count so the node must accumulate a fresh threshold of faults to be
-// isolated again.
+// Isolation would last for the life of the process — too harsh for
+// hour-long runs where an ops restart of one node's S3 process would cost
+// its capacity until the run ends. So a background prober (AGENTS.md §4,
+// invariant 10) re-admits an isolated node after nodeRecoverSuccesses
+// consecutive healthy probes, one round every node_recover_probe_interval
+// seconds (60 unless configured), resetting its fault count so the node
+// must accumulate a fresh threshold of faults to be isolated again.
 package main
 
 import (
@@ -61,8 +61,9 @@ func recoveryRound(pool *NodePool, probe func(idx int) bool, successes map[int]i
 // startNodeRecovery launches the background prober goroutine. An interval
 // <= 0 starts no prober, so isolation is permanent for the process
 // lifetime; a loaded config never carries one, because LoadConfig fills 0
-// with the default. The goroutine exits on
-// ctx cancellation (SIGINT/SIGTERM or run end).
+// with the default. Both callers pass context.Background(), which nothing
+// cancels, and the tool installs no signal handler, so the goroutine runs
+// until the process ends — by Ctrl-C or a kill, like everything else.
 func startNodeRecovery(ctx context.Context, pool *NodePool, cfg *Config, bucket string) {
 	if cfg.NodeRecoverProbeInterval <= 0 {
 		return

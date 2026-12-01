@@ -94,7 +94,7 @@ progress_interval: 5000  # 进度打印阈值（约，性能优先）
 2. **统计 list 的时延和程序运行的总时延**（见上方统计字段）。
 3. **列举/校验失败分流**：列举失败和校验失败**分别**写入 `list_failed.txt` 和 `check_failed.txt`，支持后续另行处理。checker goroutine 绝不因错误退出（否则 `objCh` 无人消费、list worker 永久阻塞）。
 4. **进度打印**：stdout 每处理约 `progress_interval` 个对象打印一行，不要过多但得有。打印节奏不要求精确到 `progress_interval`，大约在这个数字就好，**以性能优先**（每 worker 本地计数器，避免 per-obj atomic 开销）。
-5. **S3 客户端**：用 `github.com/minio/minio-go/v7`（MinIO SDK v7，非 AWS SDK）。配置文件里指定 `scheme`（http/https，https 时 `InsecureSkipVerify=true` 忽略证书）。
-6. **性能优先但保持可读性**：关注长连接复用（minio-go 自带连接池，不要自建）、文件写入性能（`bufio.Writer` 包裹）、合理的 channel 容量、避免每对象分配。但**不要为了性能把代码变得过于复杂**——如果要写一段很复杂难读的代码（如手写内存池、unsafe、复杂 lock-free 结构），**需要提前向我请求确认**，不要直接写。可读性 > 微优化。
+5. **S3 客户端**：用 `github.com/aws/aws-sdk-go-v2`（AWS SDK v2，path-style 寻址）。不用 minio-go：它在客户端按 3–63 字符的规则拒绝私有存储接受的短桶名。配置文件里指定 `scheme`（http/https，https 时 `InsecureSkipVerify=true` 忽略证书）。
+6. **性能优先但保持可读性**：关注长连接复用（aws SDK 的 `http.Transport` 自带连接池，不要自建）、文件写入性能（`bufio.Writer` 包裹）、合理的 channel 容量、避免每对象分配。但**不要为了性能把代码变得过于复杂**——如果要写一段很复杂难读的代码（如手写内存池、unsafe、复杂 lock-free 结构），**需要提前向我请求确认**，不要直接写。可读性 > 微优化。
 7. **启动配置打印 + run.log**：进程启动后把所有配置项（ak/sk 屏蔽为 `***`）和 CLI 参数（bucket/prefix）打印到 stdout；同时 stdout 与 stderr 都 tee 到 `<output_dir>/run.log`（append 模式，支持断点续跑）。进度行、节点故障告警、最终 summary 都进 run.log，方便事后排查。
 8. **结果文件行格式**：所有结果/处理文件统一用 `\x1f`（ASCII Unit Separator）作字段分隔，server 字段（key/prefix/marker/ETag）按 S3 `encoding-type=url` 的编码规则转义（字母、数字和 `- _ . / *` 原样，空格 `+`，其余 `%XX`；与 wire 上的名字、`aws s3api list-objects --encoding-type url` 打印的名字逐字节相同）。per-owner 结果文件（`corrupted_objects.txt`/`mp.txt`/`corrupted_mp.txt`/`ok_mp.txt`/`ok_objects.txt`）每行 `bucket\x1f<escaped-key>\x1f<escaped-etag>`（第三个字段是对象的 ETag：普通对象 `<md5>`，多段对象 `<md5>-<partcnt>`）（bucket 来自 CLI 不转义）；处理文件（`list_failed`/`check_failed`/`mp_check_failed` 的 .txt）同样用 `\x1f` 分隔，只存 key/prefix/ETag；.log 已含 `bucket` 字段。`corrupted_mp.txt` 在 mode=1/文件输入模式带真实 offsets（`bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1f...`）。

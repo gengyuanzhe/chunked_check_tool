@@ -308,8 +308,9 @@ func (c *S3Client) ListPage(ctx context.Context, prefix, marker string, delim bo
 	}
 	result, err := c.listPageOnce(ctx, prefix, marker, delimiter, maxKeys)
 	if err != nil && isNodeFaultErr(err) && c.handleNodeFault() {
-		// Node fault: retried on a new node when isolated, else on the same
-		// node (below the isolate threshold — transient blip).
+		// Node fault: the retry goes to another node — a fresh draw from
+		// the pool once this one is isolated, otherwise the next live one.
+		// handleNodeFault says when there is none.
 		result, err = c.listPageOnce(ctx, prefix, marker, delimiter, maxKeys)
 	}
 	if err != nil {
