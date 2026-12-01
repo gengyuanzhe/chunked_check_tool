@@ -60,14 +60,20 @@ func (p *ProgressPrinter) SetQueueSnapshotProvider(fn func() QueueSnapshot) {
 // worker's local accumulated value since the last print. The snapshot
 // fields are read atomically here (once per threshold crossing), never
 // per-object.
-func (p *ProgressPrinter) MaybePrint(stats *Stats, label string, count int) {
+func (p *ProgressPrinter) MaybePrint(stats *Stats, label string, count int, workerID string) {
 	snap := stats.Snapshot()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// Worker ID (list-id= / check-id= / back-id=) goes right after [progress].
+	header := "[progress]"
+	if workerID != "" {
+		header += " " + workerID
+	}
 	switch p.mode {
 	case ModeCheckFile:
 		fmt.Fprintf(p.w,
-			"[progress] read=%d ok_obj=%d corrupt_obj=%d ok_mp=%d corrupt_mp=%d check_failed=%d mp_check_failed=%d get_calls=%d get_avg_ms=%.2f (%s=%d)",
+			"%s read=%d ok_obj=%d corrupt_obj=%d ok_mp=%d corrupt_mp=%d check_failed=%d mp_check_failed=%d get_calls=%d get_avg_ms=%.2f (%s=%d)",
+			header,
 			snap.ReadLines,
 			snap.OkObjects, snap.CorruptedObjects,
 			snap.OkMp, snap.CorruptedMp,
@@ -75,7 +81,8 @@ func (p *ProgressPrinter) MaybePrint(stats *Stats, label string, count int) {
 			snap.GetCalls, snap.GetAvgLatencyMs, label, count)
 	case ModeBackup:
 		fmt.Fprintf(p.w,
-			"[progress] read=%d list_failed=%d backup_ok=%d backup_failed=%d backup_mismatch=%d get_calls=%d get_avg_ms=%.2f (%s=%d)",
+			"%s read=%d list_failed=%d backup_ok=%d backup_failed=%d backup_mismatch=%d get_calls=%d get_avg_ms=%.2f (%s=%d)",
+			header,
 			snap.ReadLines,
 			snap.ListFailed, snap.BackupOk, snap.BackupFailed,
 			snap.BackupMismatch,
@@ -86,7 +93,8 @@ func (p *ProgressPrinter) MaybePrint(stats *Stats, label string, count int) {
 		// the global list_avg_ms — early spikes dilute a global average
 		// until it hides current-batch server health.
 		fmt.Fprintf(p.w,
-			"[progress] list_all=%d list_obj=%d list_mp=%d ok_obj=%d corrupt_obj=%d ok_mp=%d corrupt_mp=%d list_failed=%d list_parse_failed=%d check_failed=%d mp_check_failed=%d list_calls=%d list_avg_ms=%.2f latency_avg_ms=%.2f latency_max_ms=%.2f get_calls=%d get_avg_ms=%.2f (%s=%d)",
+			"%s list_all=%d list_obj=%d list_mp=%d ok_obj=%d corrupt_obj=%d ok_mp=%d corrupt_mp=%d list_failed=%d list_parse_failed=%d check_failed=%d mp_check_failed=%d list_calls=%d list_avg_ms=%.2f latency_avg_ms=%.2f latency_max_ms=%.2f get_calls=%d get_avg_ms=%.2f (%s=%d)",
+			header,
 			snap.ListedAll, snap.ListedObjects, snap.ListedMp,
 			snap.OkObjects, snap.CorruptedObjects,
 			snap.OkMp, snap.CorruptedMp,
@@ -123,12 +131,13 @@ type localCounter struct {
 	n        int
 	interval int
 	printer  *ProgressPrinter
+	workerID string
 }
 
 func (lc *localCounter) incr(stats *Stats, label string) {
 	lc.n++
 	if lc.n >= lc.interval {
-		lc.printer.MaybePrint(stats, label, lc.n)
+		lc.printer.MaybePrint(stats, label, lc.n, lc.workerID)
 		lc.n = 0
 	}
 }

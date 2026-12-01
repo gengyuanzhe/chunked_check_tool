@@ -489,7 +489,7 @@ func TestRunBackupProgressLine(t *testing.T) {
 		t.Fatalf("run returned err: %v", err)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "[progress] read=") {
+	if !strings.Contains(out, "[progress]") || !strings.Contains(out, " read=") {
 		t.Errorf("no backup progress line in output:\n%s", out)
 	}
 	// A task is only handed to a worker after its line was read, so the

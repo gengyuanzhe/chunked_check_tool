@@ -11,7 +11,7 @@ func TestProgressLocalCounter(t *testing.T) {
 	s := NewStats()
 	var buf bytes.Buffer
 	pp := NewProgressPrinter(&buf, ModeListCheck)
-	lc := &localCounter{interval: 3, printer: pp}
+	lc := &localCounter{interval: 3, printer: pp, workerID: "check-id=1"}
 	for i := 0; i < 7; i++ {
 		lc.incr(s, "checked")
 	}
@@ -20,18 +20,37 @@ func TestProgressLocalCounter(t *testing.T) {
 	if strings.Count(out, "[progress]") != 2 {
 		t.Errorf("expected 2 progress lines, got:\n%s", out)
 	}
+	// Each line must carry the worker ID right after [progress].
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if !strings.HasPrefix(line, "[progress] check-id=1 ") {
+			t.Errorf("progress line should start with [progress] check-id=1, got:\n%s", line)
+		}
+	}
 }
 
 func TestProgressNoPrintBelowInterval(t *testing.T) {
 	s := NewStats()
 	var buf bytes.Buffer
 	pp := NewProgressPrinter(&buf, ModeListCheck)
-	lc := &localCounter{interval: 1000, printer: pp}
+	lc := &localCounter{interval: 1000, printer: pp, workerID: "list-0"}
 	for i := 0; i < 100; i++ {
 		lc.incr(s, "listed")
 	}
 	if buf.Len() != 0 {
 		t.Errorf("should not print, got %q", buf.String())
+	}
+}
+
+func TestProgressWorkerIDOmittedWhenEmpty(t *testing.T) {
+	s := NewStats()
+	s.AddListCall(1_000_000)
+	var buf bytes.Buffer
+	pp := NewProgressPrinter(&buf, ModeListCheck)
+	pp.MaybePrint(s, "checked", 100, "")
+	out := buf.String()
+	// No id field, just [progress] followed by the metrics.
+	if strings.Contains(out, "list-id=") || strings.Contains(out, "check-id=") || strings.Contains(out, "back-id=") {
+		t.Errorf("empty workerID should not print any id field:\n%s", out)
 	}
 }
 
@@ -53,7 +72,7 @@ func TestProgressPrintsQueueLengths(t *testing.T) {
 			MpCheckFailed: 8,
 		}
 	})
-	pp.MaybePrint(s, "checked", 100)
+	pp.MaybePrint(s, "checked", 100, "")
 	out := buf.String()
 	for _, want := range []string{
 		`list_all=0`,
@@ -87,7 +106,7 @@ func TestProgressNoQueueLengthsWhenProvidersNil(t *testing.T) {
 	var buf bytes.Buffer
 	pp := NewProgressPrinter(&buf, ModeListCheck)
 	// no SetQueueSnapshotProvider call
-	pp.MaybePrint(s, "checked", 100)
+	pp.MaybePrint(s, "checked", 100, "")
 	out := buf.String()
 	if strings.Contains(out, "q=") {
 		t.Errorf("progress line should not contain queue fields when provider is nil\nfull line:\n%s", out)
@@ -115,7 +134,7 @@ func TestProgressBackupMode(t *testing.T) {
 			Prefix: 7, CorruptedObjects: 1, OkMp: 2, CorruptedMp: 6, CheckFailed: 8, OkObjects: 9,
 		}
 	})
-	pp.MaybePrint(s, "backed", 50)
+	pp.MaybePrint(s, "backed", 50, "")
 	out := buf.String()
 	for _, want := range []string{
 		`read=300`,
@@ -169,7 +188,7 @@ func TestProgressCheckFileMode(t *testing.T) {
 			Prefix: 7, BackupOk: 1, BackupFailed: 3, Mismatch: 4,
 		}
 	})
-	pp.MaybePrint(s, "checked", 100)
+	pp.MaybePrint(s, "checked", 100, "")
 	out := buf.String()
 	for _, want := range []string{
 		`read=2000`,

@@ -261,7 +261,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 		for i := 0; i < cfg.CheckConcurrency; i++ {
 			checkWg.Add(1)
 			workerS3 := newWorker(pool, i+cfg.ListConcurrency, cfg, bucket, stats, debugLogger, listLogger)
-			lc := &localCounter{interval: cfg.ProgressInterval, printer: printer}
+			lc := &localCounter{interval: cfg.ProgressInterval, printer: printer, workerID: fmt.Sprintf("check-id=%d", i)}
 			go func(w S3API, lc *localCounter) {
 				defer checkWg.Done()
 				c := NewChecker(w, out, stats, cfg)
@@ -309,7 +309,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 		for i := 0; i < cfg.ListConcurrency; i++ {
 			listWg.Add(1)
 			workerS3 := newWorker(pool, i, cfg, bucket, stats, debugLogger, listLogger)
-			lc := &localCounter{interval: cfg.ProgressInterval, printer: printer}
+			lc := &localCounter{interval: cfg.ProgressInterval, printer: printer, workerID: fmt.Sprintf("list-id=%d", i)}
 			onObject := func() { lc.incr(stats, "listed") }
 			go lister.Run(&listWg, objCh, i, workerS3, onObject)
 		}
@@ -484,7 +484,7 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 	for i := 0; i < cfg.CheckConcurrency; i++ {
 		wg.Add(1)
 		workerS3 := newWorker(pool, i, cfg, bucket, stats, nil, out.ListLogger())
-		lc := &localCounter{interval: cfg.ProgressInterval, printer: printer}
+		lc := &localCounter{interval: cfg.ProgressInterval, printer: printer, workerID: fmt.Sprintf("back-id=%d", i)}
 		go func(w S3API, lc *localCounter) {
 			defer wg.Done()
 			c := NewBackupChecker(w, out, stats, cfg)
