@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -106,6 +107,11 @@ func TestIsNodeFaultErr(t *testing.T) {
 		{"no such host", errors.New("no such host"), true},
 		{"conn reset", errors.New("read tcp 10.0.0.1:1->10.0.0.2:9000: connection reset by peer"), true},
 		{"EOF", errors.New("unexpected EOF"), true},
+		// The two timeouts the transport imposes itself. Their text alone
+		// must be enough to make them node faults, so that the retry moves
+		// to another node whatever the error type underneath.
+		{"TLS handshake timeout", errors.New(`Get "https://10.0.0.2:9000/bkt": net/http: TLS handshake timeout`), true},
+		{"response header timeout", errors.New(`Get "http://10.0.0.2:9000/bkt": net/http: timeout awaiting response headers`), true},
 		{"5xx InternalError", fakeS3Err(500, "InternalError", "", ""), true},
 		{"5xx SlowDown", fakeS3Err(503, "SlowDown", "", ""), true},
 		{"4xx NoSuchKey", fakeS3Err(404, "NoSuchKey", "", ""), false},
@@ -905,5 +911,83 @@ func TestS3ClientMultipartPartError(t *testing.T) {
 	_, err = c.UploadPart(context.Background(), "dstbucket", "k", uploadID, 1, strings.NewReader("x"), 1)
 	if err == nil {
 		t.Fatal("expected error for 500 part upload")
+	}
+}
+
+// TestNewAWSClientCapsTheTLSHandshake — the tool builds its own transport
+// instead of using the SDK's, so it has to set the limits itself. The SDK's
+// default transport caps the TLS handshake at 10 seconds; without the cap a
+// node that accepts the connection and never answers the handshake hangs
+// the worker forever.
+func TestNewAWSClientCapsTheTLSHandshake(t *testing.T) {
+	client, err := NewAWSClient("127.0.0.1:1", "ak", "sk", true, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc, ok := client.Options().HTTPClient.(*http.Client)
+	if !ok {
+		t.Fatalf("HTTPClient = %T, want *http.Client", client.Options().HTTPClient)
+	}
+	tr, ok := hc.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport = %T, want *http.Transport", hc.Transport)
+	}
+	if tr.TLSHandshakeTimeout != 10*time.Second {
+		t.Errorf("TLSHandshakeTimeout = %v, want 10s", tr.TLSHandshakeTimeout)
+	}
+}
+
+// TestListPageTimesOutOnANodeThatNeverAnswers — response_header_timeout is
+// what bounds a LIST. A node that accepts the request and never answers is
+// cut off once the timeout has passed, the failure counts as a node fault,
+// and the retry is served by another node.
+func TestListPageTimesOutOnANodeThatNeverAnswers(t *testing.T) {
+	hung := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done() // never answer; return once the client gives up
+	}))
+	t.Cleanup(hung.Close)
+	hungHost := strings.TrimPrefix(hung.URL, "http://")
+	const timeout = 200 * time.Millisecond
+
+	// Alone: the call fails once the timeout has passed, as a node fault.
+	client, err := NewAWSClient(hungHost, "ak", "sk", false, 0, timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := NewS3Client(client, "bkt", NewStats(), nil, -1, &Config{})
+	// The deadline is only a backstop: it keeps a broken timeout from
+	// hanging the test. The cut must come from response_header_timeout,
+	// long before it.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, _, _, err = w.ListPage(ctx, "p", "", true, 10)
+	if err == nil {
+		t.Fatal("a node that never answers was waited on until it answered: the LIST must be cut off")
+	}
+	if d := time.Since(start); d > 8*time.Second {
+		t.Errorf("the LIST took %v to fail: it was not cut off by response_header_timeout (%v), only by the test's backstop", d, timeout)
+	}
+	if !isNodeFaultErr(err) {
+		t.Errorf("a node that never answers is a node fault, so that the retry moves to another one; got: %v", err)
+	}
+
+	// With a healthy node next to it: the retry is served by that node.
+	good := newFailoverSrv(t, false)
+	pool := NewNodePool(&Config{Endpoints: []string{hungHost, good.host()}, Scheme: "http"})
+	client, err = NewAWSClient(hungHost, "ak", "sk", false, 0, timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{AK: "ak", SK: "sk"})
+	objs, _, _, err := w.ListPage(ctx, "p", "", false, 100)
+	if err != nil {
+		t.Fatalf("the LIST was not retried on the healthy node: %v", err)
+	}
+	if w.nodeIdx != 1 {
+		t.Errorf("the client stayed on the hung node: nodeIdx = %d", w.nodeIdx)
+	}
+	if len(objs) != 1 {
+		t.Errorf("objs = %v, want the one key the healthy node lists", objs)
 	}
 }

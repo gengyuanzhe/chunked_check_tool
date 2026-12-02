@@ -125,6 +125,10 @@ type UploadedPart struct {
 	ETag       string
 }
 
+// tlsHandshakeTimeout caps one TLS handshake. Fixed: it is the SDK's default
+// for its own transport, and no run ever wants a different one.
+const tlsHandshakeTimeout = 10 * time.Second
+
 // NewAWSClient constructs an aws-sdk-go-v2 s3.Client bound to a single
 // endpoint. minio-go rejected bucket names shorter than 3 chars client-side
 // (the S3 3-63 naming rule) before any request left the process, which made
@@ -135,9 +139,16 @@ type UploadedPart struct {
 // transport skips TLS verification (typical for internal nodes with
 // self-signed certs). dialTimeout caps a single TCP dial attempt (0 =
 // net/http default); headerTimeout caps waiting for response headers after
-// the request is sent (0 = net/http default). Both bound black-hole /
-// hung-server scenarios that the OS default SYN retries would otherwise
-// hang for ~75-127s.
+// the request is sent (0 = no bound). Both bound black-hole / hung-server
+// scenarios that the OS default SYN retries would otherwise hang for
+// ~75-127s. headerTimeout is the only bound LIST, HEAD and GET have: none
+// of them carries a timeout of its own, so that this one setting decides
+// for all of them (TestReadsCarryNoTimeoutOfTheirOwn).
+// The TLS handshake is capped at a fixed 10 seconds
+// (tlsHandshakeTimeout), the SDK's own default: this transport replaces the
+// SDK's, so nothing else would set it, and a node that accepts the
+// connection and never answers the handshake would hang the worker forever.
+// It only comes into play with scheme https.
 //
 // The client is built via s3.New with fully explicit options (no
 // LoadDefaultConfig): env vars and ~/.aws/config must never leak into a
@@ -160,6 +171,7 @@ func NewAWSClient(endpoint, ak, sk string, secure bool, dialTimeout, headerTimeo
 	tr := &http.Transport{
 		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: tlsHandshakeTimeout,
 	}
 	if dialTimeout > 0 {
 		tr.DialContext = (&net.Dialer{Timeout: dialTimeout}).DialContext
@@ -626,9 +638,9 @@ func (c *S3Client) RangeGetAt(ctx context.Context, key string, offset, length in
 	return body, err
 }
 
+// rangeGetAtOnce carries no timeout of its own: like every read it is
+// bounded by response_header_timeout alone (TestReadsCarryNoTimeoutOfTheirOwn).
 func (c *S3Client) rangeGetAtOnce(ctx context.Context, key string, offset, length int64) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	out, err := c.api.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(key),
@@ -660,9 +672,9 @@ func (c *S3Client) HeadObject(ctx context.Context, key string) (string, int64, e
 	return trimETagQuotes(etag), size, nil
 }
 
+// headObjectOnce carries no timeout of its own: like every read it is
+// bounded by response_header_timeout alone (TestReadsCarryNoTimeoutOfTheirOwn).
 func (c *S3Client) headObjectOnce(ctx context.Context, key string) (string, int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	out, err := c.api.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(key),
@@ -936,7 +948,8 @@ func (c *S3Client) AbortMultipart(ctx context.Context, bucket, key, uploadID str
 //     must fall through to the heuristics below, or every dead-node dial
 //     would classify as a business error and recovery/failover would
 //     silently stop working.
-//  2. context.DeadlineExceeded (our 30s call timeouts).
+//  2. context.DeadlineExceeded (AbortMultipart's 30s limit; the reads carry
+//     no timeout of their own — response_header_timeout bounds them).
 //  3. Substring heuristics over err.Error() — transport-layer failures
 //     from the Go net stack, whether raw or wrapped by the SDK.
 func isNodeFaultErr(err error) bool {

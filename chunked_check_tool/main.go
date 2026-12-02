@@ -128,6 +128,8 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, check
 	fmt.Fprintf(w, "    is_multipart_success_log: %t\n", cfg.IsMultipartSuccessLog)
 	fmt.Fprintf(w, "    node_isolate_threshold: %d\n", cfg.NodeIsolateThreshold)
 	fmt.Fprintf(w, "    node_recover_probe_interval: %d\n", cfg.NodeRecoverProbeInterval)
+	fmt.Fprintf(w, "    dial_timeout: %d\n", cfg.DialTimeout)
+	fmt.Fprintf(w, "    response_header_timeout: %d\n", cfg.ResponseHeaderTimeout)
 	fmt.Fprintf(w, "    progress_interval_sec: %g\n", cfg.ProgressIntervalSec)
 	fmt.Fprintf(w, "    inflight_threshold_sec: %g\n", cfg.InflightThresholdSec)
 	fmt.Fprintf(w, "    max_keys: %d\n", cfg.MaxKeys)

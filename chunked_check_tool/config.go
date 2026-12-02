@@ -37,6 +37,10 @@ const defaultProgressIntervalSec = 10
 // named on the progress line.
 const defaultInflightThresholdSec = 10
 
+// defaultResponseHeaderTimeoutSec is response_header_timeout when the
+// config leaves it out.
+const defaultResponseHeaderTimeoutSec = 30
+
 type Config struct {
 	Endpoints          []string `yaml:"endpoints"`
 	Scheme             string   `yaml:"scheme"`
@@ -69,7 +73,12 @@ type Config struct {
 	NodeIsolateThreshold      int64 `yaml:"node_isolate_threshold"`
 	NodeRecoverProbeInterval  int64 `yaml:"node_recover_probe_interval"`
 	DialTimeout               int64 `yaml:"dial_timeout"`
-	ResponseHeaderTimeout     int64 `yaml:"response_header_timeout"`
+	// ResponseHeaderTimeout is how long a request waits for the server's
+	// response headers before it is given up. It bounds every request, and
+	// it is the only bound LIST, HEAD and GET have. Absent in the file is
+	// defaultResponseHeaderTimeoutSec; an explicit 0 is no timeout at all;
+	// negative is rejected. A Config built without LoadConfig has 0.
+	ResponseHeaderTimeout int64 `yaml:"response_header_timeout"`
 	// ProgressIntervalSec is the time between two progress lines. A float
 	// so that tests can tick in fractions of a second. Default 10; 0
 	// (absent) = default, negative rejected.
@@ -135,6 +144,11 @@ func LoadConfig(path string) (*Config, error) {
 	// overwrites fields present in the YAML doc, so pre-setting true here
 	// means an absent key yields true while an explicit false still wins.
 	cfg.OutputDirTimestamp = true
+	// Default 30s: response_header_timeout, the bound on every read. It has
+	// to be preset like the two above rather than filled in below, because
+	// below there is no telling an explicit 0 — no timeout at all, the
+	// operator's call — from an absent key.
+	cfg.ResponseHeaderTimeout = defaultResponseHeaderTimeoutSec
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
@@ -224,11 +238,10 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.DialTimeout < 0 {
 		return nil, fmt.Errorf("dial_timeout must be >= 0 seconds (got %d)", cfg.DialTimeout)
 	}
-	// ResponseHeaderTimeout caps how long the client waits for response headers
-	// after sending the request. Default 0 (no cap): a normal S3 server returns
-	// headers in milliseconds, and a stuck server is caught by dial_timeout on
-	// the next request's reconnect — so we don't impose a header timeout by
-	// default. Users with hung-acceptor symptoms can opt in explicitly.
+	// ResponseHeaderTimeout is the bound on every read: a server that
+	// accepts the request and never answers is given up on once it passes.
+	// The default (preset above, 30s) stands unless the file says otherwise;
+	// 0 in the file means no timeout at all.
 	if cfg.ResponseHeaderTimeout < 0 {
 		return nil, fmt.Errorf("response_header_timeout must be >= 0 seconds (got %d)", cfg.ResponseHeaderTimeout)
 	}

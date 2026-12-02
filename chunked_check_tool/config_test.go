@@ -839,3 +839,57 @@ func TestSecondsFromConfig(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadConfig_ResponseHeaderTimeout — response_header_timeout bounds
+// every read (LIST, HEAD, GET), and nothing else bounds them. Absent is 30
+// seconds. An explicit 0 means no timeout at all and must not be replaced
+// by the default. Negative is rejected.
+func TestLoadConfig_ResponseHeaderTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want int64
+		err  string
+	}{
+		{"default", "", 30, ""},
+		{"explicit", "response_header_timeout: 45\n", 45, ""},
+		{"zero means no timeout", "response_header_timeout: 0\n", 0, ""},
+		{"negative", "response_header_timeout: -1\n", 0, "response_header_timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "cfg.yaml")
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			if err := os.WriteFile(path, content, 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("expected %q error, got %v", tc.err, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ResponseHeaderTimeout != tc.want {
+				t.Errorf("ResponseHeaderTimeout = %d, want %d", cfg.ResponseHeaderTimeout, tc.want)
+			}
+		})
+	}
+}
+
+// TestPrintConfigNamesTheTimeouts — the snapshot shows the two network
+// timeouts as they are in effect. response_header_timeout is the only
+// timeout LIST, HEAD and GET have, so run.log has to say which value the
+// run went with: the default, the file's, or an explicit 0.
+func TestPrintConfigNamesTheTimeouts(t *testing.T) {
+	var buf bytes.Buffer
+	printConfig(&buf, "cfg.yaml", &Config{DialTimeout: 10, ResponseHeaderTimeout: 30}, "bkt", "", "", "", "", "", "")
+	for _, want := range []string{"\n    dial_timeout: 10\n", "\n    response_header_timeout: 30\n"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
+		}
+	}
+}
