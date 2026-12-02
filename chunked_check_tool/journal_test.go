@@ -383,7 +383,7 @@ func TestListerJournalRegistersPages(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		l.processPrefix("root/", "", objCh, fake, nil)
+		l.processPrefix("root/", "", objCh, fake)
 	}()
 	var tasks []VerifyTask
 	for len(tasks) < 4 {
@@ -439,7 +439,7 @@ func TestListerJournalPipeKeyFlowsNormally(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		l.processPrefix("root/", "", objCh, fake, nil)
+		l.processPrefix("root/", "", objCh, fake)
 	}()
 	got := map[string]bool{}
 	for i := 0; i < 2; i++ {
@@ -700,7 +700,7 @@ func TestListerEnqueuesSubPrefixesBeforeRegisteringPage(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		l.processPrefix("root/", "", objCh, fake, nil)
+		l.processPrefix("root/", "", objCh, fake)
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for tr.trackedPrefixes() == 0 {
@@ -756,7 +756,7 @@ func TestListerJournalListOnlyTerminals(t *testing.T) {
 		},
 	}}
 	objCh := make(chan VerifyTask, 8)
-	l.processPrefix("root/", "", objCh, fake, nil)
+	l.processPrefix("root/", "", objCh, fake)
 
 	if tr.trackedPrefixes() != 0 {
 		t.Errorf("done = false in list-only mode; snapshot: %+v", tr.Snapshot())
@@ -794,8 +794,7 @@ func TestJournalNotCreatedForFileInput(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "cfg.yaml")
 	cfgContent := "endpoints:\n  - " + host + "\nscheme: http\nak: test\nsk: test\nmax_keys: 1000\n" +
-		"list_concurrency: 2\ncheck_concurrency: 2\noutput_dir: " + dir + "\n" +
-		"progress_interval: 1000\n"
+		"list_concurrency: 2\ncheck_concurrency: 2\noutput_dir: " + dir + "\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -894,7 +893,7 @@ func TestListerResumeSkipsSubPrefixesOfAListedPage(t *testing.T) {
 		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextMarker: ""}},
 	}}
 	objCh := make(chan VerifyTask, 1)
-	l.processPrefix("root/", "T2", objCh, fake, nil)
+	l.processPrefix("root/", "T2", objCh, fake)
 	if items := queueItems(l.queue); containsString(items, "root/sub/") {
 		t.Errorf("a sub-prefix of a listed page was queued again: %v", items)
 	}
@@ -915,7 +914,7 @@ func TestListerEnqueuesSubPrefixesOfAnUnlistedPage(t *testing.T) {
 		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextMarker: ""}},
 	}}
 	objCh := make(chan VerifyTask, 1)
-	l.processPrefix("root/", "T2", objCh, fake, nil)
+	l.processPrefix("root/", "T2", objCh, fake)
 	if items := queueItems(l.queue); !containsString(items, "root/sub/") {
 		t.Errorf("sub-prefixes of a page that was never listed were not queued: %v", items)
 	}
@@ -931,7 +930,7 @@ func TestListerListedPageNeedsTheExactMarker(t *testing.T) {
 		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextMarker: ""}},
 	}}
 	objCh := make(chan VerifyTask, 1)
-	l.processPrefix("root/", "T2", objCh, fake, nil)
+	l.processPrefix("root/", "T2", objCh, fake)
 	if items := queueItems(l.queue); !containsString(items, "root/sub/") {
 		t.Errorf("the sub-prefix of a page with another start marker was skipped: %v", items)
 	}
@@ -950,7 +949,7 @@ func TestListerListedPageNeedsTheSameEnd(t *testing.T) {
 		"root/": {{objs: []ObjectInfo{{Key: "root/a", ETag: normal}}, prefixes: []string{"root/sub/"}, nextMarker: "OTHER"}},
 	}}
 	objCh := make(chan VerifyTask, 1)
-	l.processPrefix("root/", "T2", objCh, fake, nil)
+	l.processPrefix("root/", "T2", objCh, fake)
 	if items := queueItems(l.queue); !containsString(items, "root/sub/") {
 		t.Errorf("the sub-prefix of a page that ends elsewhere was skipped: %v", items)
 	}

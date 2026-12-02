@@ -96,19 +96,25 @@ func (l *Lister) SeedWithMarker(prefix, marker string) {
 // popped prefix is handed to the journal before the queue lock is released
 // (see onStart).
 //
-// onObject is invoked after each object is processed (sent to objCh in
-// check mode, classified locally in list-only mode). It is used by main to
-// drive per-worker progress printing. Pass nil to disable.
-func (l *Lister) Run(wg *sync.WaitGroup, objCh chan<- VerifyTask, workerIdx int, s3 S3API, onObject func()) {
+// act, when not nil, is the progress line's activity table: worker workerIdx
+// is marked busy from the moment it takes a directory until that directory
+// is done, which tells a lister holding work apart from one waiting on the
+// queue.
+func (l *Lister) Run(wg *sync.WaitGroup, objCh chan<- VerifyTask, workerIdx int, s3 S3API, act *workerPool) {
 	defer wg.Done()
-	_ = workerIdx
 	for {
 		item, ok := l.queue.Pop(l.onStart)
 		if !ok {
 			return
 		}
 		prefix, initialMarker := splitQueueItem(item)
-		l.processPrefix(prefix, initialMarker, objCh, s3, onObject)
+		if act != nil {
+			act.begin(workerIdx)
+		}
+		l.processPrefix(prefix, initialMarker, objCh, s3)
+		if act != nil {
+			act.end(workerIdx)
+		}
 		// Every prefix that is popped accounts for one Add(-1). Seed and the
 		// Mode-2 sub-prefix enqueue path do the matching Add(+1).
 		if l.inflight.Add(-1) == 0 {
@@ -166,7 +172,7 @@ func (l *Lister) recordListFailure(prefix, marker string, err error) {
 // the page that did NOT complete — the `next` of the last successful page
 // (empty when the first page failed) — so a -resume-list round skips the
 // pages that already succeeded.
-func (l *Lister) processPrefix(prefix, initialMarker string, objCh chan<- VerifyTask, s3 S3API, onObject func()) {
+func (l *Lister) processPrefix(prefix, initialMarker string, objCh chan<- VerifyTask, s3 S3API) {
 	marker := initialMarker
 	for {
 		objs, prefixes, next, err := s3.ListPage(context.Background(), prefix, marker, true, int(l.cfg.MaxKeys))
@@ -260,9 +266,6 @@ func (l *Lister) processPrefix(prefix, initialMarker string, objCh chan<- Verify
 					// the terminal event.
 					l.journal.Terminal(prefix, pageSeq)
 				}
-			}
-			if onObject != nil {
-				onObject()
 			}
 		}
 		if next == "" {

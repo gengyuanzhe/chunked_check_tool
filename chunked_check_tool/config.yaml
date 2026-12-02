@@ -65,8 +65,14 @@ node_isolate_threshold: 3
 # 工具能自动用回恢复的容量。设 0 禁用恢复（隔离在进程生命周期内永久）。
 node_recover_probe_interval: 60
 
-# stdout 进度打印阈值（约，性能优先，不要求精确）
-progress_interval: 5000
+# 进度行间隔（秒）。独立的定时器每隔这么久打一行进度，与 worker 数量、处理速度无关。
+# 行里带上一个间隔以来的速率（rate）、每类 worker 的活跃数（check_active=忙/总）；
+# 行尾 q=pfx:N obj:N 是等列举的目录数、等检查的对象数。
+progress_interval_sec: 10
+
+# 有 worker 的一个请求发出超过这么多秒还没返回时，紧跟一行 inflight 点名。
+# 这两个配置都不配或写 0 用默认 10；负值、NaN、无穷大启动报错。
+inflight_threshold_sec: 10
 
 # 每页 LIST 的 MaxKeys。可选，默认 1000，范围 1..1000（S3 wire 上限，超过会被服务端截断）。
 # 该值同时是"短响应检测"的基准——服务端返回 IsTruncated=true 但本页条目数

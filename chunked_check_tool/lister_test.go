@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestListerMode2BFSPrefixes(t *testing.T) {
@@ -470,5 +471,43 @@ func TestListerSlashSuffixKeyFlowsAsObject_ListOnly(t *testing.T) {
 	}
 	if got := stats.Snapshot().ListedObjects; got != 3 {
 		t.Errorf("ListedObjects = %d, want 3 in list-only mode (slash-suffix counted as object): snapshot=%+v", got, stats.Snapshot())
+	}
+}
+
+// TestListerRunMarksTheWorkerBusyWhileListing — Run brackets the listing of
+// each directory with begin/end on the worker pool: a lister that has taken
+// a directory counts as active until the directory is done, one waiting on
+// the queue does not.
+func TestListerRunMarksTheWorkerBusyWhileListing(t *testing.T) {
+	fake := &scriptedS3{pages: map[string][]pageResult{
+		"root/": {{objs: []ObjectInfo{{Key: "root/file1", ETag: "0123456789abcdef0123456789abcdef"}}}},
+	}}
+	dir := t.TempDir()
+	cfg := &Config{OutputDir: dir, ListConcurrency: 1, CheckConcurrency: 1, IsCheck: true}
+	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
+	if err != nil {
+		t.Fatalf("NewOutput: %v", err)
+	}
+	defer out.Close()
+	q := NewQueue()
+	lister := NewLister(q, out, NewStats(), cfg)
+
+	// Unbuffered, and nobody receives yet: the lister blocks on the send
+	// with the directory still in hand.
+	objCh := make(chan VerifyTask)
+	lister.Seed("root/")
+	act := newWorkerPool("list", 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go lister.Run(&wg, objCh, 0, fake, act)
+
+	eventually(t, 2*time.Second, "the lister to take the directory", func() bool {
+		active, _ := act.activity(10 * time.Second)
+		return active == 1
+	})
+	<-objCh
+	wg.Wait()
+	if active, _ := act.activity(10 * time.Second); active != 0 {
+		t.Errorf("the directory is done, active = %d, want 0", active)
 	}
 }

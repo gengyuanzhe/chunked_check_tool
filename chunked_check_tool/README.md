@@ -80,7 +80,8 @@ node_recover_probe_interval: 60     # 隔离节点恢复探测间隔秒数（连
 dial_timeout: 10                    # 单次 TCP 建连超时秒数（黑洞 IP 默认 10s 兜底；不配或 0 用默认 10，负值报错）
 response_header_timeout: 0           # 等服务端响应头超时秒数（0=Go 默认无超时，不兜底）
 journal_checkpoint_interval_sec: 3600 # journal 快照间隔秒数（扫描每隔这么久把所有未完成的目录整体重写一遍 journal.txt 并 fsync；默认 3600，即 1 小时，负值报错；间隔越小被杀后重做越少、写盘越多）
-progress_interval: 5000             # 进度记录间隔
+progress_interval_sec: 10            # 进度行间隔（秒）：每隔这么久打一行进度，默认 10；负值报错
+inflight_threshold_sec: 10           # 一个请求发出多少秒还没返回，就在进度行后面点名它的 worker；默认 10，负值报错
 obj_ch_capacity: 0                  # lister→checker channel 容量；0=max(check_concurrency*4, 2000)
 output_ch_capacity: 0               # output writer channel 容量；0=1024
 backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填）
@@ -110,7 +111,21 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | `dial_timeout` | `10` | 单次 TCP 建连超时（秒）：建连阶段（SYN→SYN-ACK→ACK）上限。黑洞 IP（不路由、不回 RST）场景 OS 默认 SYN 重试要 ~75s（macOS）/ ~127s（Linux），默认 10s 兜底；不配或 0 取默认 10。负值启动报错。只控制建连阶段，不影响已建立连接上的请求/响应传输 |
 | `response_header_timeout` | `0` | 等服务端响应头超时（秒）：请求发出后等 HTTP 响应头（status line + headers）的上限，不含响应体传输。服务端 accept 了 TCP 但进程挂死不响应时，这是唯一能检测的兜底。默认 `0` 不兜底（Go net/http 默认 = 无超时，永远等），用户遇到挂死服务端时显式配。负值启动报错 |
 | `journal_checkpoint_interval_sec` | `3600` | journal 快照间隔（秒）：扫描每隔该值把扫描进度写一次 `journal.txt`，被 kill -9 后最多重做一个间隔的进度。`journal.txt` 是覆盖式快照，只有还没做完的目录；每份快照把所有未完成的目录整体重写一遍并 fsync。间隔越小重做越少、写盘越多；负值启动报错 |
-| `progress_interval` | `5000` | stdout 进度打印阈值（约） |
+| `progress_interval_sec` | `10` | 进度行间隔（秒）：独立的定时器每隔这么久打一行进度，与 worker 数量、处理速度无关（见下方「进度行」）。0 与不配相同取默认 10，负值、NaN、无穷大启动报错。2026-12-02 之前叫 `progress_interval`（每个 worker 每处理多少个对象打一行）；旧配置里的那个键现在被忽略 |
+| `inflight_threshold_sec` | `10` | 一个请求发出多少秒还没返回，进度行后面就点名它的 worker（`inflight:` 行，见「进度行」）。0 与不配相同取默认 10，负值、NaN、无穷大启动报错 |
+
+### 进度行
+
+运行期间，一个独立的定时器每隔 `progress_interval_sec`（默认 10 秒）往 stdout（和 run.log）打一行进度。打多勤只由这个间隔决定，与 worker 数量、处理速度无关：
+
+    [progress] list_all=123456789 list_obj=123000000 list_mp=456789 ok_obj=122900000 corrupt_obj=1200 ok_mp=450000 corrupt_mp=300 list_failed=0 list_parse_failed=0 check_failed=0 mp_check_failed=0 list_calls=123457 list_avg_ms=12.50 latency_avg_ms=8.00 latency_max_ms=45.00 get_calls=12291200 get_avg_ms=3.20 (rate=98765/s) check_active=14/16 list_active=8/8 q=pfx:42 obj:128
+      inflight: check-3 (28s) list-7 (12s)
+
+- 前面的统计字段是该模式各项的**累计**总数；`-check-file` / `-backup-file` 模式换成 `read=` 和各自的结果计数
+- `(rate=N/s)`：上一行到这一行之间每秒处理了多少（桶模式数列举到的对象，文件输入模式数读入的行）
+- `check_active=14/16`、`list_active=8/8`（backup 模式是 `backup_active`）：**手上有活**的 worker 数 / 总数。不算在内的 worker 是在等任务。`check_active=2/16` 就是 14 个 checker 在等——列举是瓶颈；`=16/16` 是全在干活
+- `q=pfx:42 obj:128`：排队的工作。`pfx` 是等列举的目录数，`obj` 是等检查的对象数（`-check-file` / `-backup-file` 没有目录队列，只有 `q=obj:N`）。各个结果文件自己的写盘缓冲不报
+- `inflight:` 行只在有 worker 的**一个请求**发出超过 `inflight_threshold_sec`（默认 10 秒）还没返回时出现，点名是谁、多久了。正常的请求只要几毫秒，所以看到它基本就是那个节点不应答（LIST 没有单次超时，卡住会一直卡着）。计时按请求各算各的：多段对象每段一个上传请求，这一段传完就清零、下一段重新计时。一个例外：backup 模式里大个的普通对象是一个 PUT 请求传完的，传多久点名多久，属正常
 | `obj_ch_capacity` | `max(check_concurrency*4, 2000)` | lister→checker channel 容量；0 走默认 |
 | `output_ch_capacity` | `1024` | output writer channel 容量（每个结果/处理文件一个 channel）；0 走默认 |
 | `backup_bucket` | 空 | 备份目标桶名；`-backup-file` 模式必填，其他模式忽略 |
@@ -135,7 +150,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 - 无 S3 LIST，无需配 `multipart_check_mode`（offsets 来自输入行）；结果文件落在 `_unknown/` 子目录（行内无 owner）
 - **成功和失败都记录**：`ok_objects.txt` / `ok_mp.txt` 恒写，不受 `is_success_log` / `is_multipart_success_log` 控制（两个开关只管主扫描），与失败文件、备份模式一致
 - **输入文件读不出来时，进程以退出码 1 结束**：文件打不开，或读取中途出错（例如某一行超过 1 MiB 的长度上限）时，已读入的行照常处理、汇总照常打印，然后报错退出，错误信息带文件路径和出错的行号。坏行不属于这种情况：坏行写 `parse_failed.txt` 后继续
-- 进度行 `[progress] read=X ok_obj=… corrupt_obj=… ok_mp=… corrupt_mp=… check_failed=… mp_check_failed=… get_calls=… get_avg_ms=… (checked=N) q=obj:…`；汇总 `read: X` + `list_failed`（仅坏行）+ `get_calls` + `ok_obj/corrupt_obj/ok_mp/corrupt_mp/check_failed/mp_check_failed`
+- 进度行 `[progress] read=X ok_obj=… corrupt_obj=… ok_mp=… corrupt_mp=… check_failed=… mp_check_failed=… get_calls=… get_avg_ms=… (rate=N/s) check_active=忙/总 q=obj:N`（每 `progress_interval_sec` 一行，见「进度行」）；汇总 `read: X` + `list_failed`（仅坏行）+ `get_calls` + `ok_obj/corrupt_obj/ok_mp/corrupt_mp/check_failed/mp_check_failed`
 
 **收敛重试**：本模式自己也会产出更小的 `check_failed.txt` / `mp_check_failed.txt`（瞬时故障恢复后重试即可清零），循环喂回直到为空。对象在检查后被改写导致的 `mismatch.txt`（backup 模式产出）同样喂本模式重查。判断一轮是否做完，除了看失败文件，还要看退出码是 0：退出码 1 表示那一轮的输入没读完，失败文件为空也不算收敛。
 
@@ -171,7 +186,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 - 复用 `check_concurrency` 作为备份 worker 数；节点故障轮询仅覆盖请求发起阶段——流式中转一旦开始，中途故障不重试（流不可重放），整对象记为失败
 - S3 多段约束：非末段必须 ≥5MB。输入行语义是原始 part 边界（原上传本来合规）；喂入非末段小于 5MB 的行会被 S3 拒绝（EntityTooSmall）→ `backup_failed`
 - `mp.txt`（mode=0 未验证多段、`-check-file` 时 HEAD 的 ETag 和行里不一样的多段对象，或行里的 offsets 放不进对象大小的多段行）**无 offsets，无法自动中转**（ETag 终验对不上），需人工补 part 边界后走 `-check-file`/`-backup-file`；不补直接喂进去，这些行会进 `parse_failed.txt`。mode=1 ETag 解析失败的对象落到根目录 `list_parse_failed.txt`（同样无 offsets，无法自动中转）
-- 观测指标（无 S3 LIST，不显示 `list_*`）：进度行 `[progress] read=X list_failed=… backup_ok=… backup_failed=… backup_mismatch=… get_calls=… get_avg_ms=… (backed=N) q=obj:… lf:… bok:… bfail:… mm:…`；汇总 `read: X` + `list_failed` + `get_calls` + `backup_ok: N backup_failed: N backup_mismatch: N`
+- 观测指标（无 S3 LIST，不显示 `list_*`）：进度行 `[progress] read=X list_failed=… backup_ok=… backup_failed=… backup_mismatch=… get_calls=… get_avg_ms=… (rate=N/s) backup_active=忙/总 q=obj:N`（每 `progress_interval_sec` 一行，见「进度行」）；汇总 `read: X` + `list_failed` + `get_calls` + `backup_ok: N backup_failed: N backup_mismatch: N`
 - **中断恢复**：进程不拦截信号，Ctrl-C / kill 都是立即退出；重跑同一输入文件即可（探测/中转幂等，重复中转 = 覆盖写）。输入很大时用差集只重跑没备份成功的对象，见下方「kill -9 后的续跑」
 
 ### kill -9 后的续跑（`-check-file` / `-backup-file`）

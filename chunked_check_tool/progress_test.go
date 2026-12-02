@@ -2,220 +2,437 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-func TestProgressLocalCounter(t *testing.T) {
-	s := NewStats()
-	var buf bytes.Buffer
-	pp := NewProgressPrinter(&buf, ModeListCheck)
-	lc := &localCounter{interval: 3, printer: pp, workerID: "check-id=1"}
-	for i := 0; i < 7; i++ {
-		lc.incr(s, "checked")
+// syncBuffer is a bytes.Buffer that the progress ticker can write to while
+// the test reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// eventually fails the test when cond is not true within d.
+func eventually(t *testing.T, d time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
 	}
-	out := buf.String()
-	// Should print at n=3 and n=6, then reset — 2 lines total.
-	if strings.Count(out, "[progress]") != 2 {
-		t.Errorf("expected 2 progress lines, got:\n%s", out)
+}
+
+// waitClosed fails the test when ch is not closed within the deadline: a
+// test that waits for something which never comes fails instead of hanging
+// until the whole run times out.
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
 	}
-	// Each line must carry the worker ID right after [progress].
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if !strings.HasPrefix(line, "[progress] check-id=1 ") {
-			t.Errorf("progress line should start with [progress] check-id=1, got:\n%s", line)
+}
+
+func requireFields(t *testing.T, out string, wants, notWants []string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(out, want) {
+			t.Errorf("progress output missing %q\nfull:\n%s", want, out)
+		}
+	}
+	for _, notWant := range notWants {
+		if strings.Contains(out, notWant) {
+			t.Errorf("progress output should not contain %q\nfull:\n%s", notWant, out)
 		}
 	}
 }
 
-func TestProgressNoPrintBelowInterval(t *testing.T) {
-	s := NewStats()
-	var buf bytes.Buffer
-	pp := NewProgressPrinter(&buf, ModeListCheck)
-	lc := &localCounter{interval: 1000, printer: pp, workerID: "list-0"}
-	for i := 0; i < 100; i++ {
-		lc.incr(s, "listed")
+// activeOf returns how many of a pool's workers a progress line counts as
+// active.
+func activeOf(t *testing.T, line, pool string) int {
+	t.Helper()
+	m := regexp.MustCompile(`\b` + pool + `_active=(\d+)/`).FindStringSubmatch(line)
+	if m == nil {
+		t.Fatalf("no %s_active on line %q", pool, line)
 	}
-	if buf.Len() != 0 {
-		t.Errorf("should not print, got %q", buf.String())
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatal(err)
 	}
+	return n
 }
 
-func TestProgressWorkerIDOmittedWhenEmpty(t *testing.T) {
+func TestProgressLineBucketMode(t *testing.T) {
 	s := NewStats()
 	s.AddListCall(1_000_000)
-	var buf bytes.Buffer
-	pp := NewProgressPrinter(&buf, ModeListCheck)
-	pp.MaybePrint(s, "checked", 100, "")
-	out := buf.String()
-	// No id field, just [progress] followed by the metrics.
-	if strings.Contains(out, "list-id=") || strings.Contains(out, "check-id=") || strings.Contains(out, "back-id=") {
-		t.Errorf("empty workerID should not print any id field:\n%s", out)
-	}
-}
-
-func TestProgressPrintsQueueLengths(t *testing.T) {
-	s := NewStats()
-	// Seed some calls so list_calls/get_calls show non-zero values.
-	s.AddListCall(1_000_000) // 1ms
-	s.AddGetCall(2_000_000)  // 2ms
+	s.AddGetCall(2_000_000)
+	s.IncrListedObject()
+	s.IncrListedObject()
+	s.IncrListedMp()
 	s.IncrCorruptedMp()
 	s.IncrMpCheckFailed()
 	var buf bytes.Buffer
 	pp := NewProgressPrinter(&buf, ModeListCheck)
-	pp.SetQueueSnapshotProvider(func() QueueSnapshot {
-		return QueueSnapshot{
-			Prefix: 7, ObjCh: 42,
-			CorruptedObjects: 1, OkMp: 2,
-			CorruptedMp: 6,
-			ListFailed:  3, CheckFailed: 4, OkObjects: 5,
-			MpCheckFailed: 8,
-		}
-	})
-	pp.MaybePrint(s, "checked", 100, "")
+	pp.Print(s.Snapshot(), 98765, newWorkerPool("check", 16), newWorkerPool("list", 8))
 	out := buf.String()
-	for _, want := range []string{
-		`list_all=0`,
-		`list_obj=0`,
-		`list_mp=0`,
-		`ok_obj=0`,
-		`corrupt_obj=0`,
-		`ok_mp=0`,
-		`corrupt_mp=1`,
-		`mp_check_failed=1`,
-		`list_calls=1`,
-		`get_calls=1`,
-		`q=pfx:7`,
-		`obj:42`,
-		`cor_obj:1`,
-		`ok_mp:2`,
-		`cor_mp:6`,
-		`mcf:8`,
-		`lf:3`,
-		`cf:4`,
-		`ok_o:5`,
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("progress line missing %q\nfull line:\n%s", want, out)
-		}
+	requireFields(t, out,
+		[]string{
+			"[progress] list_all=3 ", "list_obj=2 ", "list_mp=1 ",
+			"ok_obj=0 ", "corrupt_obj=0 ", "ok_mp=0 ", "corrupt_mp=1 ",
+			"list_failed=0 ", "list_parse_failed=0 ", "check_failed=0 ", "mp_check_failed=1 ",
+			"list_calls=1 ", "list_avg_ms=1.00 ", "get_calls=1 ", "get_avg_ms=2.00 ",
+			"(rate=98765/s) ", "check_active=0/16 ", "list_active=0/8",
+		},
+		[]string{"q=", "(checked=", "(listed=", "worker=", "-id=", "inflight:"},
+	)
+	if strings.Count(out, "\n") != 1 {
+		t.Errorf("want exactly one line, got:\n%s", out)
 	}
 }
 
-func TestProgressNoQueueLengthsWhenProvidersNil(t *testing.T) {
+func TestProgressLineCheckFileMode(t *testing.T) {
 	s := NewStats()
-	var buf bytes.Buffer
-	pp := NewProgressPrinter(&buf, ModeListCheck)
-	// no SetQueueSnapshotProvider call
-	pp.MaybePrint(s, "checked", 100, "")
-	out := buf.String()
-	if strings.Contains(out, "q=") {
-		t.Errorf("progress line should not contain queue fields when provider is nil\nfull line:\n%s", out)
-	}
-}
-
-func TestProgressBackupMode(t *testing.T) {
-	s := NewStats()
-	for i := 0; i < 300; i++ {
-		s.IncrReadLine()
-	}
-	s.IncrBackupOk()
-	s.IncrBackupOk()
-	s.IncrBackupOk()
-	s.IncrBackupFailed()
-	s.IncrBackupMismatch()
-	s.IncrListFailed()
-	s.AddGetCall(5 * time.Millisecond)
-	var buf bytes.Buffer
-	pp := NewProgressPrinter(&buf, ModeBackup)
-	pp.SetQueueSnapshotProvider(func() QueueSnapshot {
-		return QueueSnapshot{
-			ObjCh: 11, ListFailed: 1, BackupOk: 2, BackupFailed: 3, Mismatch: 4,
-			// bucket-mode-only fields: must NOT be printed in this mode.
-			Prefix: 7, CorruptedObjects: 1, OkMp: 2, CorruptedMp: 6, CheckFailed: 8, OkObjects: 9,
-		}
-	})
-	pp.MaybePrint(s, "backed", 50, "")
-	out := buf.String()
-	for _, want := range []string{
-		`read=300`,
-		`list_failed=1`,
-		`backup_ok=3`,
-		`backup_failed=1`,
-		`backup_mismatch=1`,
-		`get_calls=1`,
-		`(backed=50)`,
-		`q=obj:11`,
-		`lf:1`,
-		`bok:2`,
-		`bfail:3`,
-		`mm:4`,
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("backup progress line missing %q\nfull line:\n%s", want, out)
-		}
-	}
-	// Check-mode outcome counters can never move in backup mode.
-	for _, notWant := range []string{"list_all=", "ok_obj=", "corrupt_obj=", "ok_mp=", "corrupt_mp=", "mp_check_failed=", "list_calls=", "pfx:", "cor_obj:", "ok_o:", "cor_mp:", "mcf:", "cf:"} {
-		if strings.Contains(out, notWant) {
-			t.Errorf("backup progress line should not contain %q\nfull line:\n%s", notWant, out)
-		}
-	}
-}
-
-// TestProgressCheckFileMode — -check-file prints input consumption plus the
-// full check outcome set (it re-checks regular AND multipart objects), and
-// the queue snapshot carries both regular and multipart channels. S3-listing
-// fields are noise (no LIST happens).
-func TestProgressCheckFileMode(t *testing.T) {
-	s := NewStats()
-	for i := 0; i < 2000; i++ {
-		s.IncrReadLine()
-	}
-	s.IncrOkObjects()
-	s.IncrCorruptedObjects()
-	s.IncrCorruptedObjects()
+	s.IncrReadLine()
+	s.IncrReadLine()
 	s.IncrOkMp()
-	s.IncrCorruptedMp()
-	s.IncrCheckFailed()
-	s.IncrMpCheckFailed()
-	s.AddGetCall(5 * time.Millisecond)
 	var buf bytes.Buffer
 	pp := NewProgressPrinter(&buf, ModeCheckFile)
-	pp.SetQueueSnapshotProvider(func() QueueSnapshot {
-		return QueueSnapshot{
-			ObjCh: 12, CorruptedObjects: 1, OkObjects: 2, OkMp: 3, CorruptedMp: 4, CheckFailed: 5, MpCheckFailed: 6, ListFailed: 7,
-			// bucket-mode-only fields: must NOT be printed in this mode.
-			Prefix: 7, BackupOk: 1, BackupFailed: 3, Mismatch: 4,
-		}
-	})
-	pp.MaybePrint(s, "checked", 100, "")
+	pp.Print(s.Snapshot(), 50, newWorkerPool("check", 4))
 	out := buf.String()
-	for _, want := range []string{
-		`read=2000`,
-		`ok_obj=1`,
-		`corrupt_obj=2`,
-		`ok_mp=1`,
-		`corrupt_mp=1`,
-		`check_failed=1`,
-		`mp_check_failed=1`,
-		`get_calls=1`,
-		`(checked=100)`,
-		`q=obj:12`,
-		`cor_obj:1`,
-		`ok_o:2`,
-		`ok_mp:3`,
-		`cor_mp:4`,
-		`cf:5`,
-		`mcf:6`,
-		`lf:7`,
+	requireFields(t, out,
+		[]string{
+			"[progress] read=2 ", "ok_obj=0 ", "corrupt_obj=0 ", "ok_mp=1 ", "corrupt_mp=0 ",
+			"check_failed=0 ", "mp_check_failed=0 ", "get_calls=0 ",
+			"(rate=50/s) ", "check_active=0/4",
+		},
+		[]string{"list_all=", "list_calls=", "list_active=", "q=", "(checked=", "inflight:"},
+	)
+	if strings.Count(out, "\n") != 1 {
+		t.Errorf("want exactly one line, got:\n%s", out)
+	}
+}
+
+func TestProgressLineBackupMode(t *testing.T) {
+	s := NewStats()
+	s.IncrReadLine()
+	s.IncrReadLine()
+	s.IncrReadLine()
+	s.IncrBackupOk()
+	s.IncrBackupMismatch()
+	var buf bytes.Buffer
+	pp := NewProgressPrinter(&buf, ModeBackup)
+	pp.Print(s.Snapshot(), 50, newWorkerPool("backup", 4))
+	out := buf.String()
+	requireFields(t, out,
+		[]string{
+			"[progress] read=3 ", "list_failed=0 ", "backup_ok=1 ", "backup_failed=0 ", "backup_mismatch=1 ",
+			"get_calls=0 ",
+			"(rate=50/s) ", "backup_active=0/4",
+		},
+		[]string{"list_all=", "ok_obj=", "check_active=", "q=", "(backed=", "inflight:"},
+	)
+	if strings.Count(out, "\n") != 1 {
+		t.Errorf("want exactly one line, got:\n%s", out)
+	}
+}
+
+// TestProgressLineSkipsPoolsTheRunDoesNotHave — list-only mode has no check
+// workers, so the line names no check pool.
+func TestProgressLineSkipsPoolsTheRunDoesNotHave(t *testing.T) {
+	var buf bytes.Buffer
+	pp := NewProgressPrinter(&buf, ModeListOnly)
+	pp.Print(NewStats().Snapshot(), 0, nil, newWorkerPool("list", 8))
+	out := buf.String()
+	requireFields(t, out, []string{"(rate=0/s) list_active=0/8"}, []string{"check_active=", "inflight:"})
+}
+
+// ago is a request time on the progress clock: as if a request had been
+// sent that long ago.
+func ago(d time.Duration) int64 { return monoNow() - int64(d) }
+
+func TestWorkerPoolReportsBusyWorkersAndRequestsOpenTooLong(t *testing.T) {
+	p := newWorkerPool("check", 3)
+	active, inflight := p.activity(10 * time.Second)
+	if active != 0 || len(inflight) != 0 {
+		t.Fatalf("idle pool: active=%d inflight=%v, want 0 and none", active, inflight)
+	}
+
+	p.begin(0)
+	p.begin(2)
+	p.slot(1).req.Store(ago(30 * time.Second))
+	// Worker 2's request is open for a moment only: not reported.
+	p.slot(2).req.Store(ago(2 * time.Second))
+	active, inflight = p.activity(10 * time.Second)
+	if active != 2 {
+		t.Errorf("active = %d, want 2", active)
+	}
+	if len(inflight) != 1 || inflight[0] != "check-1 (30s)" {
+		t.Errorf("inflight = %v, want [check-1 (30s)]", inflight)
+	}
+
+	p.end(0)
+	p.end(2)
+	p.slot(1).req.Store(0)
+	p.slot(2).req.Store(0)
+	if active, inflight = p.activity(10 * time.Second); active != 0 || len(inflight) != 0 {
+		t.Errorf("after end: active=%d inflight=%v, want 0 and none", active, inflight)
+	}
+}
+
+// TestProgressNamesWorkersWithARequestOpenTooLong — busy workers only move
+// the active counts; a worker whose request has been open past the
+// printer's inflight threshold is named on a second line.
+func TestProgressNamesWorkersWithARequestOpenTooLong(t *testing.T) {
+	var buf bytes.Buffer
+	pp := NewProgressPrinter(&buf, ModeListCheck)
+	check := newWorkerPool("check", 3)
+	list := newWorkerPool("list", 2)
+	check.begin(1)
+	check.slot(1).req.Store(ago(28 * time.Second))
+	list.begin(0)
+	list.slot(0).req.Store(ago(95 * time.Second))
+	pp.SetQueueSnapshotProvider(func() QueueSnapshot { return QueueSnapshot{Prefix: 7, ObjCh: 3} })
+	pp.Print(NewStats().Snapshot(), 0, check, list)
+	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want a progress line and one inflight line, got %d:\n%s", len(lines), buf.String())
+	}
+	if !strings.HasSuffix(lines[0], " check_active=1/3 list_active=1/2 q=pfx:7 obj:3") {
+		t.Errorf("progress line = %q", lines[0])
+	}
+	if lines[1] != "  inflight: check-1 (28s) list-0 (1m35s)" {
+		t.Errorf("inflight line = %q", lines[1])
+	}
+}
+
+// TestProgressPrinterNamesTheQueuesWorkWaitsIn — the line ends with how
+// much work is waiting: directories to list (pfx) and objects waiting for a
+// worker (obj). The file-input modes have no directory queue. The buffered
+// channels of the result files are not reported.
+func TestProgressPrinterNamesTheQueuesWorkWaitsIn(t *testing.T) {
+	queues := func() QueueSnapshot { return QueueSnapshot{Prefix: 42, ObjCh: 128} }
+	for _, tc := range []struct {
+		name string
+		mode RunMode
+		want string
+	}{
+		{"scan", ModeListCheck, " q=pfx:42 obj:128"},
+		{"list-only", ModeListOnly, " q=pfx:42 obj:128"},
+		{"check-file", ModeCheckFile, " q=obj:128"},
+		{"backup", ModeBackup, " q=obj:128"},
 	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("check-file progress line missing %q\nfull line:\n%s", want, out)
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			pp := NewProgressPrinter(&buf, tc.mode)
+			pp.SetQueueSnapshotProvider(queues)
+			pp.Print(NewStats().Snapshot(), 0, newWorkerPool("check", 2))
+			if !strings.HasSuffix(buf.String(), tc.want+"\n") {
+				t.Errorf("line = %q, want it to end with %q", buf.String(), tc.want)
+			}
+			requireFields(t, buf.String(), nil,
+				[]string{"cor_obj:", "ok_o:", "ok_mp:", "cor_mp:", "cf:", "mcf:", "lf:", "bok:", "bfail:", "mm:"})
+		})
+	}
+}
+
+// TestProgressPrinterInflightThreshold — a request is named once it has
+// been open for the printer's threshold: 10 seconds unless the run's config
+// says otherwise.
+func TestProgressPrinterInflightThreshold(t *testing.T) {
+	pool := newWorkerPool("list", 2)
+	pool.slot(1).req.Store(ago(5 * time.Second))
+	var buf bytes.Buffer
+	pp := NewProgressPrinter(&buf, ModeListCheck)
+
+	pp.Print(NewStats().Snapshot(), 0, pool)
+	if strings.Contains(buf.String(), "inflight:") {
+		t.Errorf("5 seconds is under the default of 10, the request should not be named:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	pp.SetInflightAfter(2 * time.Second)
+	pp.Print(NewStats().Snapshot(), 0, pool)
+	if !strings.HasSuffix(buf.String(), "\n  inflight: list-1 (5s)\n") {
+		t.Errorf("with a threshold of 2s the 5-second request should be named:\n%s", buf.String())
+	}
+}
+
+// TestProgressCounterPerMode — the rate follows the counter that moves in
+// each mode: the objects listed in the bucket modes, the input lines read
+// in the file modes.
+func TestProgressCounterPerMode(t *testing.T) {
+	snap := StatsSnapshot{ReadLines: 7, ListedObjects: 5, ListedMp: 4, ListedAll: 9}
+	for mode, want := range map[RunMode]int64{
+		ModeListCheck: 9, ModeListOnly: 9, ModeCheckFile: 7, ModeBackup: 7,
+	} {
+		if got := progressCounter(mode, snap); got != want {
+			t.Errorf("mode %v: progressCounter = %d, want %d", mode, got, want)
 		}
 	}
-	for _, notWant := range []string{"list_all=", "list_obj=", "list_calls=", "pfx:", "bok:", "bfail:", "mm:"} {
-		if strings.Contains(out, notWant) {
-			t.Errorf("check-file progress line should not contain %q\nfull line:\n%s", notWant, out)
+}
+
+func TestPerSecond(t *testing.T) {
+	for _, tc := range []struct {
+		cur, prev int64
+		elapsed   time.Duration
+		want      float64
+	}{
+		{100, 0, 2 * time.Second, 50},
+		{100, 40, 500 * time.Millisecond, 120},
+		{100, 100, time.Second, 0},
+		{5, 0, 0, 0},
+	} {
+		if got := perSecond(tc.cur, tc.prev, tc.elapsed); got != tc.want {
+			t.Errorf("perSecond(%d, %d, %v) = %v, want %v", tc.cur, tc.prev, tc.elapsed, got, tc.want)
 		}
+	}
+}
+
+// rateOf returns the rate printed on one progress line.
+func rateOf(t *testing.T, line string) float64 {
+	t.Helper()
+	i := strings.Index(line, "(rate=")
+	if i < 0 {
+		t.Fatalf("no rate on line %q", line)
+	}
+	rest := line[i+len("(rate="):]
+	field, _, _ := strings.Cut(rest, "/s)")
+	rate, err := strconv.ParseFloat(field, 64)
+	if err != nil {
+		t.Fatalf("rate on line %q: %v", line, err)
+	}
+	return rate
+}
+
+// linesOf returns the complete lines written so far.
+func linesOf(b *syncBuffer) []string {
+	out := b.String()
+	if out == "" {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+}
+
+// TestRunProgressTicksRatesTheProgressSinceThePreviousLine — rate is what
+// changed since the previous line, not since the ticker started: an idle
+// run rates 0, the first line after progress rates that progress, and the
+// line after that rates 0 again.
+func TestRunProgressTicksRatesTheProgressSinceThePreviousLine(t *testing.T) {
+	var buf syncBuffer
+	pp := NewProgressPrinter(&buf, ModeListCheck)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stats := NewStats()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runProgressTicks(ctx, 5*time.Millisecond, stats, pp, nil)
+	}()
+
+	eventually(t, 2*time.Second, "the first progress line", func() bool { return len(linesOf(&buf)) >= 1 })
+	if first := linesOf(&buf)[0]; rateOf(t, first) != 0 {
+		t.Errorf("an idle run rates %v/s:\n%s", rateOf(t, first), first)
+	}
+	for i := 0; i < 100; i++ {
+		stats.IncrListedObject()
+	}
+
+	// Lines printed before the increments were counted rate 0 and are
+	// passed over: rated is the first line that rates the 100 objects.
+	rated := -1
+	eventually(t, 2*time.Second, "a line that rates the progress", func() bool {
+		for i, l := range linesOf(&buf) {
+			if rateOf(t, l) > 0 {
+				rated = i
+				return true
+			}
+		}
+		return false
+	})
+	eventually(t, 2*time.Second, "the line after it", func() bool { return len(linesOf(&buf)) > rated+1 })
+	cancel()
+	waitClosed(t, done, "the ticker to stop")
+	lines := linesOf(&buf)
+	if got := rateOf(t, lines[rated+1]); got != 0 {
+		t.Errorf("no progress since the previous line, so the next line must rate 0/s, got %v/s:\n%s", got, lines[rated+1])
+	}
+}
+
+// TestProgressRunnerStopEndsTheTicker — Stop returns only once the ticker
+// has exited: nothing is printed after it, so the summary cannot be
+// interrupted by a late progress line.
+func TestProgressRunnerStopEndsTheTicker(t *testing.T) {
+	var buf syncBuffer
+	pp := NewProgressPrinter(&buf, ModeBackup)
+	r := StartProgress(2*time.Millisecond, NewStats(), pp, newWorkerPool("backup", 2))
+	eventually(t, 2*time.Second, "a progress line", func() bool {
+		return strings.Contains(buf.String(), "[progress]")
+	})
+	r.Stop()
+	n := strings.Count(buf.String(), "\n")
+	time.Sleep(20 * time.Millisecond)
+	if got := strings.Count(buf.String(), "\n"); got != n {
+		t.Errorf("progress lines were written after Stop: %d before, %d after", n, got)
+	}
+}
+
+// gateWriter lets a test hold a write in progress: Write signals entered,
+// then returns once release is closed.
+type gateWriter struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *gateWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	return len(p), nil
+}
+
+// TestProgressRunnerStopWaitsForTheLineBeingWritten — Stop returns only
+// once a progress line that is being written has been written, so what
+// follows Stop (the summary) cannot be overtaken by it.
+func TestProgressRunnerStopWaitsForTheLineBeingWritten(t *testing.T) {
+	w := &gateWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	r := StartProgress(time.Millisecond, NewStats(), NewProgressPrinter(w, ModeBackup), newWorkerPool("backup", 1))
+	waitClosed(t, w.entered, "a progress line to start being written")
+
+	stopped := make(chan struct{})
+	go func() {
+		r.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while a progress line was still being written")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(w.release)
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not return once the line was written")
 	}
 }

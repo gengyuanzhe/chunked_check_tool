@@ -11,9 +11,9 @@ type Queue struct {
 	items  []string
 	closed bool
 	// n counts queued items. It is maintained under mu so that Len can read
-	// it without taking the lock: progress lines call Len from worker
-	// goroutines while a snapshot holds mu for the time it takes to write
-	// a file.
+	// it without taking the lock: progress lines call Len from the ticker
+	// goroutine while a snapshot holds mu for the time it takes to write a
+	// file.
 	n atomic.Int64
 }
 

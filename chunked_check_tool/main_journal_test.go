@@ -12,10 +12,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // fakeListS3 is an httptest S3 server for S3-listing runs through run(). A GET on
@@ -30,6 +33,11 @@ type fakeListS3 struct {
 	mu    sync.Mutex
 	lists []string // "prefix|marker" of every LIST request
 	gets  int
+	// hold is what a test asked the server to hold until unblock is closed
+	// (see holdGET / holdLIST); isHolding is true while it waits.
+	hold      func(r *http.Request) bool
+	unblock   <-chan struct{}
+	isHolding bool
 }
 
 func newFakeListS3() *fakeListS3 {
@@ -38,6 +46,20 @@ func newFakeListS3() *fakeListS3 {
 		if r.URL.RawQuery == "location=" {
 			io.WriteString(w, `<LocationConstraint>us-east-1</LocationConstraint>`)
 			return
+		}
+		// A held request waits here, outside the lock, until the test
+		// releases it.
+		f.mu.Lock()
+		held, unblock := f.hold != nil && f.hold(r), f.unblock
+		f.mu.Unlock()
+		if held {
+			f.mu.Lock()
+			f.isHolding = true
+			f.mu.Unlock()
+			<-unblock
+			f.mu.Lock()
+			f.isHolding = false
+			f.mu.Unlock()
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -76,12 +98,144 @@ func pageXML(objs map[string]string, prefixes ...string) string {
 
 func host(f *fakeListS3) string { return strings.TrimPrefix(f.URL, "http://") }
 
+// holdGET makes the server hold the GET of key: the request returns only
+// once unblock is closed. A test uses it to keep a run going while it looks
+// at what the run prints.
+func (f *fakeListS3) holdGET(key string, unblock <-chan struct{}) {
+	f.holdRequest(func(r *http.Request) bool {
+		return r.Method == "GET" && r.URL.Path == "/srcbucket/"+key
+	}, unblock)
+}
+
+// holdLIST is holdGET for the LIST of one prefix, the page asked for with
+// marker "".
+func (f *fakeListS3) holdLIST(prefix string, unblock <-chan struct{}) {
+	f.holdRequest(func(r *http.Request) bool {
+		return r.Method == "GET" && r.URL.Path == "/srcbucket" &&
+			r.URL.Query().Get("prefix") == prefix && r.URL.Query().Get("marker") == ""
+	}, unblock)
+}
+
+func (f *fakeListS3) holdRequest(hold func(*http.Request) bool, unblock <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hold, f.unblock = hold, unblock
+}
+
+// holding reports whether a held request is waiting right now.
+func (f *fakeListS3) holding() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.isHolding
+}
+
+// progressGate is run()'s stdout for the tests that need to see the run's
+// progress output while the run is held on a request. It closes Released —
+// which lets the held request return — on the first progress output that
+// satisfies releaseOn (by default any progress output), provided held is
+// true at the time, and keeps that output (HeldLine). Output printed before
+// the run reaches the hold does not count. If nothing qualifies within 5
+// seconds it releases anyway, so a run that never prints what the test
+// waits for fails its test instead of hanging it.
+//
+// It also watches the order of the shutdown: when the summary starts being
+// written it holds the writer for a few progress intervals and notes whether
+// a progress line is printed meanwhile (see assertProgressEnded).
+type progressGate struct {
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	held     func() bool
+	want     []string // every substring a progress output must contain to release; none = any
+	heldLine string
+	once     sync.Once
+	Released chan struct{}
+	// progress counts progress outputs written so far; interrupted is set
+	// when one arrives while the summary is being started.
+	progress    atomic.Int64
+	interrupted atomic.Bool
+}
+
+func newProgressGate(held func() bool) *progressGate {
+	g := &progressGate{held: held, Released: make(chan struct{})}
+	time.AfterFunc(5*time.Second, g.release)
+	return g
+}
+
+func (g *progressGate) release() { g.once.Do(func() { close(g.Released) }) }
+
+func (g *progressGate) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("[progress]")) {
+		g.progress.Add(1)
+	}
+	if bytes.Contains(p, []byte("=== summary ===")) {
+		n := g.progress.Load()
+		time.Sleep(30 * time.Millisecond) // three intervals of the tests' 10ms
+		if g.progress.Load() != n {
+			g.interrupted.Store(true)
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.heldLine == "" && g.held() && bytes.Contains(p, []byte("[progress]")) && g.hasAll(p) {
+		g.heldLine = string(bytes.TrimSuffix(p, []byte("\n")))
+		g.release()
+	}
+	return g.buf.Write(p)
+}
+
+func (g *progressGate) hasAll(p []byte) bool {
+	for _, w := range g.want {
+		if !bytes.Contains(p, []byte(w)) {
+			return false
+		}
+	}
+	return true
+}
+
+// releaseOn makes the gate wait for progress output that contains every
+// one of the given substrings instead of the first progress output. A test
+// uses it to hold the run until the output it is interested in has been
+// printed. Call it before the run starts.
+func (g *progressGate) releaseOn(all ...string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.want = all
+}
+
+// HeldLine is the progress output that released the gate: what the run
+// printed while it was held.
+func (g *progressGate) HeldLine() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.heldLine
+}
+
+// assertProgressEnded fails when the run printed a progress line after its
+// summary began or after it returned: a run stops its ticker before it
+// prints the summary, not after.
+func assertProgressEnded(t *testing.T, gate *progressGate) {
+	t.Helper()
+	if gate.interrupted.Load() {
+		t.Errorf("a progress line was printed while the summary was being written: the ticker was not stopped before the summary")
+	}
+	before := gate.progress.Load()
+	time.Sleep(30 * time.Millisecond) // three intervals of the tests' 10ms
+	if after := gate.progress.Load(); after != before {
+		t.Errorf("%d progress lines were printed after the run returned", after-before)
+	}
+}
+
+func (g *progressGate) String() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.buf.String()
+}
+
 func listingConfig(f *fakeListS3, dir string) *Config {
 	return &Config{
 		Endpoints: []string{host(f)}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir,
 		ListConcurrency: 2, CheckConcurrency: 2, MaxKeys: 1000,
 		IsCheck: true, IsSuccessLog: true, MultipartCheckMode: MultipartCheckModeOff,
-		ProgressInterval: 1000,
 	}
 }
 
@@ -107,6 +261,158 @@ func TestRunMode2CompletedScanLeavesAnEmptyJournal(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "_unknown", "ok_objects.txt")); err != nil || strings.Count(string(data), "\n") != 2 {
 		t.Errorf("ok_objects.txt = %q (err=%v), want 2 rows", data, err)
+	}
+}
+
+// TestRunScanProgressLine — the scan's progress line must fire through the
+// full run() wiring: the ticker prints while the scan is going, with both
+// worker pools and the two queues named, and it is stopped before the
+// summary. The one checker is held on the first object's GET until a line
+// has been printed, so the scan cannot finish before the ticker fires.
+// While it is held: the only checker has that object in hand, the other
+// four wait in the object channel, and no directory waits to be listed.
+func TestRunScanProgressLine(t *testing.T) {
+	f := newFakeListS3()
+	defer f.Close()
+	page := map[string]string{}
+	for _, k := range []string{"a", "b", "c", "d", "e"} {
+		page[k] = k + " body"
+		f.objs[k] = k + " body"
+	}
+	f.pages["|"] = pageXML(page)
+	gate := newProgressGate(f.holding)
+	f.holdGET("a", gate.Released)
+	cfg := listingConfig(f, t.TempDir())
+	cfg.CheckConcurrency = 1
+	cfg.ProgressIntervalSec = 0.01
+	if err := run(cfg, "srcbucket", "", "", "", "", "", gate); err != nil {
+		t.Fatalf("run: %v\n%s", err, gate.String())
+	}
+	assertProgressEnded(t, gate)
+	if gate.HeldLine() == "" {
+		t.Fatalf("no progress line while the scan was held:\n%s", gate.String())
+	}
+	requireFields(t, gate.HeldLine(),
+		[]string{"[progress] list_all=5 ", "(rate=", "check_active=1/1 list_active=", " q=pfx:0 obj:4"},
+		[]string{"(checked=", "(listed=", "cor_obj:", "ok_o:", "cf:", "mcf:", "lf:"},
+	)
+	_, summary, ok := strings.Cut(gate.String(), "=== summary ===")
+	if !ok {
+		t.Fatalf("no summary in output:\n%s", gate.String())
+	}
+	if strings.Contains(summary, "[progress]") {
+		t.Errorf("a progress line was printed after the summary began:\n%s", summary)
+	}
+	if !strings.Contains(summary, "ok_obj: 5 ") {
+		t.Errorf("summary missing ok_obj: 5\n%s", summary)
+	}
+}
+
+// TestRunScanProgressLineCountsAListerHeldOnAList — a lister waiting for a
+// LIST page has work in hand and counts as active. A LIST has no timeout of
+// its own, so a node that stops answering them leaves the scan looking like
+// this: nothing moves, and the line says which kind of worker is holding
+// it, and how much is piling up behind it. The one lister listed the root,
+// which holds three directories, took the first and is held on its LIST:
+// the other two wait in the directory queue.
+func TestRunScanProgressLineCountsAListerHeldOnAList(t *testing.T) {
+	f := newFakeListS3()
+	defer f.Close()
+	f.pages["|"] = pageXML(map[string]string{}, "d1/", "d2/", "d3/")
+	f.pages["d1/|"] = pageXML(map[string]string{"d1/x": "x body"})
+	f.objs["d1/x"] = "x body"
+	gate := newProgressGate(f.holding)
+	f.holdLIST("d1/", gate.Released)
+	cfg := listingConfig(f, t.TempDir())
+	cfg.ListConcurrency = 1
+	cfg.ProgressIntervalSec = 0.01
+	gate.releaseOn("inflight: list-0")
+	cfg.InflightThresholdSec = 0.01
+	if err := run(cfg, "srcbucket", "", "", "", "", "", gate); err != nil {
+		t.Fatalf("run: %v\n%s", err, gate.String())
+	}
+	assertProgressEnded(t, gate)
+	if gate.HeldLine() == "" {
+		t.Fatalf("no progress line while the scan was held:\n%s", gate.String())
+	}
+	requireFields(t, gate.HeldLine(),
+		[]string{"list_active=1/1 ", " q=pfx:2 obj:0", "\n  inflight: list-0 ("},
+		[]string{"cor_obj:", "ok_o:", "cf:", "mcf:", "lf:"},
+	)
+	if !strings.Contains(gate.String(), "ok_obj: 1 ") {
+		t.Errorf("summary missing ok_obj: 1\n%s", gate.String())
+	}
+}
+
+// TestRunListOnlyProgressLineHasNoCheckPool — a list-only scan has no
+// checkers, so its progress line names the listers alone, however many
+// check_concurrency asks for. The one lister is held on a LIST until such a
+// line has been printed.
+func TestRunListOnlyProgressLineHasNoCheckPool(t *testing.T) {
+	f := newFakeListS3()
+	defer f.Close()
+	f.pages["|"] = pageXML(map[string]string{}, "d1/", "d2/", "d3/")
+	f.pages["d1/|"] = pageXML(map[string]string{"d1/x": "x body"})
+	gate := newProgressGate(f.holding)
+	gate.releaseOn("list_active=1/1")
+	f.holdLIST("d1/", gate.Released)
+	cfg := listingConfig(f, t.TempDir())
+	cfg.ListConcurrency = 1
+	cfg.IsCheck = false
+	cfg.ProgressIntervalSec = 0.01
+	if err := run(cfg, "srcbucket", "", "", "", "", "", gate); err != nil {
+		t.Fatalf("run: %v\n%s", err, gate.String())
+	}
+	assertProgressEnded(t, gate)
+	if gate.HeldLine() == "" {
+		t.Fatalf("no progress line while the scan was held:\n%s", gate.String())
+	}
+	requireFields(t, gate.HeldLine(),
+		[]string{"[progress] list_all=", "list_active=1/1 ", " q=pfx:2 obj:0"},
+		[]string{"check_active="},
+	)
+	if !strings.Contains(gate.String(), "list_all: 1 (list_obj: 1 ") {
+		t.Errorf("summary missing list_all: 1\n%s", gate.String())
+	}
+}
+
+// TestRunScanProgressLineNamesACheckerHeldOnARequest — a worker whose
+// request stays open past inflight_threshold_sec is named on the line after
+// the progress line, with how long the request has been open. The threshold
+// is 10ms here so the test need not wait. The one checker is held on the
+// first object's GET until the line that names it has been printed.
+func TestRunScanProgressLineNamesACheckerHeldOnARequest(t *testing.T) {
+	f := newFakeListS3()
+	defer f.Close()
+	page := map[string]string{}
+	for _, k := range []string{"a", "b", "c"} {
+		page[k] = k + " body"
+		f.objs[k] = k + " body"
+	}
+	f.pages["|"] = pageXML(page)
+	gate := newProgressGate(f.holding)
+	gate.releaseOn("inflight: check-0")
+	f.holdGET("a", gate.Released)
+	cfg := listingConfig(f, t.TempDir())
+	cfg.CheckConcurrency = 1
+	cfg.ProgressIntervalSec = 0.01
+	cfg.InflightThresholdSec = 0.01
+	if err := run(cfg, "srcbucket", "", "", "", "", "", gate); err != nil {
+		t.Fatalf("run: %v\n%s", err, gate.String())
+	}
+	assertProgressEnded(t, gate)
+	if gate.HeldLine() == "" {
+		t.Fatalf("no line named the held checker:\n%s", gate.String())
+	}
+	lines := strings.Split(gate.HeldLine(), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "[progress] ") {
+		t.Fatalf("want a progress line with the inflight line right after it, got %q", gate.HeldLine())
+	}
+	if !regexp.MustCompile(`^  inflight: check-0 \(\d+s\)$`).MatchString(lines[1]) {
+		t.Errorf("inflight line = %q", lines[1])
+	}
+	if !strings.Contains(gate.String(), "ok_obj: 3 ") {
+		t.Errorf("summary missing ok_obj: 3\n%s", gate.String())
 	}
 }
 

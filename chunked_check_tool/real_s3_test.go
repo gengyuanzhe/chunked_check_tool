@@ -60,7 +60,6 @@ func (e realS3) config() *Config {
 		CheckConcurrency: 4,
 		ListConcurrency:  2,
 		MaxKeys:          1000,
-		ProgressInterval: 100,
 	}
 }
 

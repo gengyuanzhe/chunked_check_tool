@@ -833,7 +833,7 @@ is_success_log: true
 multipart_check_mode: 0
 max_keys: %d
 journal_checkpoint_interval_sec: 1
-progress_interval: 1000000
+progress_interval_sec: 1000000
 `, endpoint, outDir, maxKeys)
 	if err := os.WriteFile(path, []byte(cfg), 0644); err != nil {
 		t.Fatal(err)

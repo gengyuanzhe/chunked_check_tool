@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,7 +24,7 @@ list_concurrency: 4
 check_concurrency: 8
 output_dir: ./out
 is_success_log: true
-progress_interval: 50000
+progress_interval_sec: 30
 obj_ch_capacity: 5000
 output_ch_capacity: 2048
 `)
@@ -43,7 +45,7 @@ output_ch_capacity: 2048
 	if cfg.ListConcurrency != 4 || cfg.CheckConcurrency != 8 {
 		t.Errorf("concurrency fields wrong: %+v", cfg)
 	}
-	if !cfg.IsSuccessLog || cfg.ProgressInterval != 50000 {
+	if !cfg.IsSuccessLog || cfg.ProgressIntervalSec != 30 {
 		t.Errorf("bool/int fields wrong: %+v", cfg)
 	}
 	if cfg.ObjChCapacity != 5000 {
@@ -629,6 +631,92 @@ func TestLoadConfig_JournalCheckpointIntervalSec(t *testing.T) {
 	}
 }
 
+// TestLoadConfig_ProgressIntervalSec — absent falls back to 10s; a positive
+// explicit value is kept, fractions included (tests tick in milliseconds);
+// negative is rejected. The old object-count key progress_interval is not a
+// field any more and is ignored like any unknown key.
+func TestLoadConfig_ProgressIntervalSec(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want float64
+		err  string
+	}{
+		{"default", "", 10, ""},
+		{"explicit", "progress_interval_sec: 30\n", 30, ""},
+		{"fraction", "progress_interval_sec: 0.05\n", 0.05, ""},
+		{"negative", "progress_interval_sec: -1\n", 0, "progress_interval_sec"},
+		{"not a number", "progress_interval_sec: .nan\n", 0, "progress_interval_sec"},
+		{"infinite", "progress_interval_sec: .inf\n", 0, "progress_interval_sec"},
+		{"old key", "progress_interval: 5000\n", 10, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "cfg.yaml")
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			if err := os.WriteFile(path, content, 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("expected %q error, got %v", tc.err, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ProgressIntervalSec != tc.want {
+				t.Errorf("ProgressIntervalSec = %v, want %v", cfg.ProgressIntervalSec, tc.want)
+			}
+		})
+	}
+}
+
+// TestLoadConfig_InflightThresholdSec — how long a worker's request must be
+// open before the progress line names it. Absent falls back to 10s; a
+// positive explicit value is kept, fractions included (tests use
+// milliseconds); negative is rejected.
+func TestLoadConfig_InflightThresholdSec(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want float64
+		err  string
+	}{
+		{"default", "", 10, ""},
+		{"explicit", "inflight_threshold_sec: 30\n", 30, ""},
+		{"fraction", "inflight_threshold_sec: 0.01\n", 0.01, ""},
+		{"zero is the default", "inflight_threshold_sec: 0\n", 10, ""},
+		{"negative", "inflight_threshold_sec: -1\n", 0, "inflight_threshold_sec"},
+		{"not a number", "inflight_threshold_sec: .nan\n", 0, "inflight_threshold_sec"},
+		{"infinite", "inflight_threshold_sec: .inf\n", 0, "inflight_threshold_sec"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "cfg.yaml")
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			if err := os.WriteFile(path, content, 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("expected %q error, got %v", tc.err, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.InflightThresholdSec != tc.want {
+				t.Errorf("InflightThresholdSec = %v, want %v", cfg.InflightThresholdSec, tc.want)
+			}
+		})
+	}
+}
+
 // TestLoadConfig_RetiredListTypeIsIgnored — there is one listing mode and no
 // list_type setting any more. A config file written before that still
 // carries the key; the parser does not reject unknown keys, so the file
@@ -713,5 +801,41 @@ debug_log: true
 	}
 	if cfg2.EncodingTypeURL || cfg2.DebugLog {
 		t.Errorf("EncodingTypeURL/DebugLog should default false: %+v", cfg2)
+	}
+}
+
+// TestPrintConfigNamesTheProgressSettings — the config snapshot printed at
+// startup shows the two progress settings as they are in effect, so run.log
+// says how often progress lines come and when a worker is named inflight.
+func TestPrintConfigNamesTheProgressSettings(t *testing.T) {
+	var buf bytes.Buffer
+	printConfig(&buf, "cfg.yaml", &Config{ProgressIntervalSec: 5, InflightThresholdSec: 20}, "bkt", "", "", "", "", "", "")
+	for _, want := range []string{"\n    progress_interval_sec: 5\n", "\n    inflight_threshold_sec: 20\n"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
+		}
+	}
+}
+
+// TestSecondsFromConfig — one of the float-second config values as a
+// duration. Zero and anything that rounds to less than a nanosecond give
+// the default: a sub-nanosecond interval must not turn into a ticker that
+// never waits.
+func TestSecondsFromConfig(t *testing.T) {
+	const def = 10.0
+	for _, tc := range []struct {
+		name string
+		v    float64
+		want time.Duration
+	}{
+		{"zero is the default", 0, 10 * time.Second},
+		{"fraction", 0.5, 500 * time.Millisecond},
+		{"rounds to zero", 1e-10, 10 * time.Second},
+		{"not a number", math.NaN(), 10 * time.Second},
+		{"infinite", math.Inf(1), 10 * time.Second},
+	} {
+		if got := secondsFromConfig(tc.v, def); got != tc.want {
+			t.Errorf("%s: secondsFromConfig(%v) = %v, want %v", tc.name, tc.v, got, tc.want)
+		}
 	}
 }

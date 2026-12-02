@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -199,6 +200,74 @@ type awsS3API interface {
 	AbortMultipartUpload(ctx context.Context, params *s3.AbortMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error)
 }
 
+// tracedAPI is an awsS3API that reports each request open to the owning
+// worker's row while it runs (the progress line's inflight names, see
+// workerSlot). Every method of awsS3API is listed here on purpose: one
+// added to the interface and not to this type would go out unreported. A
+// request counts as open from the call into the SDK until it returns, with
+// an error included. A GetObject returns once its headers are back;
+// reading its body is not part of it.
+type tracedAPI struct {
+	awsS3API
+	req *atomic.Int64
+}
+
+func (t *tracedAPI) ListObjects(ctx context.Context, params *s3.ListObjectsInput, optFns ...func(*s3.Options)) (*s3.ListObjectsOutput, error) {
+	t.req.Store(monoNow())
+	out, err := t.awsS3API.ListObjects(ctx, params, optFns...)
+	t.req.Store(0)
+	return out, err
+}
+
+func (t *tracedAPI) GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	t.req.Store(monoNow())
+	out, err := t.awsS3API.GetObject(ctx, params, optFns...)
+	t.req.Store(0)
+	return out, err
+}
+
+func (t *tracedAPI) HeadObject(ctx context.Context, params *s3.HeadObjectInput, optFns ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
+	t.req.Store(monoNow())
+	out, err := t.awsS3API.HeadObject(ctx, params, optFns...)
+	t.req.Store(0)
+	return out, err
+}
+
+func (t *tracedAPI) PutObject(ctx context.Context, params *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	t.req.Store(monoNow())
+	out, err := t.awsS3API.PutObject(ctx, params, optFns...)
+	t.req.Store(0)
+	return out, err
+}
+
+func (t *tracedAPI) CreateMultipartUpload(ctx context.Context, params *s3.CreateMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
+	t.req.Store(monoNow())
+	out, err := t.awsS3API.CreateMultipartUpload(ctx, params, optFns...)
+	t.req.Store(0)
+	return out, err
+}
+
+func (t *tracedAPI) UploadPart(ctx context.Context, params *s3.UploadPartInput, optFns ...func(*s3.Options)) (*s3.UploadPartOutput, error) {
+	t.req.Store(monoNow())
+	out, err := t.awsS3API.UploadPart(ctx, params, optFns...)
+	t.req.Store(0)
+	return out, err
+}
+
+func (t *tracedAPI) CompleteMultipartUpload(ctx context.Context, params *s3.CompleteMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error) {
+	t.req.Store(monoNow())
+	out, err := t.awsS3API.CompleteMultipartUpload(ctx, params, optFns...)
+	t.req.Store(0)
+	return out, err
+}
+
+func (t *tracedAPI) AbortMultipartUpload(ctx context.Context, params *s3.AbortMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error) {
+	t.req.Store(monoNow())
+	out, err := t.awsS3API.AbortMultipartUpload(ctx, params, optFns...)
+	t.req.Store(0)
+	return out, err
+}
+
 // S3Client wraps one aws-sdk-go-v2 client for a single bucket.
 //
 // Node failover (spec §7/§14): when a list/get call returns a node-fault
@@ -222,6 +291,30 @@ type S3Client struct {
 	// short-response quirks) — it is the list_failed.log logger, NOT gated
 	// on debug_log; nil = silent (tests).
 	listLogger *slog.Logger
+	// activity is the owning worker's row in the progress line's activity
+	// table (see SetActivity); nil for a client without one, which reports
+	// nothing.
+	activity *workerSlot
+}
+
+// SetActivity attaches the worker slot that this client's open requests are
+// reported to (see tracedAPI). nil reports to nobody. Call it before the
+// worker starts using the client.
+func (c *S3Client) SetActivity(s *workerSlot) {
+	if s == nil {
+		return
+	}
+	c.activity = s
+	c.api = c.traced(c.api)
+}
+
+// traced wraps core so that its requests report themselves open to the
+// worker's slot, or returns core as it is when the client has no slot.
+func (c *S3Client) traced(core awsS3API) awsS3API {
+	if c.activity == nil {
+		return core
+	}
+	return &tracedAPI{awsS3API: core, req: &c.activity.req}
 }
 
 // SetLoggers wires the diagnostic loggers. debug receives per-request LIST
@@ -492,7 +585,7 @@ func (c *S3Client) rebuildOn(newIdx int) bool {
 	if err != nil {
 		return false
 	}
-	c.api = client
+	c.api = c.traced(client)
 	c.nodeIdx = newIdx
 	return true
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -26,6 +27,15 @@ const (
 // defaultJournalCheckpointIntervalSec is journal_checkpoint_interval_sec
 // when the config leaves it out: 1 hour.
 const defaultJournalCheckpointIntervalSec = 3600
+
+// defaultProgressIntervalSec is progress_interval_sec when the config
+// leaves it out: one progress line every 10 seconds.
+const defaultProgressIntervalSec = 10
+
+// defaultInflightThresholdSec is inflight_threshold_sec when the config
+// leaves it out: a worker whose request has been open for 10 seconds is
+// named on the progress line.
+const defaultInflightThresholdSec = 10
 
 type Config struct {
 	Endpoints          []string `yaml:"endpoints"`
@@ -55,15 +65,23 @@ type Config struct {
 	// + tail). A 0 in the config file is the default, 1024: LoadConfig
 	// fills it in, so the fast-path is always on. A negative value is
 	// rejected.
-	WholeObjectProbeThreshold int    `yaml:"whole_object_probe_threshold"`
-	NodeIsolateThreshold      int64  `yaml:"node_isolate_threshold"`
-	NodeRecoverProbeInterval  int64  `yaml:"node_recover_probe_interval"`
-	DialTimeout               int64  `yaml:"dial_timeout"`
-	ResponseHeaderTimeout     int64  `yaml:"response_header_timeout"`
-	ProgressInterval          int    `yaml:"progress_interval"`
-	ObjChCapacity             int    `yaml:"obj_ch_capacity"`
-	OutputChCapacity          int    `yaml:"output_ch_capacity"`
-	BackupBucket              string `yaml:"backup_bucket"`
+	WholeObjectProbeThreshold int   `yaml:"whole_object_probe_threshold"`
+	NodeIsolateThreshold      int64 `yaml:"node_isolate_threshold"`
+	NodeRecoverProbeInterval  int64 `yaml:"node_recover_probe_interval"`
+	DialTimeout               int64 `yaml:"dial_timeout"`
+	ResponseHeaderTimeout     int64 `yaml:"response_header_timeout"`
+	// ProgressIntervalSec is the time between two progress lines. A float
+	// so that tests can tick in fractions of a second. Default 10; 0
+	// (absent) = default, negative rejected.
+	ProgressIntervalSec float64 `yaml:"progress_interval_sec"`
+	// InflightThresholdSec is how long a worker's request must be open
+	// before the progress line names the worker (the inflight line). A
+	// float for the same reason. Default 10; 0 (absent) = default,
+	// negative rejected.
+	InflightThresholdSec float64 `yaml:"inflight_threshold_sec"`
+	ObjChCapacity        int     `yaml:"obj_ch_capacity"`
+	OutputChCapacity     int     `yaml:"output_ch_capacity"`
+	BackupBucket         string  `yaml:"backup_bucket"`
 	// MaxKeys is the LIST page size AND the threshold for the
 	// short-response quirk detection (IsTruncated but fewer entries than
 	// requested — a server pagination quirk signal). Defaults to 1000 when
@@ -155,8 +173,17 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.CheckConcurrency <= 0 {
 		cfg.CheckConcurrency = 16
 	}
-	if cfg.ProgressInterval <= 0 {
-		cfg.ProgressInterval = 5000
+	if cfg.ProgressIntervalSec < 0 || math.IsNaN(cfg.ProgressIntervalSec) || math.IsInf(cfg.ProgressIntervalSec, 0) {
+		return nil, fmt.Errorf("progress_interval_sec must be a finite number of seconds >= 0 (got %v)", cfg.ProgressIntervalSec)
+	}
+	if cfg.ProgressIntervalSec == 0 {
+		cfg.ProgressIntervalSec = defaultProgressIntervalSec
+	}
+	if cfg.InflightThresholdSec < 0 || math.IsNaN(cfg.InflightThresholdSec) || math.IsInf(cfg.InflightThresholdSec, 0) {
+		return nil, fmt.Errorf("inflight_threshold_sec must be a finite number of seconds >= 0 (got %v)", cfg.InflightThresholdSec)
+	}
+	if cfg.InflightThresholdSec == 0 {
+		cfg.InflightThresholdSec = defaultInflightThresholdSec
 	}
 	// Small-object fast-path threshold. 0 in YAML and an absent field are
 	// the same thing here, both take the default. Negative values are
@@ -229,4 +256,24 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("journal_checkpoint_interval_sec must be >= 1 seconds (got %d)", cfg.JournalCheckpointIntervalSec)
 	}
 	return &cfg, nil
+}
+
+// secondsFromConfig turns one of the float-second config values into a
+// duration. Zero (a Config built without LoadConfig, or 0 in the file,
+// which LoadConfig replaces), a value that rounds to less than a nanosecond,
+// and a value that is not a finite number all give the default.
+func secondsFromConfig(v, def float64) time.Duration {
+	if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return time.Duration(def) * time.Second
+	}
+	if d := math.Round(v * float64(time.Second)); d >= 1 {
+		return time.Duration(d)
+	}
+	return time.Duration(def) * time.Second
+}
+
+// inflightThreshold is cfg's inflight_threshold_sec as a duration; a Config
+// built without LoadConfig leaves it zero and gets the default.
+func inflightThreshold(cfg *Config) time.Duration {
+	return secondsFromConfig(cfg.InflightThresholdSec, defaultInflightThresholdSec)
 }

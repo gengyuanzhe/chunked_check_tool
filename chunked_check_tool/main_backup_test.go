@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,11 @@ type fakeBackupS3Server struct {
 	relayed   map[string][]byte // completed dst objects (regular + multipart)
 	relayETag map[string]string
 	aborted   []string
+	// heldKey/unblock: the GET of heldKey, if any, waits for unblock (see
+	// holdGET); isHolding is true while it does.
+	heldKey   string
+	unblock   <-chan struct{}
+	isHolding bool
 }
 
 func newFakeBackupS3Server(t *testing.T) *fakeBackupS3Server {
@@ -54,11 +60,40 @@ func newFakeBackupS3Server(t *testing.T) *fakeBackupS3Server {
 	return f
 }
 
+// holdGET makes the server hold the GET of key: the request returns only
+// once unblock is closed. A test uses it to keep a run going while it looks
+// at what the run prints.
+func (f *fakeBackupS3Server) holdGET(key string, unblock <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.heldKey, f.unblock = key, unblock
+}
+
+// holding reports whether a held GET is waiting right now.
+func (f *fakeBackupS3Server) holding() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.isHolding
+}
+
 func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 	if r.URL.RawQuery == "location=" {
 		w.Header().Set("Content-Type", "application/xml")
 		w.Write([]byte(`<LocationConstraint>us-east-1</LocationConstraint>`))
 		return
+	}
+	// A held GET waits here, outside the lock, until the test releases it.
+	f.mu.Lock()
+	held, unblock := r.Method == "GET" && f.heldKey != "" && r.URL.Path == "/srcbucket/"+f.heldKey, f.unblock
+	f.mu.Unlock()
+	if held {
+		f.mu.Lock()
+		f.isHolding = true
+		f.mu.Unlock()
+		<-unblock
+		f.mu.Lock()
+		f.isHolding = false
+		f.mu.Unlock()
 	}
 	// Drain request bodies BEFORE taking the lock: a relay pipes a GET
 	// response straight into an upload body, so the client can only finish
@@ -262,7 +297,7 @@ func TestRunBackupFileEndToEnd(t *testing.T) {
 	cfgContent := "endpoints:\n  - " + host + "\n" +
 		"scheme: http\nak: test\nsk: test\n" +
 		"list_concurrency: 2\ncheck_concurrency: 2\n" +
-		"output_dir: " + dir + "\nbackup_output_dir: " + dir + "\nprogress_interval: 1000\n" +
+		"output_dir: " + dir + "\nbackup_output_dir: " + dir + "\n" +
 		"backup_bucket: dstbucket\nmax_keys: 1000\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
 		t.Fatal(err)
@@ -360,7 +395,6 @@ func TestRunBackupFileInputReadErrorFailsTheRun(t *testing.T) {
 		SK:               "test",
 		OutputDir:        dir,
 		BackupOutputDir:  dir,
-		ProgressInterval: 1000,
 		BackupBucket:     "dstbucket",
 		CheckConcurrency: 2,
 		ListConcurrency:  2,
@@ -402,7 +436,6 @@ func TestRunBackupFileETagMismatchEndToEnd(t *testing.T) {
 		SK:               "test",
 		OutputDir:        dir,
 		BackupOutputDir:  dir,
-		ProgressInterval: 1000,
 		BackupBucket:     "dstbucket",
 		CheckConcurrency: 2,
 		ListConcurrency:  2,
@@ -440,15 +473,14 @@ func TestRunBackupFileETagMismatchEndToEnd(t *testing.T) {
 func TestRunBackupPreflightFailure(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{
-		Endpoints:        []string{"127.0.0.1:1"},
-		Scheme:           "http",
-		AK:               "test",
-		SK:               "test",
-		OutputDir:        dir,
-		BackupOutputDir:  dir,
-		ProgressInterval: 1000,
-		BackupBucket:     "dstbucket",
-		DialTimeout:      2,
+		Endpoints:       []string{"127.0.0.1:1"},
+		Scheme:          "http",
+		AK:              "test",
+		SK:              "test",
+		OutputDir:       dir,
+		BackupOutputDir: dir,
+		BackupBucket:    "dstbucket",
+		DialTimeout:     2,
 	}
 	backupPath := filepath.Join(dir, "list.txt")
 	if err := os.WriteFile(backupPath, []byte("srcbucket\x1fk1\x1f0123456789abcdef0123456789abcdef\n"), 0644); err != nil {
@@ -462,50 +494,126 @@ func TestRunBackupPreflightFailure(t *testing.T) {
 }
 
 // TestRunBackupProgressLine — the backup progress line must fire through
-// the full runBackup wiring (mode-aware printer + read/total counters +
-// backup queue snapshot): interval=1 fires one line per task.
+// the full runBackup wiring, not just direct Print calls: the ticker prints
+// while the run is going, with the backup fields, the rate and the backup
+// workers' activity, and it is stopped before the summary. The relay GET of
+// the second line's object is held until a line has been printed, so the
+// run cannot finish before the ticker fires.
 func TestRunBackupProgressLine(t *testing.T) {
 	f := newFakeBackupS3Server(t)
 	regContent := []byte("plain regular object body")
 	f.objects["reg1"] = fakeBackupObject{ETag: md5Hex(regContent), Content: regContent}
 	// reg2 is absent on purpose: HEAD 404 → backup_failed (stage=head).
+	gate := newProgressGate(f.holding)
+	gate.releaseOn("inflight: backup-", "backup_active=1/2")
+	f.holdGET("reg1", gate.Released)
 	host := strings.TrimPrefix(f.srv.URL, "http://")
 	dir := t.TempDir()
 	cfg := &Config{
-		Endpoints:        []string{host},
-		Scheme:           "http",
-		AK:               "test",
-		SK:               "test",
-		OutputDir:        dir,
-		BackupOutputDir:  dir,
-		ProgressInterval: 1,
-		BackupBucket:     "dstbucket",
-		CheckConcurrency: 2,
-		ListConcurrency:  2,
+		Endpoints:            []string{host},
+		Scheme:               "http",
+		AK:                   "test",
+		SK:                   "test",
+		OutputDir:            dir,
+		BackupOutputDir:      dir,
+		ProgressIntervalSec:  0.01,
+		InflightThresholdSec: 0.01,
+		BackupBucket:         "dstbucket",
+		CheckConcurrency:     2,
+		ListConcurrency:      2,
 	}
 	backupPath := filepath.Join(dir, "list.txt")
-	if err := os.WriteFile(backupPath, []byte("srcbucket\x1freg1\x1f"+md5Hex(regContent)+"\nsrcbucket\x1freg2\x1f0123456789abcdef0123456789abcdef\n"), 0644); err != nil {
+	// reg1 is the second line: it is only handed to a worker once both
+	// lines were read, so the progress line printed while its GET is held
+	// shows read=2.
+	input := "srcbucket\x1freg2\x1f0123456789abcdef0123456789abcdef\n" +
+		"srcbucket\x1freg1\x1f" + md5Hex(regContent) + "\n"
+	if err := os.WriteFile(backupPath, []byte(input), 0644); err != nil {
 		t.Fatal(err)
 	}
-	var buf bytes.Buffer
-	if err := run(cfg, "srcbucket", "", "", backupPath, "", "", &buf); err != nil {
+	if err := run(cfg, "srcbucket", "", "", backupPath, "", "", gate); err != nil {
 		t.Fatalf("run returned err: %v", err)
 	}
-	out := buf.String()
-	if !strings.Contains(out, "[progress]") || !strings.Contains(out, " read=") {
-		t.Errorf("no backup progress line in output:\n%s", out)
+	assertProgressEnded(t, gate)
+	if gate.HeldLine() == "" {
+		t.Fatalf("no progress line while the run was held:\n%s", gate.String())
 	}
-	// A task is only handed to a worker after its line was read, so the
-	// progress line following the second task shows read=2.
-	if !strings.Contains(out, "read=2 ") {
-		t.Errorf("progress output missing read=2:\n%s", out)
+	requireFields(t, gate.HeldLine(),
+		[]string{"[progress] read=2 ", "list_failed=", "backup_ok=", "backup_failed=", "backup_mismatch=", "get_calls=", "(rate=", "backup_active=", " q=obj:0"},
+		[]string{"list_all=", "corrupt_obj=", "pfx:", "(backed=", "check_active=", "bok:", "bfail:", "mm:"},
+	)
+	// One worker is held, the other finished its object and is waiting:
+	// exactly one is active.
+	if n := activeOf(t, gate.HeldLine(), "backup"); n != 1 {
+		t.Errorf("one worker is held and the other is idle, backup_active counts %d, want 1:\n%s", n, gate.HeldLine())
 	}
-	for _, want := range []string{"backup_ok=", "backup_failed=", "(backed="} {
-		if !strings.Contains(out, want) {
-			t.Errorf("backup progress line missing %q\nfull:\n%s", want, out)
-		}
+	// The worker held on its GET is named: either of the two may have taken
+	// the second line.
+	if !regexp.MustCompile(`\n  inflight: backup-[01] \(\d+s\)`).MatchString(gate.HeldLine()) {
+		t.Errorf("the held backup worker is not named on an inflight line:\n%s", gate.HeldLine())
 	}
-	if strings.Contains(out, "list_all=") || strings.Contains(out, "corrupt_obj=") {
-		t.Errorf("backup progress should not contain check-mode noise:\n%s", out)
+	_, summary, ok := strings.Cut(gate.String(), "=== summary ===")
+	if !ok {
+		t.Fatalf("no summary in output:\n%s", gate.String())
+	}
+	if strings.Contains(summary, "[progress]") {
+		t.Errorf("a progress line was printed after the summary began:\n%s", summary)
+	}
+	if !strings.Contains(summary, "backup_ok: 1 backup_failed: 1") {
+		t.Errorf("summary missing backup_ok: 1 backup_failed: 1\n%s", summary)
+	}
+}
+
+// TestRunBackupProgressLineNamesTheQueuedTasks — obj is how many tasks wait
+// in the channel for a worker. With one worker, held on the first line's
+// GET until a line has been printed, the two lines behind it are queued:
+// the line says obj:2.
+func TestRunBackupProgressLineNamesTheQueuedTasks(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	content := []byte("plain regular object body")
+	for _, k := range []string{"reg1", "reg3", "reg4"} {
+		f.objects[k] = fakeBackupObject{ETag: md5Hex(content), Content: content}
+	}
+	gate := newProgressGate(f.holding)
+	gate.releaseOn("inflight: backup-", "q=obj:2")
+	f.holdGET("reg1", gate.Released)
+	host := strings.TrimPrefix(f.srv.URL, "http://")
+	dir := t.TempDir()
+	cfg := &Config{
+		Endpoints:            []string{host},
+		Scheme:               "http",
+		AK:                   "test",
+		SK:                   "test",
+		OutputDir:            dir,
+		BackupOutputDir:      dir,
+		ProgressIntervalSec:  0.01,
+		InflightThresholdSec: 0.01,
+		BackupBucket:         "dstbucket",
+		CheckConcurrency:     1,
+		ListConcurrency:      2,
+	}
+	backupPath := filepath.Join(dir, "list.txt")
+	row := "srcbucket\x1f%s\x1f" + md5Hex(content) + "\n"
+	input := fmt.Sprintf(row, "reg1") + fmt.Sprintf(row, "reg3") + fmt.Sprintf(row, "reg4")
+	if err := os.WriteFile(backupPath, []byte(input), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(cfg, "srcbucket", "", "", backupPath, "", "", gate); err != nil {
+		t.Fatalf("run returned err: %v", err)
+	}
+	assertProgressEnded(t, gate)
+	if gate.HeldLine() == "" {
+		t.Fatalf("no progress line while the run was held:\n%s", gate.String())
+	}
+	requireFields(t, gate.HeldLine(),
+		[]string{"[progress] read=3 ", "backup_active=1/1 ", " q=obj:2"},
+		[]string{"pfx:", "check_active="},
+	)
+	_, summary, ok := strings.Cut(gate.String(), "=== summary ===")
+	if !ok {
+		t.Fatalf("no summary in output:\n%s", gate.String())
+	}
+	if !strings.Contains(summary, "backup_ok: 3 backup_failed: 0") {
+		t.Errorf("summary missing backup_ok: 3 backup_failed: 0\n%s", summary)
 	}
 }

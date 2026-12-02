@@ -128,7 +128,8 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, check
 	fmt.Fprintf(w, "    is_multipart_success_log: %t\n", cfg.IsMultipartSuccessLog)
 	fmt.Fprintf(w, "    node_isolate_threshold: %d\n", cfg.NodeIsolateThreshold)
 	fmt.Fprintf(w, "    node_recover_probe_interval: %d\n", cfg.NodeRecoverProbeInterval)
-	fmt.Fprintf(w, "    progress_interval: %d\n", cfg.ProgressInterval)
+	fmt.Fprintf(w, "    progress_interval_sec: %g\n", cfg.ProgressIntervalSec)
+	fmt.Fprintf(w, "    inflight_threshold_sec: %g\n", cfg.InflightThresholdSec)
 	fmt.Fprintf(w, "    max_keys: %d\n", cfg.MaxKeys)
 	fmt.Fprintf(w, "    encoding_type_url: %t\n", cfg.EncodingTypeURL)
 	fmt.Fprintf(w, "    debug_log: %t\n", cfg.DebugLog)
@@ -242,7 +243,20 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 		mode = ModeListOnly
 	}
 	printer := NewProgressPrinter(stdout, mode)
+	printer.SetInflightAfter(inflightThreshold(cfg))
 	start := time.Now()
+
+	// One progress line every progress_interval_sec, with the share of
+	// busy workers per pool: that needs a row per worker, a pool for each
+	// kind the run has (no listers in -check-file, no checkers in
+	// list-only mode).
+	var listBusy, checkBusy *workerPool
+	if fileInput == FileInputNone {
+		listBusy = newWorkerPool("list", cfg.ListConcurrency)
+	}
+	if cfg.IsCheck {
+		checkBusy = newWorkerPool("check", cfg.CheckConcurrency)
+	}
 
 	// Diagnostic loggers for the s3 clients: debugLogger carries the
 	// per-LIST-request marker diagnostics (debug_log gated, run.log via the
@@ -267,6 +281,17 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	q := NewQueue()
 	lister := NewLister(q, out, stats, cfg)
 
+	// How much work waits in the two queues, for the end of each progress
+	// line. Queue.Len takes no lock, so a journal snapshot holding the
+	// queue lock does not hold the line up.
+	printer.SetQueueSnapshotProvider(func() QueueSnapshot {
+		return QueueSnapshot{Prefix: q.Len(), ObjCh: len(objCh)}
+	})
+	// One line every progress_interval_sec, from a ticker of its own: how
+	// often it prints does not depend on how many workers there are or how
+	// fast they go.
+	progress := StartProgress(secondsFromConfig(cfg.ProgressIntervalSec, defaultProgressIntervalSec), stats, printer, checkBusy, listBusy)
+
 	// Journal: kill -9 resumability for every S3-listing run (fresh scans,
 	// -resume-list recovery, -resume-journal recovery alike — a -resume-list
 	// run is just as long and just as killable). File inputs do not journal:
@@ -281,21 +306,6 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 		journal = NewJournalTracker()
 		lister.SetJournal(journal)
 	}
-	printer.SetQueueSnapshotProvider(func() QueueSnapshot {
-		cor, mpAll, cmp, mpOk, mcf, lf, cf, su, lpf := out.ChannelSnapshot()
-		return QueueSnapshot{
-			Prefix:           q.Len(),
-			ObjCh:            len(objCh),
-			CorruptedObjects: cor,
-			OkMp:             mpAll + mpOk,
-			CorruptedMp:      cmp,
-			ListFailed:       lf,
-			CheckFailed:      cf,
-			MpCheckFailed:    mcf,
-			ListParseFailed:  lpf,
-			OkObjects:        su,
-		}
-	})
 
 	// Spawn check workers first so they drain objCh while the list workers
 	// fill it.
@@ -303,19 +313,21 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	if cfg.IsCheck {
 		for i := 0; i < cfg.CheckConcurrency; i++ {
 			checkWg.Add(1)
-			workerS3 := newWorker(pool, i+cfg.ListConcurrency, cfg, bucket, stats, debugLogger, listLogger)
-			lc := &localCounter{interval: cfg.ProgressInterval, printer: printer, workerID: fmt.Sprintf("check-id=%d", i)}
-			go func(w S3API, lc *localCounter) {
+			workerS3 := newWorker(pool, i+cfg.ListConcurrency, cfg, bucket, stats, checkBusy.slot(i), debugLogger, listLogger)
+			go func(w S3API, i int) {
 				defer checkWg.Done()
 				c := NewChecker(w, out, stats, cfg)
 				if journal != nil {
 					c.SetJournal(journal)
 				}
 				for obj := range objCh {
+					// Busy from one object to the next: a checker outside
+					// these two calls is waiting for work.
+					checkBusy.begin(i)
 					c.Handle(obj)
-					lc.incr(stats, "checked")
+					checkBusy.end(i)
 				}
-			}(workerS3, lc)
+			}(workerS3, i)
 		}
 	}
 
@@ -336,6 +348,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 			stats.SetListDuration(time.Since(listStart))
 		}()
 		checkWg.Wait()
+		progress.Stop()
 		if err := out.Close(); err != nil {
 			log.Printf("output close: %v", err)
 		}
@@ -351,10 +364,8 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	startListWorkers := func() {
 		for i := 0; i < cfg.ListConcurrency; i++ {
 			listWg.Add(1)
-			workerS3 := newWorker(pool, i, cfg, bucket, stats, debugLogger, listLogger)
-			lc := &localCounter{interval: cfg.ProgressInterval, printer: printer, workerID: fmt.Sprintf("list-id=%d", i)}
-			onObject := func() { lc.incr(stats, "listed") }
-			go lister.Run(&listWg, objCh, i, workerS3, onObject)
+			workerS3 := newWorker(pool, i, cfg, bucket, stats, listBusy.slot(i), debugLogger, listLogger)
+			go lister.Run(&listWg, objCh, i, workerS3, listBusy)
 		}
 	}
 
@@ -455,6 +466,8 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 		journalRun.Stop()
 	}
 
+	// No progress line after this point: the summary follows.
+	progress.Stop()
 	if err := out.Close(); err != nil {
 		log.Printf("output close: %v", err)
 	}
@@ -466,7 +479,9 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 // newWorker builds a per-worker S3API bound to a single node via NodePool
 // round-robin assignment. If every node is failed, Assign returns -1 and we
 // fatal — the tool cannot run without at least one reachable endpoint.
-func newWorker(pool *NodePool, workerIdx int, cfg *Config, bucket string, stats *Stats, debugLogger, listLogger *slog.Logger) S3API {
+// act is the worker's row in the progress line's activity table, nil for a
+// client that belongs to no worker.
+func newWorker(pool *NodePool, workerIdx int, cfg *Config, bucket string, stats *Stats, act *workerSlot, debugLogger, listLogger *slog.Logger) S3API {
 	nodeIdx := pool.Assign(workerIdx)
 	if nodeIdx < 0 {
 		log.Fatalf("no available nodes for worker %d", workerIdx)
@@ -478,6 +493,7 @@ func newWorker(pool *NodePool, workerIdx int, cfg *Config, bucket string, stats 
 	}
 	w := NewS3Client(client, bucket, stats, pool, nodeIdx, cfg)
 	w.SetLoggers(debugLogger, listLogger)
+	w.SetActivity(act)
 	return w
 }
 
@@ -497,6 +513,7 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 	}
 	stats := NewStats()
 	printer := NewProgressPrinter(stdout, ModeBackup)
+	printer.SetInflightAfter(inflightThreshold(cfg))
 	start := time.Now()
 
 	// The list archive is the record of what this run intended to back up,
@@ -515,30 +532,25 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 		}
 	}
 	ch := make(chan BackupTask, objChCap)
-	printer.SetQueueSnapshotProvider(func() QueueSnapshot {
-		lf, bok, bfail, mm := out.BackupChannelSnapshot()
-		return QueueSnapshot{
-			ObjCh:        len(ch),
-			ListFailed:   lf,
-			BackupOk:     bok,
-			BackupFailed: bfail,
-			Mismatch:     mm,
-		}
-	})
+	backupBusy := newWorkerPool("backup", cfg.CheckConcurrency)
+	printer.SetQueueSnapshotProvider(func() QueueSnapshot { return QueueSnapshot{ObjCh: len(ch)} })
+	progress := StartProgress(secondsFromConfig(cfg.ProgressIntervalSec, defaultProgressIntervalSec), stats, printer, backupBusy)
 
 	var wg sync.WaitGroup
 	for i := 0; i < cfg.CheckConcurrency; i++ {
 		wg.Add(1)
-		workerS3 := newWorker(pool, i, cfg, bucket, stats, nil, out.ListLogger())
-		lc := &localCounter{interval: cfg.ProgressInterval, printer: printer, workerID: fmt.Sprintf("back-id=%d", i)}
-		go func(w S3API, lc *localCounter) {
+		workerS3 := newWorker(pool, i, cfg, bucket, stats, backupBusy.slot(i), nil, out.ListLogger())
+		go func(w S3API, i int) {
 			defer wg.Done()
 			c := NewBackupChecker(w, out, stats, cfg)
 			for task := range ch {
+				// Busy from one object to the next: a worker outside these
+				// two calls is waiting for work.
+				backupBusy.begin(i)
 				c.Handle(task)
-				lc.incr(stats, "backed")
+				backupBusy.end(i)
 			}
-		}(workerS3, lc)
+		}(workerS3, i)
 	}
 
 	src := newFileSource[BackupTask](backupFile, bucket, out, stats, parseMixedLine)
@@ -552,6 +564,8 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 	}()
 
 	wg.Wait()
+	// No progress line after this point: the summary follows.
+	progress.Stop()
 	if err := out.Close(); err != nil {
 		log.Printf("output close: %v", err)
 	}
@@ -567,7 +581,7 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 func uploadBackupList(ctx context.Context, pool *NodePool, cfg *Config, bucket, backupFile string) error {
 	// Worker index past the backup worker pool (0..check_concurrency-1) so
 	// node assignment does not collide.
-	w := newWorker(pool, cfg.CheckConcurrency, cfg, bucket, NewStats(), nil, nil)
+	w := newWorker(pool, cfg.CheckConcurrency, cfg, bucket, NewStats(), nil, nil, nil)
 	base := strings.TrimSuffix(filepath.Base(backupFile), ".txt")
 	listKey := fmt.Sprintf(".backup_lists/%s_%s.txt", base, time.Now().Format("20060102_150405"))
 	if _, err := w.PutObjectLocal(ctx, cfg.BackupBucket, listKey, backupFile); err != nil {

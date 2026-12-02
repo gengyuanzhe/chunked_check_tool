@@ -194,7 +194,7 @@ func TestJournalResumeSecondKillStillSkips(t *testing.T) {
 			t.Fatal("root/ was not seeded")
 		}
 		objCh := make(chan VerifyTask, 1)
-		l.processPrefix("root/", "roottok2", objCh, newFake(), nil)
+		l.processPrefix("root/", "roottok2", objCh, newFake())
 		if items := queueItems(l.queue); containsString(items, "root/sub/") {
 			t.Errorf("root/sub/ was queued a second time; queue = %v", items)
 		}

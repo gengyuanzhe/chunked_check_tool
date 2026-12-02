@@ -1034,54 +1034,6 @@ func (o *Output) WriteMpCheckFailedLog(key string, statusCode int, s3Code, reqID
 	o.mpCheckFailedLogger.Error("multipart check failed", attrs...)
 }
 
-// ChannelSnapshot returns the current length of each buffered writer
-// channel. Channels whose writer goroutine was not started (because the
-// corresponding mode is disabled) report 0. Called from
-// ProgressPrinter's queueSnapshot provider once per progress line.
-func (o *Output) ChannelSnapshot() (corrupted, multipartAll, corruptedMultipart, multipartOk, mpCheckFailed, listFailed, checkFailed, success, listParseFailed int) {
-	if o.corruptedEnabled {
-		corrupted = len(o.corruptedCh)
-	}
-	if o.multipartAllEnabled {
-		multipartAll = len(o.multipartAllCh)
-	}
-	if o.corruptedMultipartEnabled {
-		corruptedMultipart = len(o.corruptedMultipartCh)
-	}
-	if o.multipartOkEnabled {
-		multipartOk = len(o.multipartOkCh)
-	}
-	if o.mpCheckFailedEnabled {
-		mpCheckFailed = len(o.mpCheckFailedCh)
-	}
-	listFailed = len(o.listFailedCh) // list_failed is always enabled
-	if o.checkEnabled {
-		checkFailed = len(o.checkFailedCh)
-	}
-	if o.successEnabled {
-		success = len(o.successCh)
-	}
-	if o.listParseFailedEnabled {
-		listParseFailed = len(o.listParseFailedCh)
-	}
-	return
-}
-
-// BackupChannelSnapshot returns the current length of the backup-mode
-// writer channels. list_failed is shared with the other modes and always
-// reports; the backup channels report 0 when backup mode is off.
-// Called from ProgressPrinter's queueSnapshot provider once per progress
-// line in -backup-file mode.
-func (o *Output) BackupChannelSnapshot() (listFailed, backupOk, backupFailed, mismatch int) {
-	listFailed = len(o.listFailedCh)
-	if o.backupEnabled {
-		backupOk = len(o.backupOkCh)
-		backupFailed = len(o.backupFailedCh)
-		mismatch = len(o.mismatchCh)
-	}
-	return
-}
-
 func (o *Output) Close() error {
 	// list_failed / parse_failed always have consumers (opened
 	// unconditionally in both NewOutput and NewBackupOutput). The other

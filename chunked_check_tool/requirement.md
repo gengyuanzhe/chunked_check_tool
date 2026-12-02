@@ -53,7 +53,8 @@ output_dir: ./out       # 默认当前目录
 is_success_log: false   # 是否记录正常普通对象
 multipart_check_mode: 0   # 多段检查模式：0=关闭 1=offset 检查
 is_multipart_success_log: false  # 是否记录干净的多段对象
-progress_interval: 5000  # 进度打印阈值（约，性能优先）
+progress_interval_sec: 10  # 进度行间隔（秒，默认 10）
+inflight_threshold_sec: 10  # 一个请求发出多少秒还没返回就点名它的 worker（默认 10）
 ```
 
 `is_check=false` 时只统计不校验，**不写任何对象文件**，仅写 `list_failed.txt` + `list_failed.log`。run.log 是进程运行日志，无条件写入，与 `is_check` 无关。
@@ -92,7 +93,7 @@ progress_interval: 5000  # 进度打印阈值（约，性能优先）
 1. **节点轮询与故障隔离**：启动时各 worker 轮询绑定一个 endpoint（`endpoints[i % N]`），一旦确定，worker 发送请求的节点保持固定。若某个节点故障（连接拒绝、超时、5xx），则打印告警，把这个节点先忽略，worker 重新分配到下一个存活节点，重建 client，**重试一次**；再失败记 `list_failed`/`check_failed`，不阻塞流程。普通 S3 业务错误（404/403）不触发重绑。故障集合全局共享，所有 worker 避开故障节点。
 2. **统计 list 的时延和程序运行的总时延**（见上方统计字段）。
 3. **列举/校验失败分流**：列举失败和校验失败**分别**写入 `list_failed.txt` 和 `check_failed.txt`，支持后续另行处理。checker goroutine 绝不因错误退出（否则 `objCh` 无人消费、list worker 永久阻塞）。
-4. **进度打印**：stdout 每处理约 `progress_interval` 个对象打印一行，不要过多但得有。打印节奏不要求精确到 `progress_interval`，大约在这个数字就好，**以性能优先**（每 worker 本地计数器，避免 per-obj atomic 开销）。
+4. **进度打印**：stdout 每 `progress_interval_sec` 秒打印一行进度（默认 10 秒），由一个独立的定时器打，与 worker 数量、处理速度无关——打多勤只由这个间隔决定。行里带上一个间隔以来的速率（`rate=N/s`）、每类 worker 的活跃数（`check_active=忙/总` 这样，「忙」= 手上有活，其余在等任务）和两处排队的长度（`q=pfx:N obj:N`：等列举的目录数、等检查的对象数；结果文件自己的写盘缓冲不报）；有 worker 的一个请求发出超过 `inflight_threshold_sec`（默认 10 秒）还没返回时，紧跟一行 `inflight:` 点名。**以性能优先**：worker 在热路径上只做两次 atomic store（取到活时、做完时），没有锁、没有分配。（2026-12-02 之前是每个 worker 每处理 `progress_interval` 个对象打一行，输出量随并发和速度线性增长。）
 5. **S3 客户端**：用 `github.com/aws/aws-sdk-go-v2`（AWS SDK v2，path-style 寻址）。不用 minio-go：它在客户端按 3–63 字符的规则拒绝私有存储接受的短桶名。配置文件里指定 `scheme`（http/https，https 时 `InsecureSkipVerify=true` 忽略证书）。
 6. **性能优先但保持可读性**：关注长连接复用（aws SDK 的 `http.Transport` 自带连接池，不要自建）、文件写入性能（`bufio.Writer` 包裹）、合理的 channel 容量、避免每对象分配。但**不要为了性能把代码变得过于复杂**——如果要写一段很复杂难读的代码（如手写内存池、unsafe、复杂 lock-free 结构），**需要提前向我请求确认**，不要直接写。可读性 > 微优化。
 7. **启动配置打印 + run.log**：进程启动后把所有配置项（ak/sk 屏蔽为 `***`）和 CLI 参数（bucket/prefix）打印到 stdout；同时 stdout 与 stderr 都 tee 到 `<output_dir>/run.log`（append 模式，支持断点续跑）。进度行、节点故障告警、最终 summary 都进 run.log，方便事后排查。

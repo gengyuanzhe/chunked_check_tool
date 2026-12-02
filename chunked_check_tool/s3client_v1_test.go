@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -372,5 +376,141 @@ func TestListPage_DebugLogEmitsErrLine(t *testing.T) {
 	}
 	if strings.Contains(out, "list-page resp") {
 		t.Errorf("resp line should not fire on error: %q", out)
+	}
+}
+
+// blockingCore holds whichever request it gets until release is closed, so
+// a test can look at the worker slot while the request is open. Once
+// released it answers with an error.
+type blockingCore struct {
+	fakeCore
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingCore) block() error {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	return context.Canceled
+}
+
+func (b *blockingCore) ListObjects(ctx context.Context, params *s3.ListObjectsInput, optFns ...func(*s3.Options)) (*s3.ListObjectsOutput, error) {
+	return nil, b.block()
+}
+
+func (b *blockingCore) GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	return nil, b.block()
+}
+
+func (b *blockingCore) HeadObject(ctx context.Context, params *s3.HeadObjectInput, optFns ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
+	return nil, b.block()
+}
+
+func (b *blockingCore) PutObject(ctx context.Context, params *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	return nil, b.block()
+}
+
+func (b *blockingCore) CreateMultipartUpload(ctx context.Context, params *s3.CreateMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
+	return nil, b.block()
+}
+
+func (b *blockingCore) UploadPart(ctx context.Context, params *s3.UploadPartInput, optFns ...func(*s3.Options)) (*s3.UploadPartOutput, error) {
+	return nil, b.block()
+}
+
+func (b *blockingCore) CompleteMultipartUpload(ctx context.Context, params *s3.CompleteMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error) {
+	return nil, b.block()
+}
+
+func (b *blockingCore) AbortMultipartUpload(ctx context.Context, params *s3.AbortMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error) {
+	return nil, b.block()
+}
+
+// TestS3ClientReportsEveryKindOfRequestOpenToTheWorkersSlot — while any
+// request the client makes is open the worker's slot says since when it was
+// sent, and it is cleared once the request comes back — with an error here,
+// which counts as not open any more too.
+func TestS3ClientReportsEveryKindOfRequestOpenToTheWorkersSlot(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		call func(c *S3Client)
+	}{
+		{"LIST", func(c *S3Client) { c.ListPage(ctx, "p/", "", true, 10) }},
+		{"HEAD", func(c *S3Client) { c.HeadObject(ctx, "k") }},
+		{"range GET", func(c *S3Client) { c.RangeGetAt(ctx, "k", 0, 128) }},
+		{"relay GET", func(c *S3Client) { c.DownloadRange(ctx, "k", 0, 128) }},
+		{"PUT", func(c *S3Client) { c.PutObjectStream(ctx, "b", "k", strings.NewReader("x"), 1) }},
+		{"create multipart upload", func(c *S3Client) { c.CreateMultipart(ctx, "b", "k") }},
+		{"upload part", func(c *S3Client) { c.UploadPart(ctx, "b", "k", "up", 1, strings.NewReader("x"), 1) }},
+		{"complete multipart upload", func(c *S3Client) { c.CompleteMultipart(ctx, "b", "k", "up", nil) }},
+		{"abort multipart upload", func(c *S3Client) { c.AbortMultipart(ctx, "b", "k", "up") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core := &blockingCore{entered: make(chan struct{}), release: make(chan struct{})}
+			c := &S3Client{api: core, bucket: "bk", stats: NewStats(), cfg: &Config{}}
+			slot := &workerSlot{}
+			c.SetActivity(slot)
+
+			done := make(chan struct{})
+			go func() {
+				tc.call(c)
+				close(done)
+			}()
+			waitClosed(t, core.entered, "the request to be sent")
+			if slot.req.Load() == 0 {
+				t.Error("the request is open, the slot should say since when")
+			}
+			close(core.release)
+			waitClosed(t, done, "the request to come back")
+			if slot.req.Load() != 0 {
+				t.Error("the request came back, the slot should be cleared")
+			}
+		})
+	}
+}
+
+// TestS3ClientRequestTracingSurvivesRebind — a node fault moves a worker's
+// client to another node, which is just when the worker needs to be seen.
+// Node A answers every request with 507 (a node fault the SDK does not
+// retry by itself); the retry goes to node B, which holds it: the request
+// on the new node must still be reported open on the worker's slot.
+func TestS3ClientRequestTracingSurvivesRebind(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	nodeB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(entered) })
+		<-release
+		w.Header().Set("Content-Type", "application/xml")
+		io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bkt</Name><IsTruncated>false</IsTruncated></ListBucketResult>`)
+	}))
+	t.Cleanup(nodeB.Close)
+	nodeA := newFailoverSrv(t, true)
+	pool := NewNodePool(&Config{Endpoints: []string{nodeA.host(), strings.TrimPrefix(nodeB.URL, "http://")}, Scheme: "http"})
+	client, err := NewAWSClient(nodeA.host(), "ak", "sk", false, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{AK: "ak", SK: "sk"})
+	slot := &workerSlot{}
+	w.SetActivity(slot)
+
+	done := make(chan struct{})
+	go func() {
+		w.ListPage(context.Background(), "p", "", true, 10)
+		close(done)
+	}()
+	waitClosed(t, entered, "the retry to reach node B")
+	if w.nodeIdx != 1 {
+		t.Errorf("the client was not moved to node B: nodeIdx = %d", w.nodeIdx)
+	}
+	if slot.req.Load() == 0 {
+		t.Error("the retried request is open on the new node, the slot should say so")
+	}
+	close(release)
+	waitClosed(t, done, "ListPage to return")
+	if slot.req.Load() != 0 {
+		t.Error("the request returned, the slot should be cleared")
 	}
 }

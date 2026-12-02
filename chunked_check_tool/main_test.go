@@ -2,13 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io/fs"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -35,7 +40,7 @@ func TestRunEndToEnd_smoke(t *testing.T) {
 		"\nak: " + os.Getenv("S3_AK") +
 		"\nsk: " + os.Getenv("S3_SK") +
 		"\nlist_concurrency: 2\ncheck_concurrency: 2\nmax_keys: 1000\noutput_dir: " + dir +
-		"\nis_success_log: false\nprogress_interval: 1000\n"
+		"\nis_success_log: false\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +70,7 @@ func TestRunCheckFileDispatch(t *testing.T) {
 		"check_concurrency: 2\n" +
 		"output_dir: " + dir + "\n" +
 		"is_success_log: false\n" +
-		"progress_interval: 1000\nmax_keys: 1000\n"
+		"max_keys: 1000\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +153,7 @@ func TestRunCheckFileOffsetsBeyondSize(t *testing.T) {
 			dir := t.TempDir()
 			cfg := &Config{
 				Endpoints: []string{host}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir,
-				IsCheck: true, ProgressInterval: 1000, CheckConcurrency: 1, ListConcurrency: 1,
+				IsCheck: true, CheckConcurrency: 1, ListConcurrency: 1,
 			}
 			checkPath := filepath.Join(dir, "check.txt")
 			if err := os.WriteFile(checkPath, []byte("srcbucket\x1fmp-x\x1f"+etag+"\x1f"+tc.offsets+"\n"), 0644); err != nil {
@@ -203,7 +208,6 @@ func TestRunCheckFileEndToEnd(t *testing.T) {
 		OutputDir:          dir,
 		IsCheck:            true,
 		MultipartCheckMode: MultipartCheckModeOff,
-		ProgressInterval:   1000,
 		CheckConcurrency:   2,
 		ListConcurrency:    2,
 	}
@@ -332,24 +336,31 @@ func envOr(key, def string) string {
 }
 
 // TestRunCheckFileProgressLine — the check-file progress line must fire
-// through the full run() wiring (mode-aware printer + read/total counters),
-// not just direct MaybePrint calls: interval=1 fires one line per task.
+// through the full run() wiring, not just direct Print calls: the ticker
+// prints while the run is going, with the check-file fields, the rate and
+// the check workers' activity, and it is stopped before the summary. The
+// GET of the second object is held until a line has been printed, so the
+// run cannot finish before the ticker fires.
 func TestRunCheckFileProgressLine(t *testing.T) {
 	f := newFakeBackupS3Server(t)
 	f.objects["mp1"] = fakeBackupObject{ETag: "0123456789abcdef0123456789abcdef-1", Content: []byte(corruptBody)}
 	f.objects["mpclean"] = fakeBackupObject{ETag: "0123456789abcdef0123456789abcdef-1", Content: []byte("clean multipart content")}
+	gate := newProgressGate(f.holding)
+	gate.releaseOn("inflight: check-", "check_active=1/2")
+	f.holdGET("mpclean", gate.Released)
 	host := strings.TrimPrefix(f.srv.URL, "http://")
 	dir := t.TempDir()
 	cfg := &Config{
-		Endpoints:        []string{host},
-		Scheme:           "http",
-		AK:               "t",
-		SK:               "t",
-		OutputDir:        dir,
-		IsCheck:          true,
-		ProgressInterval: 1,
-		CheckConcurrency: 2,
-		ListConcurrency:  2,
+		Endpoints:            []string{host},
+		Scheme:               "http",
+		AK:                   "t",
+		SK:                   "t",
+		OutputDir:            dir,
+		IsCheck:              true,
+		ProgressIntervalSec:  0.01,
+		InflightThresholdSec: 0.01,
+		CheckConcurrency:     2,
+		ListConcurrency:      2,
 	}
 	checkPath := filepath.Join(dir, "check.txt")
 	content := "srcbucket\x1fmp1\x1f0123456789abcdef0123456789abcdef-1\x1f0\n" +
@@ -357,25 +368,72 @@ func TestRunCheckFileProgressLine(t *testing.T) {
 	if err := os.WriteFile(checkPath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
-	var buf bytes.Buffer
-	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
+	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", gate); err != nil {
 		t.Fatalf("run returned err: %v", err)
 	}
-	out := buf.String()
-	if !strings.Contains(out, "[progress]") || !strings.Contains(out, " read=") {
-		t.Errorf("no check-file progress line in output:\n%s", out)
+	assertProgressEnded(t, gate)
+	if gate.HeldLine() == "" {
+		t.Fatalf("no progress line while the run was held:\n%s", gate.String())
 	}
-	// A task is only handed to a worker after its line was read, so the
-	// progress line following the second task shows read=2.
-	if !strings.Contains(out, "read=2 ") {
-		t.Errorf("progress output missing read=2:\n%s", out)
+	// The run is held on the second task, which is only handed to a worker
+	// once both lines were read: the line shows read=2, and the checker
+	// held on it counts as active.
+	requireFields(t, gate.HeldLine(),
+		[]string{"[progress] read=2 ", "ok_obj=", "corrupt_obj=", "ok_mp=", "corrupt_mp=", "check_failed=", "mp_check_failed=", "get_calls=", "(rate=", "check_active=", " q=obj:0"},
+		[]string{"list_all=", "list_calls=", "pfx:", "(checked=", "list_active=", "cor_obj:", "ok_o:", "cf:", "mcf:", "lf:"},
+	)
+	// One checker is held, the other finished its object and is waiting:
+	// exactly one is active.
+	if n := activeOf(t, gate.HeldLine(), "check"); n != 1 {
+		t.Errorf("one checker is held and the other is idle, check_active counts %d, want 1:\n%s", n, gate.HeldLine())
 	}
-	for _, want := range []string{"ok_obj=", "corrupt_obj=", "ok_mp=", "corrupt_mp=", "check_failed=", "mp_check_failed=", "get_calls=", "(checked="} {
-		if !strings.Contains(out, want) {
-			t.Errorf("check-file progress line missing %q\nfull:\n%s", want, out)
-		}
+	// The checker held on its GET is named: either of the two may have taken
+	// the second task.
+	if !regexp.MustCompile(`\n  inflight: check-[01] \(\d+s\)`).MatchString(gate.HeldLine()) {
+		t.Errorf("the held checker is not named on an inflight line:\n%s", gate.HeldLine())
 	}
-	if strings.Contains(out, "list_all=") || strings.Contains(out, "list_calls=") {
-		t.Errorf("check-file progress should not contain list_* noise:\n%s", out)
+	_, summary, ok := strings.Cut(gate.String(), "=== summary ===")
+	if !ok {
+		t.Fatalf("no summary in output:\n%s", gate.String())
+	}
+	if strings.Contains(summary, "[progress]") {
+		t.Errorf("a progress line was printed after the summary began:\n%s", summary)
+	}
+}
+
+// TestNewWorkerReportsOpenRequestsToItsSlot — a worker's client reports its
+// open requests to the worker's own row of the activity table, which is
+// what lets the progress line name a worker that is not getting an answer.
+func TestNewWorkerReportsOpenRequestsToItsSlot(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(entered) })
+		<-release
+		w.WriteHeader(404)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := &Config{
+		Endpoints: []string{strings.TrimPrefix(srv.URL, "http://")},
+		Scheme:    "http",
+		AK:        "t",
+		SK:        "t",
+	}
+	slot := &workerSlot{}
+	w := newWorker(NewNodePool(cfg), 0, cfg, "bkt", NewStats(), slot, nil, nil)
+
+	done := make(chan struct{})
+	go func() {
+		w.HeadObject(context.Background(), "k")
+		close(done)
+	}()
+	waitClosed(t, entered, "the request to be sent")
+	if slot.req.Load() == 0 {
+		t.Error("a request is open, the worker's slot should say so")
+	}
+	close(release)
+	waitClosed(t, done, "the request to come back")
+	if slot.req.Load() != 0 {
+		t.Error("the request returned, the slot should be cleared")
 	}
 }
