@@ -24,7 +24,6 @@ func TestStatsIncrAndSnapshot(t *testing.T) {
 	s.AddListCall(4 * time.Millisecond)
 	s.AddGetCall(10 * time.Millisecond)
 	s.AddGetCall(20 * time.Millisecond)
-	s.SetListDuration(10 * time.Second)
 	s.SetTotalDuration(15 * time.Second)
 
 	snap := s.Snapshot()
@@ -52,20 +51,23 @@ func TestStatsIncrAndSnapshot(t *testing.T) {
 	if snap.ListCalls != 2 {
 		t.Errorf("listcalls=%d want 2", snap.ListCalls)
 	}
-	if snap.ListAvgLatencyMs != 3.0 {
-		t.Errorf("avg latency=%v want 3.0", snap.ListAvgLatencyMs)
+	// LIST latency is kept for the current period only.
+	if snap.ListLatencyAvgMs != 3 || snap.ListLatencyMaxMs != 4 {
+		t.Errorf("in-period list latency = avg %v max %v, want 3 / 4", snap.ListLatencyAvgMs, snap.ListLatencyMaxMs)
 	}
 	if snap.GetCalls != 2 {
 		t.Errorf("getcalls=%d want 2", snap.GetCalls)
+	}
+	// GET latency is kept both ways: in-period for the scan modes, over the
+	// whole run for the file-input modes.
+	if snap.GetLatencyAvgMs != 15 || snap.GetLatencyMaxMs != 20 {
+		t.Errorf("in-period get latency = avg %v max %v, want 15 / 20", snap.GetLatencyAvgMs, snap.GetLatencyMaxMs)
 	}
 	if snap.GetAvgLatencyMs != 15.0 {
 		t.Errorf("get avg latency=%v want 15.0", snap.GetAvgLatencyMs)
 	}
 	if snap.GetTotalSec != 0.03 { // 30ms total
 		t.Errorf("get_total_sec=%v want 0.03", snap.GetTotalSec)
-	}
-	if snap.ListTotalSec != 10.0 {
-		t.Errorf("list duration=%v want 10.0", snap.ListTotalSec)
 	}
 }
 
@@ -81,6 +83,8 @@ func TestStatsPrintSummaryCheckMode(t *testing.T) {
 	s.IncrListFailed()
 	s.IncrCheckFailed()
 	s.IncrMpCheckFailed()
+	s.AddListCall(2 * time.Millisecond)
+	s.AddGetCall(10 * time.Millisecond)
 	s.SetTotalDuration(15 * time.Second)
 	var buf strings.Builder
 	s.PrintSummary(&buf, ModeListCheck)
@@ -97,9 +101,20 @@ func TestStatsPrintSummaryCheckMode(t *testing.T) {
 		"list_failed: 1",
 		"check_failed: 1",
 		"mp_check_failed: 1",
+		// How many requests were made, and nothing else about them.
+		"\nlist_calls: 1\n",
+		"\nget_calls: 1\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("summary missing %q\nfull:\n%s", want, out)
+		}
+	}
+	// A whole-run latency says nothing about how the storage behaves now
+	// (an early spike is diluted until it disappears), so the scan modes
+	// record none: no whole-run average, no time spent in total.
+	for _, notWant := range []string{"avg_latency_ms:", "list_total_sec:", "get_total_sec:"} {
+		if strings.Contains(out, notWant) {
+			t.Errorf("scan summary should not contain %q\nfull:\n%s", notWant, out)
 		}
 	}
 }
@@ -109,6 +124,7 @@ func TestStatsPrintSummaryListOnlyMode(t *testing.T) {
 	s.IncrListedObject()
 	s.IncrListedMp()
 	s.IncrListFailed()
+	s.AddListCall(2 * time.Millisecond)
 	s.SetTotalDuration(2 * time.Second)
 	var buf strings.Builder
 	s.PrintSummary(&buf, ModeListOnly)
@@ -119,6 +135,7 @@ func TestStatsPrintSummaryListOnlyMode(t *testing.T) {
 		"list_obj: 1",
 		"list_mp: 1",
 		"list_failed: 1",
+		"\nlist_calls: 1\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("list-only summary missing %q\nfull:\n%s", want, out)
@@ -132,6 +149,9 @@ func TestStatsPrintSummaryListOnlyMode(t *testing.T) {
 		"check_failed:",
 		"mp_check_failed:",
 		"get_calls:",
+		// List-only records no whole-run latency either.
+		"avg_latency_ms:",
+		"list_total_sec:",
 	} {
 		if strings.Contains(out, notWant) {
 			t.Errorf("list-only summary should not contain %q\nfull:\n%s", notWant, out)
@@ -207,7 +227,9 @@ func TestStatsPrintSummaryCheckFileMode(t *testing.T) {
 		"=== summary ===",
 		"read: 4 total_sec: 20.00",
 		"list_failed: 1",
-		"get_calls: 1",
+		// The file-input modes keep their whole-run GET figures: the change
+		// to in-period figures covers the scan modes only.
+		"\nget_calls: 1 avg_latency_ms: 10.00 get_total_sec: 0.01\n",
 		"ok_obj: 1 corrupt_obj: 1 ok_mp: 2 corrupt_mp: 1 check_failed: 1 mp_check_failed: 1",
 		"parse_failed: 1",
 	} {

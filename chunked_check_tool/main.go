@@ -236,7 +236,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 		return fmt.Errorf("output: %w", err)
 	}
 	stats := NewStats()
-	stats.SetListLatencyWindow(time.Duration(cfg.LatencyWindowSec) * time.Second)
+	stats.SetLatencyWindow(time.Duration(cfg.LatencyWindowSec) * time.Second)
 	mode := ModeListCheck
 	switch {
 	case fileInput == FileInputCheckFile:
@@ -337,7 +337,6 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	// the file line-by-line, push tasks to objCh. No list workers, no
 	// queue, no Lister. is_check must be true (validated in main).
 	if fileInput != FileInputNone {
-		listStart := time.Now()
 		src := newFileSource[VerifyTask](checkFile, bucket, out, stats, parseCheckFileLine)
 		// srcErr is the input read error, if any. The lines that were read
 		// are still processed and the summary is still printed; the error is
@@ -347,7 +346,6 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 		go func() {
 			srcErr = src.Run(objCh)
 			close(objCh)
-			stats.SetListDuration(time.Since(listStart))
 		}()
 		checkWg.Wait()
 		progress.Stop()
@@ -362,7 +360,6 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	// List workers. They block on the queue until seeds arrive, and are
 	// started after seeding and the first snapshot; see below.
 	var listWg sync.WaitGroup
-	listStart := time.Now()
 	startListWorkers := func() {
 		for i := 0; i < cfg.ListConcurrency; i++ {
 			listWg.Add(1)
@@ -449,7 +446,6 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	go func() {
 		listWg.Wait()
 		close(objCh)
-		stats.SetListDuration(time.Since(listStart))
 	}()
 
 	if cfg.IsCheck {

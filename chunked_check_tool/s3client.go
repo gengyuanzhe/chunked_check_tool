@@ -338,7 +338,8 @@ func (c *S3Client) SetLoggers(debug, list *slog.Logger) {
 }
 
 // NewS3Client builds an S3Client from an existing s3.Client and a bucket.
-// stats records per-call latency (list_calls / list_avg_latency_ms).
+// stats records each call (list_calls / get_calls and the latency of the
+// current period on progress lines).
 // pool/nodeIdx/cfg enable node-failover rebuild (nil pool disables it —
 // used by tests that inject a pre-built client).
 func NewS3Client(client *s3.Client, bucket string, stats *Stats, pool *NodePool, nodeIdx int, cfg *Config) *S3Client {

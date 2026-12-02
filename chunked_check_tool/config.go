@@ -112,11 +112,12 @@ type Config struct {
 	// marker, response counts/next marker, error) at Debug level into
 	// run.log. Off by default: zero cost when silent.
 	DebugLog bool `yaml:"debug_log"`
-	// LatencyWindowSec is the window length of the windowed LIST latency
-	// stats (latency_avg_ms/latency_max_ms on progress lines). Windowed,
-	// not global: a long run's global average gets diluted by early spikes
-	// and hides current-batch health. Default 60s; 0 (absent) = default,
-	// negative rejected.
+	// LatencyWindowSec is how long a period the latency figures on the
+	// scan modes' progress line cover, for LIST (latency_avg_ms/
+	// latency_max_ms) and GET (get_latency_avg_ms/get_latency_max_ms)
+	// alike. Nothing is averaged over the whole run: a long run's average
+	// gets diluted by early spikes and hides current-batch health. Default
+	// 60s; 0 (absent) = default, negative rejected.
 	LatencyWindowSec int `yaml:"latency_window_sec"`
 	// JournalCheckpointIntervalSec is the time between two journal
 	// checkpoints in S3-listing scans: a kill -9 loses at most one interval

@@ -140,20 +140,21 @@ func TestLatencyTrackerZeroValueUsable(t *testing.T) {
 	}
 }
 
-// TestStatsWindowedListLatency — AddListCall feeds both the global counters
-// (kept for the summary) and the windowed tracker (progress lines); the
-// window length is configurable via the stats handle so main can pass
-// cfg.latency_window_sec through.
-func TestStatsWindowedListLatency(t *testing.T) {
+// TestStatsLatencyWindowAppliesToListAndGet — the window length set on the
+// stats handle (cfg.latency_window_sec, passed through by main) is the one
+// both the LIST and the GET figures are kept for: once it has passed, a
+// sample has aged out of the one and the other alike. Were the length not
+// applied to GET, its tracker would still be on the one-minute default and
+// the GET sample would still be there.
+func TestStatsLatencyWindowAppliesToListAndGet(t *testing.T) {
 	s := NewStats()
-	s.SetListLatencyWindow(time.Minute)
-	s.AddListCall(4 * time.Millisecond)
-	s.AddListCall(8 * time.Millisecond)
+	s.SetLatencyWindow(time.Millisecond)
+	s.AddListCall(10 * time.Millisecond)
+	s.AddGetCall(10 * time.Millisecond)
+	time.Sleep(3 * time.Millisecond)
 	snap := s.Snapshot()
-	if snap.ListCalls != 2 || snap.ListAvgLatencyMs != 6 {
-		t.Errorf("global = calls %d avg %f, want 2 / 6", snap.ListCalls, snap.ListAvgLatencyMs)
-	}
-	if snap.ListLatencyAvgMs != 6 || snap.ListLatencyMaxMs != 8 {
-		t.Errorf("windowed = %+v, want avg 6 max 8", snap)
+	if snap.ListLatencyMaxMs != 0 || snap.GetLatencyMaxMs != 0 {
+		t.Errorf("after the window passed: list max %f, get max %f, want 0 / 0",
+			snap.ListLatencyMaxMs, snap.GetLatencyMaxMs)
 	}
 }

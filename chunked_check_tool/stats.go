@@ -29,21 +29,27 @@ type Stats struct {
 	mpCheckFailedCount    atomic.Int64
 	listParseFailedCount  atomic.Int64
 	listCalls             atomic.Int64
-	listLatencySumNs      atomic.Int64
 	getCalls              atomic.Int64
-	getLatencySumNs       atomic.Int64
+	// getLatencySumNs adds up the latency of every GET over the whole run.
+	// Only the file-input modes report it (get_avg_ms on their progress
+	// line, avg_latency_ms and get_total_sec in their summary); the scan
+	// modes report the in-period figures of getLatency below instead.
+	getLatencySumNs atomic.Int64
 
 	// journalSnapshotFailedCount counts the journal snapshots of this run
 	// that failed — the first and the last included.
 	journalSnapshotFailedCount atomic.Int64
 
-	// listLatency is the windowed LIST latency gauge for progress lines
-	// (latency_avg_ms/latency_max_ms) — distinct from the global
-	// listLatencySumNs/listCalls averages the summary reports.
-	listLatency *LatencyTracker
-	backupOkCount         atomic.Int64
-	backupFailedCount     atomic.Int64
-	backupMismatchCount   atomic.Int64
+	// listLatency and getLatency hold the latency of LIST and GET requests
+	// for the current period only (SetLatencyWindow): the latency figures
+	// on the scan modes' progress line. Nothing is kept for the whole run.
+	// Over a long run an early spike fades from a whole-run average until
+	// it says nothing about how the storage behaves now.
+	listLatency         *LatencyTracker
+	getLatency          *LatencyTracker
+	backupOkCount       atomic.Int64
+	backupFailedCount   atomic.Int64
+	backupMismatchCount atomic.Int64
 
 	// Input-file consumption for -check-file / -backup-file:
 	// every line read (valid or malformed) bumps readLines. read=X is the
@@ -52,12 +58,10 @@ type Stats struct {
 	// file is not worth the extra pass).
 	readLines atomic.Int64
 
-	// Durations are atomics because SetListDuration is called from the
-	// goroutine that closes objCh while the main goroutine may already be
-	// reading Snapshot for the summary — there is no happens-before edge
-	// between the two.
-	listTotalDurationNs atomic.Int64
-	totalDurationNs     atomic.Int64
+	// totalDurationNs is an atomic: the progress ticker reads it in
+	// Snapshot while the run is going, and main sets it right before the
+	// summary.
+	totalDurationNs atomic.Int64
 }
 
 type StatsSnapshot struct {
@@ -74,11 +78,11 @@ type StatsSnapshot struct {
 	MpCheckFailed    int64
 	ListParseFailed  int64
 	ListCalls        int64
-	ListAvgLatencyMs float64
 	ListLatencyAvgMs float64
 	ListLatencyMaxMs float64
-	ListTotalSec     float64
 	GetCalls         int64
+	GetLatencyAvgMs  float64
+	GetLatencyMaxMs  float64
 	GetAvgLatencyMs  float64
 	GetTotalSec      float64
 	BackupOk         int64
@@ -93,13 +97,14 @@ type StatsSnapshot struct {
 }
 
 func NewStats() *Stats {
-	return &Stats{listLatency: &LatencyTracker{}}
+	return &Stats{listLatency: &LatencyTracker{}, getLatency: &LatencyTracker{}}
 }
 
-// SetListLatencyWindow sets the windowed LIST latency gauge's window (main
-// passes cfg.latency_window_sec through).
-func (s *Stats) SetListLatencyWindow(d time.Duration) {
+// SetLatencyWindow sets how long a period the in-period LIST and GET
+// latency figures cover (main passes cfg.latency_window_sec through).
+func (s *Stats) SetLatencyWindow(d time.Duration) {
 	s.listLatency.SetWindow(d)
+	s.getLatency.SetWindow(d)
 }
 
 func (s *Stats) IncrListedObject()     { s.listedObjectsCount.Add(1) }
@@ -121,30 +126,28 @@ func (s *Stats) IncrReadLine()         { s.readLines.Add(1) }
 // IncrJournalSnapshotFailed counts one journal snapshot that failed.
 func (s *Stats) IncrJournalSnapshotFailed() { s.journalSnapshotFailedCount.Add(1) }
 
+// AddListCall records one LIST request: it counts towards list_calls, and
+// its latency goes into the current period's figures.
 func (s *Stats) AddListCall(latency time.Duration) {
 	s.listCalls.Add(1)
-	s.listLatencySumNs.Add(int64(latency))
 	s.listLatency.Record(latency)
 }
 
 // AddGetCall records one RangeGet invocation's latency. Called once per
 // public RangeGet call (covering both the initial attempt and any node-
 // fault retry), so getCalls == successful RangeGets + RangeGets that
-// eventually failed.
+// eventually failed. The latency goes into the current period's figures
+// and into the whole-run sum.
 func (s *Stats) AddGetCall(latency time.Duration) {
 	s.getCalls.Add(1)
 	s.getLatencySumNs.Add(int64(latency))
+	s.getLatency.Record(latency)
 }
 
-func (s *Stats) SetListDuration(d time.Duration)  { s.listTotalDurationNs.Store(int64(d)) }
 func (s *Stats) SetTotalDuration(d time.Duration) { s.totalDurationNs.Store(int64(d)) }
 
 func (s *Stats) Snapshot() StatsSnapshot {
 	calls := s.listCalls.Load()
-	var avgMs float64
-	if calls > 0 {
-		avgMs = float64(s.listLatencySumNs.Load()) / float64(calls) / 1e6
-	}
 	getCalls := s.getCalls.Load()
 	var getAvgMs float64
 	var getTotalSec float64
@@ -155,6 +158,7 @@ func (s *Stats) Snapshot() StatsSnapshot {
 	listedObj := s.listedObjectsCount.Load()
 	listedMp := s.listedMpCount.Load()
 	latSnap := s.listLatency.Snapshot()
+	getLatSnap := s.getLatency.Snapshot()
 	return StatsSnapshot{
 		ListedObjects:    listedObj,
 		ListedMp:         listedMp,
@@ -169,11 +173,11 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		MpCheckFailed:    s.mpCheckFailedCount.Load(),
 		ListParseFailed:  s.listParseFailedCount.Load(),
 		ListCalls:        calls,
-		ListAvgLatencyMs: avgMs,
 		ListLatencyAvgMs: latSnap.AvgMs,
 		ListLatencyMaxMs: latSnap.MaxMs,
-		ListTotalSec:     time.Duration(s.listTotalDurationNs.Load()).Seconds(),
 		GetCalls:         getCalls,
+		GetLatencyAvgMs:  getLatSnap.AvgMs,
+		GetLatencyMaxMs:  getLatSnap.MaxMs,
 		GetAvgLatencyMs:  getAvgMs,
 		GetTotalSec:      getTotalSec,
 		BackupOk:         s.backupOkCount.Load(),
@@ -194,6 +198,11 @@ func (s *Stats) Snapshot() StatsSnapshot {
 // printed by the bucket modes only, 0 included: they write journal
 // snapshots, the file-input modes do not, and a failed snapshot is otherwise
 // only a line in run.log.
+//
+// The scan modes say how many LIST and GET requests were made and nothing
+// about how long they took: their latency is kept for the current period
+// only, and that is on the progress lines. The file-input modes report the
+// latency of their GETs over the whole run.
 func (s *Stats) PrintSummary(w io.Writer, mode RunMode) {
 	snap := s.Snapshot()
 	fmt.Fprintf(w, "=== summary ===\n")
@@ -217,10 +226,8 @@ func (s *Stats) PrintSummary(w io.Writer, mode RunMode) {
 	case ModeListCheck:
 		fmt.Fprintf(w, "list_all: %d (list_obj: %d list_mp: %d) total_sec: %.2f\n",
 			snap.ListedAll, snap.ListedObjects, snap.ListedMp, snap.TotalSec)
-		fmt.Fprintf(w, "list_calls: %d avg_latency_ms: %.2f list_total_sec: %.2f\n",
-			snap.ListCalls, snap.ListAvgLatencyMs, snap.ListTotalSec)
-		fmt.Fprintf(w, "get_calls: %d avg_latency_ms: %.2f get_total_sec: %.2f\n",
-			snap.GetCalls, snap.GetAvgLatencyMs, snap.GetTotalSec)
+		fmt.Fprintf(w, "list_calls: %d\n", snap.ListCalls)
+		fmt.Fprintf(w, "get_calls: %d\n", snap.GetCalls)
 		fmt.Fprintf(w, "ok_obj: %d corrupt_obj: %d ok_mp: %d corrupt_mp: %d list_failed: %d list_parse_failed: %d check_failed: %d mp_check_failed: %d\n",
 			snap.OkObjects, snap.CorruptedObjects, snap.OkMp, snap.CorruptedMp,
 			snap.ListFailed, snap.ListParseFailed, snap.CheckFailed, snap.MpCheckFailed)
@@ -228,8 +235,7 @@ func (s *Stats) PrintSummary(w io.Writer, mode RunMode) {
 	default: // ModeListOnly
 		fmt.Fprintf(w, "list_all: %d (list_obj: %d list_mp: %d) total_sec: %.2f\n",
 			snap.ListedAll, snap.ListedObjects, snap.ListedMp, snap.TotalSec)
-		fmt.Fprintf(w, "list_calls: %d avg_latency_ms: %.2f list_total_sec: %.2f\n",
-			snap.ListCalls, snap.ListAvgLatencyMs, snap.ListTotalSec)
+		fmt.Fprintf(w, "list_calls: %d\n", snap.ListCalls)
 		fmt.Fprintf(w, "list_failed: %d\n", snap.ListFailed)
 		fmt.Fprintf(w, "journal_snapshot_failed: %d\n", snap.JournalSnapshotFailed)
 	}

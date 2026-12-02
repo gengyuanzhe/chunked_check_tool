@@ -101,10 +101,13 @@ func TestProgressLineBucketMode(t *testing.T) {
 			"[progress] list_all=3 ", "list_obj=2 ", "list_mp=1 ",
 			"ok_obj=0 ", "corrupt_obj=0 ", "ok_mp=0 ", "corrupt_mp=1 ",
 			"list_failed=0 ", "list_parse_failed=0 ", "check_failed=0 ", "mp_check_failed=1 ",
-			"list_calls=1 ", "list_avg_ms=1.00 ", "get_calls=1 ", "get_avg_ms=2.00 ",
+			// Latency is in-period only, for LIST and GET alike: no whole-run
+			// average is on the line.
+			"list_calls=1 ", "latency_avg_ms=1.00 ", "latency_max_ms=1.00 ",
+			"get_calls=1 ", "get_latency_avg_ms=2.00 ", "get_latency_max_ms=2.00 ",
 			"(rate=98765/s) ", "check_active=0/16 ", "list_active=0/8",
 		},
-		[]string{"q=", "(checked=", "(listed=", "worker=", "-id=", "inflight:"},
+		[]string{"q=", "(checked=", "(listed=", "worker=", "-id=", "inflight:", "list_avg_ms=", "get_avg_ms="},
 	)
 	if strings.Count(out, "\n") != 1 {
 		t.Errorf("want exactly one line, got:\n%s", out)
