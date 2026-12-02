@@ -30,11 +30,6 @@ type Stats struct {
 	listParseFailedCount  atomic.Int64
 	listCalls             atomic.Int64
 	getCalls              atomic.Int64
-	// getLatencySumNs adds up the latency of every GET over the whole run.
-	// Only the file-input modes report it (get_avg_ms on their progress
-	// line, avg_latency_ms and get_total_sec in their summary); the scan
-	// modes report the in-period figures of getLatency below instead.
-	getLatencySumNs atomic.Int64
 
 	// journalSnapshotFailedCount counts the journal snapshots of this run
 	// that failed — the first and the last included.
@@ -42,9 +37,9 @@ type Stats struct {
 
 	// listLatency and getLatency hold the latency of LIST and GET requests
 	// for the current period only (SetLatencyWindow): the latency figures
-	// on the scan modes' progress line. Nothing is kept for the whole run.
-	// Over a long run an early spike fades from a whole-run average until
-	// it says nothing about how the storage behaves now.
+	// on the progress line. Nothing is kept for the whole run. Over a long
+	// run an early spike fades from a whole-run average until it says
+	// nothing about how the storage behaves now.
 	listLatency         *LatencyTracker
 	getLatency          *LatencyTracker
 	backupOkCount       atomic.Int64
@@ -83,8 +78,6 @@ type StatsSnapshot struct {
 	GetCalls         int64
 	GetLatencyAvgMs  float64
 	GetLatencyMaxMs  float64
-	GetAvgLatencyMs  float64
-	GetTotalSec      float64
 	BackupOk         int64
 	BackupFailed     int64
 	BackupMismatch   int64
@@ -136,11 +129,9 @@ func (s *Stats) AddListCall(latency time.Duration) {
 // AddGetCall records one RangeGet invocation's latency. Called once per
 // public RangeGet call (covering both the initial attempt and any node-
 // fault retry), so getCalls == successful RangeGets + RangeGets that
-// eventually failed. The latency goes into the current period's figures
-// and into the whole-run sum.
+// eventually failed.
 func (s *Stats) AddGetCall(latency time.Duration) {
 	s.getCalls.Add(1)
-	s.getLatencySumNs.Add(int64(latency))
 	s.getLatency.Record(latency)
 }
 
@@ -149,12 +140,6 @@ func (s *Stats) SetTotalDuration(d time.Duration) { s.totalDurationNs.Store(int6
 func (s *Stats) Snapshot() StatsSnapshot {
 	calls := s.listCalls.Load()
 	getCalls := s.getCalls.Load()
-	var getAvgMs float64
-	var getTotalSec float64
-	if getCalls > 0 {
-		getAvgMs = float64(s.getLatencySumNs.Load()) / float64(getCalls) / 1e6
-		getTotalSec = float64(s.getLatencySumNs.Load()) / 1e9
-	}
 	listedObj := s.listedObjectsCount.Load()
 	listedMp := s.listedMpCount.Load()
 	latSnap := s.listLatency.Snapshot()
@@ -178,8 +163,6 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		GetCalls:         getCalls,
 		GetLatencyAvgMs:  getLatSnap.AvgMs,
 		GetLatencyMaxMs:  getLatSnap.MaxMs,
-		GetAvgLatencyMs:  getAvgMs,
-		GetTotalSec:      getTotalSec,
 		BackupOk:         s.backupOkCount.Load(),
 		BackupFailed:     s.backupFailedCount.Load(),
 		BackupMismatch:   s.backupMismatchCount.Load(),
@@ -200,9 +183,9 @@ func (s *Stats) Snapshot() StatsSnapshot {
 // only a line in run.log.
 //
 // The scan modes say how many LIST and GET requests were made and nothing
-// about how long they took: their latency is kept for the current period
-// only, and that is on the progress lines. The file-input modes report the
-// latency of their GETs over the whole run.
+// about how long they took; the file-input modes do the same for GET. No
+// summary carries a latency: latency is kept for the current period only,
+// and that is on the progress lines.
 func (s *Stats) PrintSummary(w io.Writer, mode RunMode) {
 	snap := s.Snapshot()
 	fmt.Fprintf(w, "=== summary ===\n")
@@ -212,8 +195,7 @@ func (s *Stats) PrintSummary(w io.Writer, mode RunMode) {
 		fmt.Fprintf(w, "list_failed: %d\n", snap.ListFailed)
 		// get_calls stays: verification goes through RangeGetAt (and HEAD
 		// for the file check modes).
-		fmt.Fprintf(w, "get_calls: %d avg_latency_ms: %.2f get_total_sec: %.2f\n",
-			snap.GetCalls, snap.GetAvgLatencyMs, snap.GetTotalSec)
+		fmt.Fprintf(w, "get_calls: %d\n", snap.GetCalls)
 		switch mode {
 		case ModeCheckFile:
 			fmt.Fprintf(w, "ok_obj: %d corrupt_obj: %d ok_mp: %d corrupt_mp: %d check_failed: %d mp_check_failed: %d parse_failed: %d\n",

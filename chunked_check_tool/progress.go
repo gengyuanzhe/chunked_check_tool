@@ -136,31 +136,33 @@ func (p *ProgressPrinter) SetQueueSnapshotProvider(fn func() QueueSnapshot) {
 // -backup-file input consumption plus the relay outcomes. A nil pool is one
 // the run does not have (no checkers in list-only mode); no queue provider
 // means no `q=`.
+//
+// The latency figures — list_avg_ms/list_max_ms, get_avg_ms/get_max_ms —
+// are those of the current period (latency_window_sec, 60s by default) in
+// every mode that prints them. Nothing is averaged over the whole run,
+// where an early spike fades until it says nothing about how the storage
+// behaves now.
 func (p *ProgressPrinter) Print(snap StatsSnapshot, rate float64, pools ...*workerPool) {
 	var b strings.Builder
 	switch p.mode {
 	case ModeCheckFile:
 		fmt.Fprintf(&b,
-			"[progress] read=%d ok_obj=%d corrupt_obj=%d ok_mp=%d corrupt_mp=%d check_failed=%d mp_check_failed=%d get_calls=%d get_avg_ms=%.2f",
+			"[progress] read=%d ok_obj=%d corrupt_obj=%d ok_mp=%d corrupt_mp=%d check_failed=%d mp_check_failed=%d get_calls=%d get_avg_ms=%.2f get_max_ms=%.2f",
 			snap.ReadLines,
 			snap.OkObjects, snap.CorruptedObjects,
 			snap.OkMp, snap.CorruptedMp,
 			snap.CheckFailed, snap.MpCheckFailed,
-			snap.GetCalls, snap.GetAvgLatencyMs)
+			snap.GetCalls, snap.GetLatencyAvgMs, snap.GetLatencyMaxMs)
 	case ModeBackup:
 		fmt.Fprintf(&b,
 			"[progress] read=%d list_failed=%d backup_ok=%d backup_failed=%d backup_mismatch=%d get_calls=%d get_avg_ms=%.2f",
 			snap.ReadLines,
 			snap.ListFailed, snap.BackupOk, snap.BackupFailed,
 			snap.BackupMismatch,
-			snap.GetCalls, snap.GetAvgLatencyMs)
+			snap.GetCalls, snap.GetLatencyAvgMs)
 	default:
-		// The latency figures are for the current period only
-		// (latency_window_sec, 60s by default), LIST and GET alike: nothing
-		// is averaged over the whole run, where an early spike fades until
-		// it says nothing about how the storage behaves now.
 		fmt.Fprintf(&b,
-			"[progress] list_all=%d list_obj=%d list_mp=%d ok_obj=%d corrupt_obj=%d ok_mp=%d corrupt_mp=%d list_failed=%d list_parse_failed=%d check_failed=%d mp_check_failed=%d list_calls=%d latency_avg_ms=%.2f latency_max_ms=%.2f get_calls=%d get_latency_avg_ms=%.2f get_latency_max_ms=%.2f",
+			"[progress] list_all=%d list_obj=%d list_mp=%d ok_obj=%d corrupt_obj=%d ok_mp=%d corrupt_mp=%d list_failed=%d list_parse_failed=%d check_failed=%d mp_check_failed=%d list_calls=%d list_avg_ms=%.2f list_max_ms=%.2f get_calls=%d get_avg_ms=%.2f get_max_ms=%.2f",
 			snap.ListedAll, snap.ListedObjects, snap.ListedMp,
 			snap.OkObjects, snap.CorruptedObjects,
 			snap.OkMp, snap.CorruptedMp,

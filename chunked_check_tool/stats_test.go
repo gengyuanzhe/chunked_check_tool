@@ -58,16 +58,9 @@ func TestStatsIncrAndSnapshot(t *testing.T) {
 	if snap.GetCalls != 2 {
 		t.Errorf("getcalls=%d want 2", snap.GetCalls)
 	}
-	// GET latency is kept both ways: in-period for the scan modes, over the
-	// whole run for the file-input modes.
+	// GET latency is kept for the current period only, as is LIST's.
 	if snap.GetLatencyAvgMs != 15 || snap.GetLatencyMaxMs != 20 {
 		t.Errorf("in-period get latency = avg %v max %v, want 15 / 20", snap.GetLatencyAvgMs, snap.GetLatencyMaxMs)
-	}
-	if snap.GetAvgLatencyMs != 15.0 {
-		t.Errorf("get avg latency=%v want 15.0", snap.GetAvgLatencyMs)
-	}
-	if snap.GetTotalSec != 0.03 { // 30ms total
-		t.Errorf("get_total_sec=%v want 0.03", snap.GetTotalSec)
 	}
 }
 
@@ -227,14 +220,19 @@ func TestStatsPrintSummaryCheckFileMode(t *testing.T) {
 		"=== summary ===",
 		"read: 4 total_sec: 20.00",
 		"list_failed: 1",
-		// The file-input modes keep their whole-run GET figures: the change
-		// to in-period figures covers the scan modes only.
-		"\nget_calls: 1 avg_latency_ms: 10.00 get_total_sec: 0.01\n",
+		// How many GETs were made, and nothing about how long they took:
+		// no whole-run latency in the file-input modes either.
+		"\nget_calls: 1\n",
 		"ok_obj: 1 corrupt_obj: 1 ok_mp: 2 corrupt_mp: 1 check_failed: 1 mp_check_failed: 1",
 		"parse_failed: 1",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("check-file summary missing %q\nfull:\n%s", want, out)
+		}
+	}
+	for _, notWant := range []string{"avg_latency_ms:", "get_total_sec:"} {
+		if strings.Contains(out, notWant) {
+			t.Errorf("check-file summary should not contain %q\nfull:\n%s", notWant, out)
 		}
 	}
 	// No S3 LIST happens in check-file mode — list_* lines are all-zero
@@ -280,6 +278,12 @@ func TestStatsPrintSummaryBackupMode(t *testing.T) {
 	// get_calls stays (HEAD + relay downloads go through the S3 client).
 	if !strings.Contains(out, "get_calls: 1") {
 		t.Errorf("backup summary missing get_calls\nfull:\n%s", out)
+	}
+	// No whole-run latency here either.
+	for _, notWant := range []string{"avg_latency_ms:", "get_total_sec:"} {
+		if strings.Contains(out, notWant) {
+			t.Errorf("backup summary should not contain %q\nfull:\n%s", notWant, out)
+		}
 	}
 	// Check-mode counters are not bumped in backup mode — don't print them.
 	for _, notWant := range []string{"ok_obj:", "corrupt_obj:", "ok_mp:", "corrupt_mp:", "mp_check_failed:"} {

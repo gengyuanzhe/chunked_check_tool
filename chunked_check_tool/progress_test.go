@@ -85,8 +85,11 @@ func activeOf(t *testing.T, line, pool string) int {
 
 func TestProgressLineBucketMode(t *testing.T) {
 	s := NewStats()
+	// Two of each, so that the average and the maximum differ.
 	s.AddListCall(1_000_000)
+	s.AddListCall(3_000_000)
 	s.AddGetCall(2_000_000)
+	s.AddGetCall(6_000_000)
 	s.IncrListedObject()
 	s.IncrListedObject()
 	s.IncrListedMp()
@@ -101,13 +104,16 @@ func TestProgressLineBucketMode(t *testing.T) {
 			"[progress] list_all=3 ", "list_obj=2 ", "list_mp=1 ",
 			"ok_obj=0 ", "corrupt_obj=0 ", "ok_mp=0 ", "corrupt_mp=1 ",
 			"list_failed=0 ", "list_parse_failed=0 ", "check_failed=0 ", "mp_check_failed=1 ",
-			// Latency is in-period only, for LIST and GET alike: no whole-run
-			// average is on the line.
-			"list_calls=1 ", "latency_avg_ms=1.00 ", "latency_max_ms=1.00 ",
-			"get_calls=1 ", "get_latency_avg_ms=2.00 ", "get_latency_max_ms=2.00 ",
+			// Latency is in-period only, for LIST and GET alike, and named
+			// after the kind of request: list_avg_ms/list_max_ms,
+			// get_avg_ms/get_max_ms.
+			"list_calls=2 ", "list_avg_ms=2.00 ", "list_max_ms=3.00 ",
+			"get_calls=2 ", "get_avg_ms=4.00 ", "get_max_ms=6.00 ",
 			"(rate=98765/s) ", "check_active=0/16 ", "list_active=0/8",
 		},
-		[]string{"q=", "(checked=", "(listed=", "worker=", "-id=", "inflight:", "list_avg_ms=", "get_avg_ms="},
+		// The names without a list_/get_ prefix are gone (each also covers
+		// its get_latency_* form, which contains it).
+		[]string{"q=", "(checked=", "(listed=", "worker=", "-id=", "inflight:", "latency_avg_ms=", "latency_max_ms="},
 	)
 	if strings.Count(out, "\n") != 1 {
 		t.Errorf("want exactly one line, got:\n%s", out)
@@ -119,6 +125,9 @@ func TestProgressLineCheckFileMode(t *testing.T) {
 	s.IncrReadLine()
 	s.IncrReadLine()
 	s.IncrOkMp()
+	// Two GETs, so that the average and the maximum differ.
+	s.AddGetCall(1_000_000)
+	s.AddGetCall(3_000_000)
 	var buf bytes.Buffer
 	pp := NewProgressPrinter(&buf, ModeCheckFile)
 	pp.Print(s.Snapshot(), 50, newWorkerPool("check", 4))
@@ -126,7 +135,9 @@ func TestProgressLineCheckFileMode(t *testing.T) {
 	requireFields(t, out,
 		[]string{
 			"[progress] read=2 ", "ok_obj=0 ", "corrupt_obj=0 ", "ok_mp=1 ", "corrupt_mp=0 ",
-			"check_failed=0 ", "mp_check_failed=0 ", "get_calls=0 ",
+			"check_failed=0 ", "mp_check_failed=0 ",
+			// The latency of the current period, as on the scan modes' line.
+			"get_calls=2 get_avg_ms=2.00 get_max_ms=3.00 ",
 			"(rate=50/s) ", "check_active=0/4",
 		},
 		[]string{"list_all=", "list_calls=", "list_active=", "q=", "(checked=", "inflight:"},
