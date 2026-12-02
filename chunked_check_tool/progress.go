@@ -131,6 +131,10 @@ func (p *ProgressPrinter) SetQueueSnapshotProvider(fn func() QueueSnapshot) {
 // printer's inflight threshold is named on a second line. The output is one Write,
 // so nothing else writing to w can land in the middle of it.
 //
+// The line opens with the time it is printed (`2026/12/02 14:29:12
+// [progress] …`), in the form the log package gives the other lines of
+// run.log; the inflight line after it belongs to the same moment.
+//
 // The field set is mode-specific: the bucket modes print the list/check
 // metrics, -check-file prints input consumption plus the check outcomes,
 // -backup-file input consumption plus the relay outcomes. A nil pool is one
@@ -144,6 +148,11 @@ func (p *ProgressPrinter) SetQueueSnapshotProvider(fn func() QueueSnapshot) {
 // behaves now.
 func (p *ProgressPrinter) Print(snap StatsSnapshot, rate float64, pools ...*workerPool) {
 	var b strings.Builder
+	// progressTimeFormat is the log package's default date and time, so
+	// that a progress line reads like its neighbours in run.log.
+	const progressTimeFormat = "2006/01/02 15:04:05"
+	b.WriteString(time.Now().Format(progressTimeFormat))
+	b.WriteByte(' ')
 	switch p.mode {
 	case ModeCheckFile:
 		fmt.Fprintf(&b,

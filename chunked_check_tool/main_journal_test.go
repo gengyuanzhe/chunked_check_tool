@@ -405,7 +405,8 @@ func TestRunScanProgressLineNamesACheckerHeldOnARequest(t *testing.T) {
 		t.Fatalf("no line named the held checker:\n%s", gate.String())
 	}
 	lines := strings.Split(gate.HeldLine(), "\n")
-	if len(lines) != 2 || !strings.HasPrefix(lines[0], "[progress] ") {
+	// The progress line opens with the time it was printed.
+	if len(lines) != 2 || !strings.Contains(lines[0], " [progress] ") {
 		t.Fatalf("want a progress line with the inflight line right after it, got %q", gate.HeldLine())
 	}
 	if !regexp.MustCompile(`^  inflight: check-0 \(\d+s\)$`).MatchString(lines[1]) {

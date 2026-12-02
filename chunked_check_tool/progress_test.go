@@ -83,6 +83,30 @@ func activeOf(t *testing.T, line, pool string) int {
 	return n
 }
 
+// TestProgressLineStartsWithTheTime — a progress line opens with the time
+// it was printed, in the form the log package gives the other lines of
+// run.log (2026/12/02 14:29:12), so that a line can be matched to a moment.
+func TestProgressLineStartsWithTheTime(t *testing.T) {
+	var buf bytes.Buffer
+	pp := NewProgressPrinter(&buf, ModeListCheck)
+	before := time.Now()
+	pp.Print(NewStats().Snapshot(), 0)
+	after := time.Now()
+	fields := strings.Fields(buf.String())
+	if len(fields) < 3 || fields[2] != "[progress]" {
+		t.Fatalf("line does not open with a date, a time and [progress]: %q", buf.String())
+	}
+	stamp, err := time.ParseInLocation("2006/01/02 15:04:05", fields[0]+" "+fields[1], time.Local)
+	if err != nil {
+		t.Fatalf("time on the line is not in the log package's form: %q", fields[0]+" "+fields[1])
+	}
+	// The stamp has no fractions of a second, so it can be up to just under
+	// a second before the print; it is not from any other moment.
+	if stamp.Before(before.Add(-time.Second)) || stamp.After(after) {
+		t.Errorf("time on the line = %s, want between %s and %s", stamp.Format(time.RFC3339Nano), before.Format(time.RFC3339Nano), after.Format(time.RFC3339Nano))
+	}
+}
+
 func TestProgressLineBucketMode(t *testing.T) {
 	s := NewStats()
 	// Two of each, so that the average and the maximum differ.

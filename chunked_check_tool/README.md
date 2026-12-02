@@ -116,11 +116,12 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 ### 进度行
 
-运行期间，一个独立的定时器每隔 `progress_interval_sec`（默认 10 秒）往 stdout（和 run.log）打一行进度。打多勤只由这个间隔决定，与 worker 数量、处理速度无关：
+运行期间，一个独立的定时器每隔 `progress_interval_sec`（默认 10 秒）往 stdout（和 run.log）打一行进度。打多勤只由这个间隔决定，与 worker 数量、处理速度无关。每行以打印它的时刻开头（本地时间，精确到秒），写法和 run.log 里其他日志行相同：
 
-    [progress] list_all=123456789 list_obj=123000000 list_mp=456789 ok_obj=122900000 corrupt_obj=1200 ok_mp=450000 corrupt_mp=300 list_failed=0 list_parse_failed=0 check_failed=0 mp_check_failed=0 list_calls=123457 list_avg_ms=8.00 list_max_ms=45.00 get_calls=12291200 get_avg_ms=3.20 get_max_ms=11.00 (rate=98765/s) check_active=14/16 list_active=8/8 q=pfx:42 obj:128
+    2026/12/02 14:29:12 [progress] list_all=123456789 list_obj=123000000 list_mp=456789 ok_obj=122900000 corrupt_obj=1200 ok_mp=450000 corrupt_mp=300 list_failed=0 list_parse_failed=0 check_failed=0 mp_check_failed=0 list_calls=123457 list_avg_ms=8.00 list_max_ms=45.00 get_calls=12291200 get_avg_ms=3.20 get_max_ms=11.00 (rate=98765/s) check_active=14/16 list_active=8/8 q=pfx:42 obj:128
       inflight: check-3 (28s) list-7 (12s)
 
+- 行首的 `2026/12/02 14:29:12` 是打印这一行的时间（本地时间，精确到秒）。`inflight:` 行紧跟在它的进度行下面，属于同一时刻，不另带时间
 - 前面的统计字段（耗时字段除外，见下一条）是该模式各项的**累计**总数；`-check-file` / `-backup-file` 模式换成 `read=` 和各自的结果计数
 - `list_avg_ms`/`list_max_ms`（LIST 请求）和 `get_avg_ms`/`get_max_ms`（GET 请求）不是累计值：它们是当前周期内（`latency_window_sec`，默认 60 秒）已返回请求的平均耗时和最长耗时，单位毫秒，每过一个周期清零重算。周期内还没有请求返回时是 `0.00`。从运行开始累计的平均耗时和总耗时不记录，所有模式结束时的汇总里也只有请求次数（`list_calls`、`get_calls`），没有耗时。2026-12-02 之前 `list_avg_ms`、`get_avg_ms` 是从运行开始累计的平均值，LIST 的周期内耗时叫 `latency_avg_ms`/`latency_max_ms`；现在含义和名字都改了
 - `(rate=N/s)`：上一行到这一行之间每秒处理了多少（桶模式数列举到的对象，文件输入模式数读入的行）
