@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,10 @@ type Lister struct {
 	// journal tracks scan progress for kill -9 resume (S3 listing only;
 	// nil = off, every bookkeeping call is guarded by a nil check).
 	journal *JournalTracker
+	// nodes is the shared per-node slow-worker table each list worker's
+	// slow mode records into; nil = record nothing (no SetNodeStatus call,
+	// see slowMode).
+	nodes *nodeStatus
 	// listedPages holds the pages the killed run had listed without finishing
 	// their objects, keyed by prefix, start marker and end marker
 	// (-resume-journal only; nil otherwise — a lookup in a nil map finds
@@ -46,6 +51,14 @@ func NewLister(queue *Queue, out *Output, stats *Stats, cfg *Config) *Lister {
 // to keep the dozens of existing test constructions untouched.
 func (l *Lister) SetJournal(j *JournalTracker) {
 	l.journal = j
+}
+
+// SetNodeStatus wires the shared per-node slow-worker table the workers'
+// slow modes record into. Setter (not a constructor param) to keep the
+// dozens of existing test constructions untouched; call it before the
+// list workers start.
+func (l *Lister) SetNodeStatus(nodes *nodeStatus) {
+	l.nodes = nodes
 }
 
 // journalPageID tells pages apart: the prefix a page belongs to, the marker
@@ -96,13 +109,22 @@ func (l *Lister) SeedWithMarker(prefix, marker string) {
 // popped prefix is handed to the journal before the queue lock is released
 // (see onStart).
 //
+// The worker owns a slow mode: a run of failed LISTs makes it wait the
+// interval before each next prefix instead of hammering its node at full
+// speed (see slowMode; a Config without a failure threshold gets none, so
+// tests that build one directly keep their behaviour).
+//
 // act, when not nil, is the progress line's activity table: worker workerIdx
 // is marked busy from the moment it takes a directory until that directory
 // is done, which tells a lister holding work apart from one waiting on the
 // queue.
 func (l *Lister) Run(wg *sync.WaitGroup, objCh chan<- VerifyTask, workerIdx int, s3 S3API, act *workerPool) {
 	defer wg.Done()
+	slow := newSlowMode(l.cfg, l.nodes, workerIdx, fmt.Sprintf("list-%d", workerIdx))
 	for {
+		// The wait comes before the pop: it paces the worker between
+		// prefixes instead of holding one it has already taken.
+		slow.wait()
 		item, ok := l.queue.Pop(l.onStart)
 		if !ok {
 			return
@@ -111,9 +133,14 @@ func (l *Lister) Run(wg *sync.WaitGroup, objCh chan<- VerifyTask, workerIdx int,
 		if act != nil {
 			act.begin(workerIdx)
 		}
-		l.processPrefix(prefix, initialMarker, objCh, s3)
+		err := l.processPrefix(prefix, initialMarker, objCh, s3)
 		if act != nil {
 			act.end(workerIdx)
+		}
+		if err != nil {
+			slow.failed(err)
+		} else {
+			slow.succeeded()
 		}
 		// Every prefix that is popped accounts for one Add(-1). Seed and the
 		// Mode-2 sub-prefix enqueue path do the matching Add(+1).
@@ -172,13 +199,18 @@ func (l *Lister) recordListFailure(prefix, marker string, err error) {
 // the page that did NOT complete — the `next` of the last successful page
 // (empty when the first page failed) — so a -resume-list round skips the
 // pages that already succeeded.
-func (l *Lister) processPrefix(prefix, initialMarker string, objCh chan<- VerifyTask, s3 S3API) {
+//
+// The returned error is the one that counts toward the worker's slow mode:
+// the LIST error of the page that did not complete, filtered by slowModeErr
+// (a 404 is a missing object, not a failing node, and settles as nil).
+// Every other ending — a prefix listed to its last page — returns nil.
+func (l *Lister) processPrefix(prefix, initialMarker string, objCh chan<- VerifyTask, s3 S3API) error {
 	marker := initialMarker
 	for {
 		objs, prefixes, next, err := s3.ListPage(context.Background(), prefix, marker, true, int(l.cfg.MaxKeys))
 		if err != nil {
 			l.recordListFailure(prefix, marker, err)
-			return
+			return slowModeErr(err)
 		}
 		checkShortResponse(l.out, prefix, marker, len(objs)+len(prefixes), next != "", l.cfg.MaxKeys)
 		// The killed run listed this page — this prefix, requested from this
@@ -272,7 +304,7 @@ func (l *Lister) processPrefix(prefix, initialMarker string, objCh chan<- Verify
 			if l.journal != nil {
 				l.journal.MarkPaginationDone(prefix)
 			}
-			return
+			return nil
 		}
 		marker = next
 	}

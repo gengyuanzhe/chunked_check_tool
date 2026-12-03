@@ -305,6 +305,25 @@ func (r *headRecorder) HeadObject(ctx context.Context, key string) (string, int6
 
 var _ S3API = (*headRecorder)(nil)
 
+// listPageRecorder is the S3API double of the list-worker tests: a FakeS3
+// whose ListPage goes through the callLog — every call is recorded, and
+// answered with the scripted error or, once the script has run out, with
+// the FakeS3's own answer. The tests give the FakeS3 no objects, so a
+// scripted nil is an empty page: the prefix is done in one request.
+type listPageRecorder struct {
+	*FakeS3
+	log *callLog
+}
+
+func (r *listPageRecorder) ListPage(ctx context.Context, prefix, marker string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
+	if err := r.log.arrive(); err != nil {
+		return nil, nil, "", err
+	}
+	return r.FakeS3.ListPage(ctx, prefix, marker, delim, maxKeys)
+}
+
+var _ S3API = (*listPageRecorder)(nil)
+
 // gapsBetween labels the gap between each pair of neighbouring request
 // times: "short" when it is under interval, "wait" when it is at least
 // interval — the wait a worker in slow mode added between two requests.
@@ -376,6 +395,39 @@ func runBackupWorkerOver(t *testing.T, f *FakeS3, errs []error, slow *slowMode, 
 		t.Fatalf("close output: %v", err)
 	}
 	return reqs, s
+}
+
+// runOneListWorker seeds the given number of prefixes and lists them with a
+// single worker — the goroutine run() starts, stood up on a Queue, an
+// Output, a Stats and a Lister of the test's own — then waits for it to
+// finish and drains the object channel. cfg must carry OutputDir (a temp
+// dir). It returns the Lister: the tests close its Output when they want
+// the result files on disk and read them out of its output directory.
+func runOneListWorker(t *testing.T, cfg *Config, s3 S3API, prefixes int) *Lister {
+	t.Helper()
+	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
+	if err != nil {
+		t.Fatalf("NewOutput: %v", err)
+	}
+	l := NewLister(NewQueue(), out, NewStats(), cfg)
+	for i := 0; i < prefixes; i++ {
+		l.Seed(fmt.Sprintf("pfx-%02d/", i))
+	}
+	objCh := make(chan VerifyTask, 16)
+	var drain sync.WaitGroup
+	drain.Add(1)
+	go func() {
+		defer drain.Done()
+		for range objCh {
+		}
+	}()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go l.Run(&wg, objCh, 0, s3, nil)
+	wg.Wait()
+	close(objCh)
+	drain.Wait()
+	return l
 }
 
 // regularTasks builds n one-byte regular objects to feed a check worker.
@@ -660,5 +712,62 @@ func TestRunBackupWorkerOneSuccessEndsTheSlowMode(t *testing.T) {
 	}
 	if got := s.Snapshot().BackupOk; got != 2 {
 		t.Errorf("backup_ok = %d, want 2 (the two objects after the script runs out)", got)
+	}
+}
+
+// TestListerRunSlowsDownAfterFailedListingsInARow — six prefixes whose LIST
+// fails with a 503 until the script runs out: the first two gaps between
+// requests stay short, and from the third failure in a row on (threshold 3)
+// each next LIST waits a full interval first. The last two prefixes list an
+// empty page, whose success ends the slow mode.
+func TestListerRunSlowsDownAfterFailedListingsInARow(t *testing.T) {
+	cfg := &Config{
+		OutputDir:           t.TempDir(),
+		Endpoints:           []string{"10.0.0.5:9000"},
+		FailureThreshold:    3,
+		SlowModeIntervalSec: 0.1,
+	}
+	reqs := &callLog{errs: err503s(4)}
+	l := runOneListWorker(t, cfg, &listPageRecorder{FakeS3: &FakeS3{}, log: reqs}, 6)
+	defer l.out.Close()
+	if got := gapsBetween(reqs.recorded(), 100*time.Millisecond); !slices.Equal(got, []string{"short", "short", "wait", "wait", "short"}) {
+		t.Errorf("gaps between requests = %v, want [short short wait wait short]", got)
+	}
+	if n := len(reqs.recorded()); n != 6 {
+		t.Errorf("requests = %d, want 6 (one per prefix)", n)
+	}
+	if got := l.stats.Snapshot().ListFailed; got != 4 {
+		t.Errorf("list_failed = %d, want 4 (the scripted failures)", got)
+	}
+}
+
+// TestListerRunA404RestartsTheFailureStreak — a 404 (a missing object's
+// page) does not count as a failure, so it also breaks the streak: 503,
+// 503, 404, 503, 503 never reaches three failures in a row and no gap
+// waits. Every failed page — the 404 included — is still written to
+// list_failed.txt like any other.
+func TestListerRunA404RestartsTheFailureStreak(t *testing.T) {
+	cfg := &Config{
+		OutputDir:           t.TempDir(),
+		Endpoints:           []string{"10.0.0.5:9000"},
+		FailureThreshold:    3,
+		SlowModeIntervalSec: 0.1,
+	}
+	errs := append(err503s(2), fakeS3Err(404, "NoSuchKey", "", ""))
+	errs = append(errs, err503s(2)...)
+	reqs := &callLog{errs: errs}
+	l := runOneListWorker(t, cfg, &listPageRecorder{FakeS3: &FakeS3{}, log: reqs}, 5)
+	if got := gapsBetween(reqs.recorded(), 100*time.Millisecond); !slices.Equal(got, []string{"short", "short", "short", "short"}) {
+		t.Errorf("gaps between requests = %v, want four short gaps (no wait: the 404 breaks the streak)", got)
+	}
+	if err := l.out.Close(); err != nil {
+		t.Fatalf("close output: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(l.cfg.OutputDir, "list_failed.txt"))
+	if err != nil {
+		t.Fatalf("read list_failed.txt: %v", err)
+	}
+	if n := strings.Count(string(data), "\n"); n != 5 {
+		t.Errorf("list_failed.txt holds %d lines, want 5 (every failed page, the 404 included); content:\n%s", n, data)
 	}
 }
