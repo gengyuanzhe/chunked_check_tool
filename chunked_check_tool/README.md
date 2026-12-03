@@ -215,9 +215,11 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 规则：
 
-- **checkpoint 之前的行不再处理。** 备份失败的行还在上一轮目录的 `backup_failed.txt` 里，照旧用 `-backup-file <目录>/backup_failed.txt` 重试；mismatch 的行照旧喂给 `-check-file`。
+- **checkpoint 之前的行不再处理。** 备份失败的行留在被杀的那一轮目录的 `backup_failed.txt` 里，续跑不会重试它们：每个被杀轮次的目录都要各自用 `-backup-file <目录>/backup_failed.txt` 重试一次。mismatch 的行照旧喂给 `-check-file`。
 - **checkpoint 之后已经处理过的行会再做一遍。** 成功的行再备份一次，结果不变；失败的行重试一次；mismatch 的行在本轮目录里再记一次。重复的量最多是一个间隔（`backup_checkpoint_interval_sec`，默认 60 秒）里处理的行。
 - **上一轮目录里没有 `backup_list.txt`**（目录传错了，或那一轮在复制完清单之前就被杀了）：报错退出，不处理任何对象。这时用原始清单重新运行 `-backup-file`。
+- **`backup_checkpoint.txt` 的内容不是行号**（例如整机断电之后它成了空文件）：报错退出。删掉这个文件再续跑，会从清单的第 1 行重做，不会漏。
+- **续跑之前确认上一轮的进程已经退出。** `output_dir_timestamp: false` 时，上一轮如果其实还在运行，它会在续跑这一轮换掉清单之后继续写自己的 checkpoint；之后再续跑就会跳过新清单里没处理过的行。
 - `output_dir_timestamp: false` 时各轮共用一个结果目录，同样可以续跑。
 
 ### kill -9 后的续跑（`-check-file`）
@@ -320,7 +322,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 
 S3 扫描的汇总最后一行是 `journal_snapshot_failed: N`，即这一轮写快照失败的次数。不是 0 时到 `run.log` 里找 `journal: snapshot` 的错误行：这一轮的 `journal.txt` 可能是旧的，也可能根本不存在。
 
-**跨轮合并**：`output_dir_timestamp` 默认 true，每轮（含每轮补跑）独立目录；逻辑结果 = 跨目录并集，收敛判据 = 最新一轮失败文件为空。最终备份输入：
+**跨轮合并**：`output_dir_timestamp` 默认 true，每轮（含每轮补跑）独立目录；逻辑结果 = 跨目录并集，收敛判据 = 最新一轮失败文件为空。备份续跑是例外：续跑不重试 checkpoint 之前的失败行，每个被杀轮次目录里的 `backup_failed.txt` 都要各自重试（见「备份被中断后的续跑」）。最终备份输入：
 
 ```bash
 cat out_*/corrupted_objects.txt out_*/corrupted_mp.txt | sort -u > backup_input.txt
