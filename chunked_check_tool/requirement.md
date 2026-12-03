@@ -90,11 +90,11 @@ inflight_threshold_sec: 10  # 一个请求发出多少秒还没返回就点名�
 
 ### 其他：
 
-1. **节点轮询与故障隔离**：启动时各 worker 轮询绑定一个 endpoint（`endpoints[i % N]`），一旦确定，worker 发送请求的节点保持固定。若某个节点故障（连接拒绝、超时、5xx），则打印告警，把这个节点先忽略，worker 重新分配到下一个存活节点，重建 client，**重试一次**；再失败记 `list_failed`/`check_failed`，不阻塞流程。普通 S3 业务错误（404/403）不触发重绑。故障集合全局共享，所有 worker 避开故障节点。
+1. **worker 绑定节点与慢速模式**：启动时各 worker 轮询绑定一个 endpoint（`endpoints[i % N]`），一旦确定，worker 发送请求的节点保持固定。请求失败**不重试**，照常记 `list_failed`/`check_failed`/`backup_failed`，不阻塞流程（普通 S3 业务错误 404 一样记失败文件）。同一个 worker 连续失败 `failure_threshold` 次（404 不算）进入**慢速模式**：每做下一项之前先等 `slow_mode_interval_sec` 秒，成功一次恢复正常速度。节点的隔离状态显示在进度行上（`nodes_ok=<正常数>/<总数>`，不写地址）；节点被隔离、恢复时 run.log 各记一行，带节点地址。
 2. **统计 list 的时延和程序运行的总时延**（见上方统计字段）。
 3. **列举/校验失败分流**：列举失败和校验失败**分别**写入 `list_failed.txt` 和 `check_failed.txt`，支持后续另行处理。checker goroutine 绝不因错误退出（否则 `objCh` 无人消费、list worker 永久阻塞）。
 4. **进度打印**：stdout 每 `progress_interval_sec` 秒打印一行进度（默认 10 秒），由一个独立的定时器打，与 worker 数量、处理速度无关——打多勤只由这个间隔决定。行里带上一个间隔以来的速率（`rate=N/s`）、每类 worker 的活跃数（`check_active=忙/总` 这样，「忙」= 手上有活，其余在等任务）和两处排队的长度（`q=pfx:N obj:N`：等列举的目录数、等检查的对象数；结果文件自己的写盘缓冲不报）；有 worker 的一个请求发出超过 `inflight_threshold_sec`（默认 10 秒）还没返回时，紧跟一行 `inflight:` 点名。**以性能优先**：worker 在热路径上只做两次 atomic store（取到活时、做完时），没有锁、没有分配。（2026-12-02 之前是每个 worker 每处理 `progress_interval` 个对象打一行，输出量随并发和速度线性增长。）
 5. **S3 客户端**：用 `github.com/aws/aws-sdk-go-v2`（AWS SDK v2，path-style 寻址）。不用 minio-go：它在客户端按 3–63 字符的规则拒绝私有存储接受的短桶名。配置文件里指定 `scheme`（http/https，https 时 `InsecureSkipVerify=true` 忽略证书）。
 6. **性能优先但保持可读性**：关注长连接复用（aws SDK 的 `http.Transport` 自带连接池，不要自建）、文件写入性能（`bufio.Writer` 包裹）、合理的 channel 容量、避免每对象分配。但**不要为了性能把代码变得过于复杂**——如果要写一段很复杂难读的代码（如手写内存池、unsafe、复杂 lock-free 结构），**需要提前向我请求确认**，不要直接写。可读性 > 微优化。
-7. **启动配置打印 + run.log**：进程启动后把所有配置项（ak/sk 屏蔽为 `***`）和 CLI 参数（bucket/prefix）打印到 stdout；同时 stdout 与 stderr 都 tee 到 `<output_dir>/run.log`（append 模式，支持断点续跑）。进度行、节点故障告警、最终 summary 都进 run.log，方便事后排查。
+7. **启动配置打印 + run.log**：进程启动后把所有配置项（ak/sk 屏蔽为 `***`）和 CLI 参数（bucket/prefix）打印到 stdout；同时 stdout 与 stderr 都 tee 到 `<output_dir>/run.log`（append 模式，支持断点续跑）。进度行、节点隔离和恢复的记录、最终 summary 都进 run.log，方便事后排查。
 8. **结果文件行格式**：所有结果/处理文件统一用 `\x1f`（ASCII Unit Separator）作字段分隔，server 字段（key/prefix/marker/ETag）按 S3 `encoding-type=url` 的编码规则转义（字母、数字和 `- _ . / *` 原样，空格 `+`，其余 `%XX`；与 wire 上的名字、`aws s3api list-objects --encoding-type url` 打印的名字逐字节相同）。per-owner 结果文件（`corrupted_objects.txt`/`mp.txt`/`corrupted_mp.txt`/`ok_mp.txt`/`ok_objects.txt`）每行 `bucket\x1f<escaped-key>\x1f<escaped-etag>`（第三个字段是对象的 ETag：普通对象 `<md5>`，多段对象 `<md5>-<partcnt>`）（bucket 来自 CLI 不转义）；处理文件（`list_failed`/`check_failed`/`mp_check_failed` 的 .txt）同样用 `\x1f` 分隔，只存 key/prefix/ETag；.log 已含 `bucket` 字段。`corrupted_mp.txt` 在 mode=1/文件输入模式带真实 offsets（`bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1f...`）。

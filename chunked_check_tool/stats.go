@@ -127,9 +127,9 @@ func (s *Stats) AddListCall(latency time.Duration) {
 }
 
 // AddGetCall records one RangeGet invocation's latency. Called once per
-// public RangeGet call (covering both the initial attempt and any node-
-// fault retry), so getCalls == successful RangeGets + RangeGets that
-// eventually failed.
+// public RangeGet call (a failed request is returned as it came — there
+// is no retry), so getCalls counts every RangeGet issued, successful or
+// failed.
 func (s *Stats) AddGetCall(latency time.Duration) {
 	s.getCalls.Add(1)
 	s.getLatency.Record(latency)

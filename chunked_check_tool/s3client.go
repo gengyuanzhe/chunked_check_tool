@@ -776,8 +776,8 @@ func (c *S3Client) CreateMultipart(ctx context.Context, bucket, key string) (str
 }
 
 // UploadPart streams one part (partNum is 1-based) of a multipart upload
-// and returns the part's ETag. The reader is NOT replayable: a mid-stream
-// node fault surfaces as an error and the caller aborts the upload.
+// and returns the part's ETag. The reader is NOT replayable: a request
+// that fails is returned as it came and the caller aborts the upload.
 func (c *S3Client) UploadPart(ctx context.Context, bucket, key, uploadID string, partNum int, r io.Reader, size int64) (string, error) {
 	out, err := c.api.UploadPart(ctx, &s3.UploadPartInput{
 		Bucket:        aws.String(bucket),

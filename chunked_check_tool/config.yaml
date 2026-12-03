@@ -4,7 +4,8 @@
 #   ./chunked_check_tool -c config.yaml -bkt <bucket> -check-file <path>   # 重查失败对象（check_failed/mp_check_failed/mismatch）
 #   ./chunked_check_tool -c config.yaml -bkt <bucket> -backup-file <path>  # 损坏对象备份（不校验直接中转；需配 backup_bucket）
 
-# S3 节点 ip:port 列表，至少 1 个；多个节点会做故障轮询隔离
+# S3 节点 ip:port 列表，至少 1 个；worker 按序号轮流绑定这些节点，整轮不换
+# （连续失败的 worker 进入慢速模式，见 failure_threshold）
 endpoints:
   - 10.0.0.1:9000
   - 10.0.0.2:9000
@@ -52,22 +53,17 @@ multipart_check_mode: 0
 # 主扫描里 multipart_check_mode != 0 时生效；-check-file 模式恒记录，不受此项控制
 is_multipart_success_log: false
 
-# 节点隔离阈值：进程级累积的节点故障数（连接错误、超时、5xx；4xx 业务错误
-# 不计）达到该值才把节点隔离出轮询池。故障计数跨所有 worker 共享、无时间
-# 衰减。默认 3（单个瞬时抖动不再烧掉健康节点）；设 1 恢复旧的
-# "首次故障即隔离" 行为。无论是否达到阈值，故障后的重试都换到其他节点
-# （仅剩单节点时才在原节点重试），真死节点不会造成工作项丢失。
-node_isolate_threshold: 3
+# 同一个 worker 连续失败多少次后进入慢速模式：之后每做一个对象（或一个目录）之前先等
+# slow_mode_interval_sec 秒，成功一次就恢复正常速度。404 不算失败（对象已经不在了）。
+# 不配或 0 用默认 3，负值报错。
+failure_threshold: 3
 
-# 隔离节点恢复探测间隔（秒）。后台每轮对被隔离节点做一次 HEAD bucket 探测，
-# 连续 2 次健康应答（任何正常 S3 响应；5xx/传输错误不算）即恢复进轮询池，
-# 同时清零该节点的故障计数。适合小时级长跑批：运维中途重启某节点进程后，
-# 工具能自动用回恢复的容量。设 0 禁用恢复（隔离在进程生命周期内永久）。
-node_recover_probe_interval: 60
+# 慢速模式下每做一项之前等多少秒。不配或 0 用默认 60，负值报错。
+slow_mode_interval_sec: 60
 
 # 等服务端响应头超时（秒）。LIST、HEAD、GET 共用的唯一超时，代码里没有别的：
 # 节点收下请求后不应答，过了这么久这次尝试就放弃。SDK 对同一次请求会自己先试 3 次，
-# 所以一次请求要到约 3 倍这个时间之后才换节点重试。不配默认 30；写 0 表示不限时；负值启动报错。
+# 所以一次请求要到约 3 倍这个时间之后才报错（报错原样返回，不换节点重试）。不配默认 30；写 0 表示不限时；负值启动报错。
 response_header_timeout: 30
 
 # 进度行间隔（秒）。独立的定时器每隔这么久打一行进度，与 worker 数量、处理速度无关。
