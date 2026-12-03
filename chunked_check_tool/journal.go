@@ -597,7 +597,7 @@ type JournalRunner struct {
 // the scan goes on rather than at the first tick. It then runs the loop: a
 // snapshot every interval, and a last one when Stop is called.
 //
-// Call it after seeding. A -resume-journal run reads its seeds from the
+// Call it after seeding. A -resume-list run reads its seeds from the
 // killed run's journal file, which is this run's journal path whenever both
 // runs share an output dir; the loop's first snapshot must not overwrite
 // that file while it is still being read.

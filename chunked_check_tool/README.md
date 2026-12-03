@@ -44,7 +44,7 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_arm64 .
 | `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 之后先比 ETag + 中转 + ETag 终验，**不探测损坏**；需配置 `backup_bucket`（见 `## backup-file 模式`） |
 | `-resume-backup` | 否 | 续跑被中断的备份：上一轮 `-backup-file` 或 `-resume-backup` 运行的结果目录。工具从那一轮 checkpoint 之后的那一行接着备份；与其他文件 flag 互斥。需配置 `backup_bucket` 和 `backup_output_dir`（见「备份被中断后的续跑」） |
 | `-list-file` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1f<marker>`（第一页失败时为单字段 `prefix`），工具按 `(prefix, marker)` 重新 seed 进 BFS 队列，从失败那一页的 marker 续页，避免重复枚举已成功的前几页 |
-| `-resume-journal` | 否 | 被 kill -9 的那一轮留下的 `check_checkpoint.txt` 的路径；与其他文件 flag 互斥，`-prefix` 必须为空（journal 就是扫描范围）。工具把那一轮没做完的目录重新放进队列：在途的从游标续列，其余的从头列。见下文「停止与断点续传」 |
+| `-resume-list` | 否 | 被 kill -9 的那一轮留下的 `check_checkpoint.txt` 的路径；与其他文件 flag 互斥，`-prefix` 必须为空（journal 就是扫描范围）。工具把那一轮没做完的目录重新放进队列：在途的从游标续列，其余的从头列。见下文「停止与断点续传」 |
 
 > **行分隔符**：工具内所有 `bkt|key|partcnt|off...` 形式的行格式都改用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。Server 字段（key/prefix/marker/ETag）写入文件时按 S3 `encoding-type=url` 的编码规则转义（`escapeServerField`：字母、数字和 `- _ . / *` 原样，空格 `+`，其余 `%XX`），读取侧 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。owner 非空时为 `[a-z0-9]+`，不编不解。
 
@@ -187,7 +187,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 约束与说明：
 
-- 五个文件 flag（`-check-file`/`-backup-file`/`-resume-backup`/`-list-file`/`-resume-journal`）互斥；配置必须含非空 `backup_bucket` 与 `backup_output_dir`
+- 五个文件 flag（`-check-file`/`-backup-file`/`-resume-backup`/`-list-file`/`-resume-list`）互斥；配置必须含非空 `backup_bucket` 与 `backup_output_dir`
 - 三个备份结果文件（`backup_ok.txt`/`backup_failed.txt`/`mismatch.txt`）均写入**原始输入行**（`bkt\x1fkey\x1f<etag>` 或 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset…`），与输入文件同构：`backup_failed.txt` 可直接作为 `-backup-file` 输入重试失败对象（行内自带 offsets）；`.log` 文件保持结构化（key + 错误详情）
 - HEAD/中转失败 → 原始输入行写入 `backup_failed.txt`，`backup_failed.log` 记录失败阶段（head/upload/etag）与错误；多段中转失败会 AbortMultipartUpload 清理未完成分片
 - 坏行（格式错误/bkt 不匹配）与文件模式一致：写入 `parse_failed.txt` 并跳过
@@ -316,7 +316,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 
 被杀之后按运行模式续跑：
 
-- S3 扫描：`-resume-journal <被杀那一轮的目录>/check_checkpoint.txt`，最多重做一个快照间隔的进度（默认 1 小时，见 `check_checkpoint_interval_sec`）。`check_checkpoint.txt` 是覆盖式快照，只有还没做完的目录，每次快照整体重写并 fsync（整机断电也能续跑）。续跑要用和被杀那一轮相同的 `max_keys`：不同的话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）
+- S3 扫描：`-resume-list <被杀那一轮的目录>/check_checkpoint.txt`，最多重做一个快照间隔的进度（默认 1 小时，见 `check_checkpoint_interval_sec`）。`check_checkpoint.txt` 是覆盖式快照，只有还没做完的目录，每次快照整体重写并 fsync（整机断电也能续跑）。续跑要用和被杀那一轮相同的 `max_keys`：不同的话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）
 - 备份（`-backup-file`、`-resume-backup`）：`-resume-backup <被杀那一轮的结果目录>`，从那一轮 checkpoint 之后的那一行接着备份，最多重做一个间隔（默认 60 秒，见 `backup_checkpoint_interval_sec`）里处理的行（见上文「备份被中断后的续跑」）
 - `-check-file`：重跑原输入文件，或用结果文件求差集只跑没有定论的对象（见上文「kill -9 后的续跑」）
 

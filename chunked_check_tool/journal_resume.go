@@ -7,11 +7,11 @@ import (
 )
 
 // journal_resume.go — the reading half of the journal: seeding a
-// -resume-journal run from the snapshot the killed run left behind. The
+// -resume-list run from the snapshot the killed run left behind. The
 // writing half (the progress table, the file format, the snapshot loop) is
 // journal.go.
 
-// seedFromJournal seeds a -resume-journal run from the snapshot in
+// seedFromJournal seeds a -resume-list run from the snapshot in
 // check_checkpoint.txt, one line at a time. A discovered row puts its directory in
 // the queue; a cursor row puts its directory in the queue with the marker
 // its listing resumes from; a listed row — a page's start and end marker —

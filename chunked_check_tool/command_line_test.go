@@ -13,38 +13,47 @@ import (
 	"testing"
 )
 
-// TestCommandLineNamesTheListRetryFlagListFile — the flags that retry a
-// stage's failed work are named after the stage: -list-file takes a prior
-// run's list_failed.txt, beside -check-file and -backup-file. The flag was
-// -resume-list until 2026-12-03. The old name must be refused, not ignored:
-// ignored, an old command line would start a full scan of the bucket where
-// the operator meant to list only the failed pages again.
-func TestCommandLineNamesTheListRetryFlagListFile(t *testing.T) {
+// TestCommandLineNamesTheRetryAndResumeFlags — the flags come in two shapes.
+// The ones that retry a stage's failed work are named after the file each
+// takes: -list-file, -check-file and -backup-file. The ones that go on from
+// a killed run's checkpoint are -resume-list, for a scan, and -resume-backup.
+// Until 2026-12-03 the list retry was called -resume-list and the scan's
+// resume -resume-journal. The old -resume-journal must be refused, not
+// ignored: ignored, an old command line would start a full scan where the
+// operator meant to go on from the checkpoint.
+func TestCommandLineNamesTheRetryAndResumeFlags(t *testing.T) {
 	work := t.TempDir()
 	// Nothing listens on 127.0.0.1:1, so the preflight refuses the endpoint
 	// and a run that gets its flags parsed ends there at once, with exit
 	// code 1.
 	cfgPath := filepath.Join(work, "cfg.yaml")
 	writeKillConfig(t, cfgPath, "127.0.0.1:1", filepath.Join(work, "out"), 1000)
-	listFile := filepath.Join(work, "list_failed.txt")
 
-	asListFile := startKillRound(t, work, "list-file", "-c", cfgPath, "-bkt", "bkt", "-list-file", listFile)
-	waitExit(t, asListFile)
-	if code := asListFile.state.ExitCode(); code != 1 {
-		t.Errorf("-list-file: exit code %d, want 1 (the run starts and stops at the preflight). Output:\n%s", code, asListFile.output())
-	}
-	for _, want := range []string{"\n    list_file: " + listFile + "\n", "run: preflight: endpoint "} {
-		if !strings.Contains(asListFile.output(), want) {
-			t.Errorf("-list-file: output missing %q\nfull:\n%s", want, asListFile.output())
+	for _, tc := range []struct{ flag, file, setting string }{
+		{"-list-file", "list_failed.txt", "list_file"},
+		{"-resume-list", "check_checkpoint.txt", "resume_list"},
+	} {
+		file := filepath.Join(work, tc.file)
+		r := startKillRound(t, work, tc.flag, "-c", cfgPath, "-bkt", "bkt", tc.flag, file)
+		waitExit(t, r)
+		out := r.output()
+		if code := r.state.ExitCode(); code != 1 {
+			t.Errorf("%s: exit code %d, want 1 (the run starts and stops at the preflight). Output:\n%s", tc.flag, code, out)
+		}
+		for _, want := range []string{"\n    " + tc.setting + ": " + file + "\n", "run: preflight: endpoint "} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: output missing %q\nfull:\n%s", tc.flag, want, out)
+			}
 		}
 	}
 
-	asResumeList := startKillRound(t, work, "resume-list", "-c", cfgPath, "-bkt", "bkt", "-resume-list", listFile)
-	waitExit(t, asResumeList)
-	if code := asResumeList.state.ExitCode(); code != 2 {
-		t.Errorf("-resume-list: exit code %d, want 2 (an unknown flag). Output:\n%s", code, asResumeList.output())
+	old := startKillRound(t, work, "resume-journal", "-c", cfgPath, "-bkt", "bkt",
+		"-resume-journal", filepath.Join(work, "check_checkpoint.txt"))
+	waitExit(t, old)
+	if code := old.state.ExitCode(); code != 2 {
+		t.Errorf("-resume-journal: exit code %d, want 2 (an unknown flag). Output:\n%s", code, old.output())
 	}
-	if out := asResumeList.output(); !strings.Contains(out, "flag provided but not defined: -resume-list") || strings.Contains(out, "=== config ===") {
-		t.Errorf("-resume-list: want the unknown-flag error and no config snapshot\nfull:\n%s", out)
+	if out := old.output(); !strings.Contains(out, "flag provided but not defined: -resume-journal") || strings.Contains(out, "=== config ===") {
+		t.Errorf("-resume-journal: want the unknown-flag error and no config snapshot\nfull:\n%s", out)
 	}
 }

@@ -38,7 +38,7 @@ type Lister struct {
 	nodes *nodeStatus
 	// listedPages holds the pages the killed run had listed without finishing
 	// their objects, keyed by prefix, start marker and end marker
-	// (-resume-journal only; nil otherwise — a lookup in a nil map finds
+	// (-resume-list only; nil otherwise — a lookup in a nil map finds
 	// nothing, so an ordinary scan pays nothing for it). See AddListedPage.
 	listedPages map[journalPageID]struct{}
 }
@@ -93,7 +93,7 @@ func (l *Lister) Seed(prefix string) {
 // successful page of a prior run). Two callers: -list-file, where
 // list_failed.txt carries (prefix, marker) pairs and re-listing from the
 // marker skips pages that previously succeeded; and the cursor rows of a
-// snapshot on -resume-journal (seedFromJournal), which name the first page
+// snapshot on -resume-list (seedFromJournal), which name the first page
 // of the directory that is not complete. The queue carries them as a
 // combined value "prefix\x00marker" — NUL is safe because S3 keys/prefixes
 // cannot contain NUL (S3 keys are arbitrary UTF-8 bytes but not NUL). Run

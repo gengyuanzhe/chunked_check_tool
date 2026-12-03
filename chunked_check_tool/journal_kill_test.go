@@ -29,7 +29,7 @@ import (
 // Every other journal test calls run() inside the test process. This one
 // starts the tool as a child process (the test binary itself, re-executed
 // with an environment marker; see TestJournalKillHelperProcess), SIGKILLs it
-// twice in the middle of a scan, resumes it twice with -resume-journal, and
+// twice in the middle of a scan, resumes it twice with -resume-list, and
 // checks what only a real kill can show. It keeps in the repository the run
 // AGENTS §7.5 records: what the kill leaves on disk is a whole snapshot that
 // says exactly what was not finished, a resume goes on from it without
@@ -427,7 +427,7 @@ func lastSnapshot(t *testing.T, runLog string) (queued, inFlight, bytes int) {
 	t.Helper()
 	for _, line := range strings.Split(readRunLog(t, runLog), "\n") {
 		// " journal: " with a space before it: the tool's own lines. The
-		// config dump's "resume_journal: (none)" is not one of them.
+		// config dump's "resume_list: (none)" is not one of them.
 		if !strings.Contains(line, " journal: ") {
 			continue
 		}
@@ -861,7 +861,7 @@ func TestJournalScanSurvivesKillAndResumesToEnd(t *testing.T) {
 	cfgPath := filepath.Join(work, "cfg.yaml")
 	writeKillConfig(t, cfgPath, f.host(), outDir, maxKeys)
 	fresh := []string{"-c", cfgPath, "-bkt", "bkt"}
-	resume := []string{"-c", cfgPath, "-bkt", "bkt", "-resume-journal", journalPath}
+	resume := []string{"-c", cfgPath, "-bkt", "bkt", "-resume-list", journalPath}
 
 	// 1. A fresh scan, killed once the root listing has got to 40 % of the
 	// bucket.

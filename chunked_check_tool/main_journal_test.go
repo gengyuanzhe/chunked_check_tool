@@ -490,6 +490,50 @@ func TestRunResumeJournalBadFileScansNothingAndKeepsTheFile(t *testing.T) {
 	}
 }
 
+// TestRunResumeListRefusesAListFailedFile — -resume-list was the name of the
+// list retry until 2026-12-03 and is the scan's resume since, so an old
+// command line hands a list_failed.txt to the resume. The resume reads its
+// file as a snapshot, and a list_failed.txt is not one: the run fails, lists
+// nothing and leaves the file alone. Taken as anything else, the old command
+// line would turn into a scan nobody asked for.
+func TestRunResumeListRefusesAListFailedFile(t *testing.T) {
+	f := newFakeListS3()
+	defer f.Close()
+	f.pages["|"] = pageXML(map[string]string{"top": "top body"})
+	f.pages["a/|"] = pageXML(map[string]string{"a/x": "x body"})
+	f.pages["b/|m"] = pageXML(map[string]string{"b/y": "y body"})
+	f.objs["top"], f.objs["a/x"], f.objs["b/y"] = "top body", "x body", "y body"
+	dir := t.TempDir()
+	// What a scan leaves in list_failed.txt: a prefix whose first page failed,
+	// and one whose page from marker m failed.
+	const rows = "a/\nb/\x1fm\n"
+	listFailed := filepath.Join(dir, "list_failed.txt")
+	if err := os.WriteFile(listFailed, []byte(rows), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	err := run(listingConfig(f, dir), "srcbucket", "", "", "", "", listFailed, &buf)
+	if err == nil {
+		t.Fatal("run returned nil for a list_failed.txt given as the scan's checkpoint file, want an error")
+	}
+	if !strings.Contains(err.Error(), fmt.Sprintf("journal %q line 1", listFailed)) {
+		t.Errorf("run error = %v, want the snapshot reader's error naming line 1", err)
+	}
+	f.mu.Lock()
+	lists := len(f.lists)
+	f.mu.Unlock()
+	if lists != 0 {
+		t.Errorf("the run made %d LIST requests (%v); want none", lists, f.lists)
+	}
+	if data, readErr := os.ReadFile(listFailed); readErr != nil || string(data) != rows {
+		t.Errorf("list_failed.txt = %q (err=%v), want it untouched", data, readErr)
+	}
+	// No snapshot was written over anything: this run did not start.
+	if _, err := os.Stat(filepath.Join(dir, "check_checkpoint.txt")); !os.IsNotExist(err) {
+		t.Errorf("the run wrote a check_checkpoint.txt (err=%v); a run that scanned nothing writes none", err)
+	}
+}
+
 // TestRunResumeJournalListsOnlyWhatTheSnapshotSays — directories named in
 // the snapshot are listed, the rest of the bucket is not, and a listed page's
 // sub-prefixes are not queued again by the re-listed page.

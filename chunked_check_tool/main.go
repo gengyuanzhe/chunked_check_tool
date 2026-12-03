@@ -24,7 +24,7 @@ func main() {
 	checkFile := flag.String("check-file", "", "check file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); re-checks the failure files of a prior run (check_failed.txt / mp_check_failed.txt / mismatch.txt); requires is_check=true")
 	backupFile := flag.String("backup-file", "", "backup list file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); heads each object, validates the type against the HEAD ETag, and relays it into backup_bucket without probing")
 	listFile := flag.String("list-file", "", "list file path: lines of prefix<US>marker (or prefix; US=\x1f, fields URL-escaped) from a prior run's list_failed.txt; re-enumerates from each failed page's cursor. Mutually exclusive with the other file flags")
-	resumeJournal := flag.String("resume-journal", "", "resume file path: check_checkpoint.txt from a prior run killed by kill -9; seeds every directory that run had not finished (in-flight ones from their cursor). Mutually exclusive with the other file flags; -prefix must be empty (the journal defines the scope)")
+	resumeList := flag.String("resume-list", "", "resume file path: check_checkpoint.txt from a prior run killed by kill -9; seeds every directory that run had not finished (in-flight ones from their cursor). Mutually exclusive with the other file flags; -prefix must be empty (the journal defines the scope)")
 	resumeBackup := flag.String("resume-backup", "", "resume a backup run: the result directory (backup_output_dir) of a -backup-file or -resume-backup run that was killed; backs up the rows of its list after its checkpoint. Mutually exclusive with the other file flags")
 	flag.Parse()
 
@@ -44,23 +44,23 @@ func main() {
 
 	// The five file flags are mutually exclusive input sources.
 	fileFlags := 0
-	for _, s := range []string{*checkFile, *backupFile, *resumeBackup, *listFile, *resumeJournal} {
+	for _, s := range []string{*checkFile, *backupFile, *resumeBackup, *listFile, *resumeList} {
 		if s != "" {
 			fileFlags++
 		}
 	}
 	if fileFlags > 1 {
-		fmt.Fprintln(os.Stderr, "usage: -check-file / -backup-file / -resume-backup / -list-file / -resume-journal are mutually exclusive")
+		fmt.Fprintln(os.Stderr, "usage: -check-file / -backup-file / -resume-backup / -list-file / -resume-list are mutually exclusive")
 		os.Exit(2)
 	}
 	if *checkFile != "" && !cfg.IsCheck {
 		fmt.Fprintln(os.Stderr, "usage: -check-file requires -c config with is_check=true")
 		os.Exit(2)
 	}
-	// -resume-journal defines its own scan scope (the journal's prefix set);
+	// -resume-list defines its own scan scope (the journal's prefix set);
 	// a -prefix on the same command line would silently disagree with it.
-	if *resumeJournal != "" && *prefix != "" {
-		fmt.Fprintln(os.Stderr, "usage: -resume-journal cannot be combined with -prefix (the journal defines the scan scope)")
+	if *resumeList != "" && *prefix != "" {
+		fmt.Fprintln(os.Stderr, "usage: -resume-list cannot be combined with -prefix (the journal defines the scan scope)")
 		os.Exit(2)
 	}
 	// A resumed backup run needs what a fresh one needs.
@@ -96,14 +96,14 @@ func main() {
 	mwErr := io.MultiWriter(os.Stderr, runLog)
 	log.SetOutput(mwErr)
 
-	printConfig(mwOut, *cfgPath, cfg, *bucket, *prefix, *checkFile, *backupFile, *resumeBackup, *listFile, *resumeJournal, runLogPath)
+	printConfig(mwOut, *cfgPath, cfg, *bucket, *prefix, *checkFile, *backupFile, *resumeBackup, *listFile, *resumeList, runLogPath)
 
 	// A resumed backup run goes straight to runBackup: like -backup-file it
 	// reads no listing, and unlike it, it has no input file to pass run().
 	if *resumeBackup != "" {
 		err = runBackup(cfg, *bucket, "", *resumeBackup, mwOut)
 	} else {
-		err = run(cfg, *bucket, *prefix, *checkFile, *backupFile, *listFile, *resumeJournal, mwOut)
+		err = run(cfg, *bucket, *prefix, *checkFile, *backupFile, *listFile, *resumeList, mwOut)
 	}
 	if err != nil {
 		log.Fatalf("run: %v", err)
@@ -125,7 +125,7 @@ func logTime() string { return time.Now().Format(logTimeFormat) }
 // lines that surround it in run.log. The block opens with the time it is
 // printed: it is the first thing a run writes, so that time is when the run
 // started.
-func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, checkFile, backupFile, resumeBackup, listFile, resumeJournal, runLogPath string) {
+func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, checkFile, backupFile, resumeBackup, listFile, resumeList, runLogPath string) {
 	fmt.Fprintf(w, "%s === config ===\n", logTime())
 	fmt.Fprintf(w, "    config: %s\n", cfgPath)
 	fmt.Fprintf(w, "    bucket: %s\n", bucket)
@@ -134,7 +134,7 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, check
 	fmt.Fprintf(w, "    backup_file: %s\n", orEmpty(backupFile))
 	fmt.Fprintf(w, "    resume_backup: %s\n", orEmpty(resumeBackup))
 	fmt.Fprintf(w, "    list_file: %s\n", orEmpty(listFile))
-	fmt.Fprintf(w, "    resume_journal: %s\n", orEmpty(resumeJournal))
+	fmt.Fprintf(w, "    resume_list: %s\n", orEmpty(resumeList))
 	fmt.Fprintf(w, "    backup_bucket: %s\n", orEmpty(cfg.BackupBucket))
 	fmt.Fprintf(w, "    endpoints: %s\n", strings.Join(cfg.Endpoints, ", "))
 	fmt.Fprintf(w, "    scheme: %s\n", cfg.Scheme)
@@ -213,7 +213,7 @@ func preflightProbeEndpoint(cfg *Config, bucket, ep string) error {
 // files (file-input modes) — see AGENTS §7.4 / §7.5.
 //
 // Seeding: the scan lists breadth-first with the "/" delimiter. The root
-// prefix (or the entries of -list-file / -resume-journal) goes into the
+// prefix (or the entries of -list-file / -resume-list) goes into the
 // queue; every worker takes a prefix from the queue, lists it page by page
 // and hands the sub-directories it finds back to the queue.
 //
@@ -224,7 +224,7 @@ func preflightProbeEndpoint(cfg *Config, bucket, ep string) error {
 //
 // The list workers start after seeding and the first journal snapshot; the
 // reasons are at the call site.
-func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeJournal string, stdout io.Writer) error {
+func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeList string, stdout io.Writer) error {
 	// Backup mode: an entirely separate pipeline (HEAD + type gate + relay);
 	// see runBackup. Dispatched before any list/check wiring.
 	if backupFile != "" {
@@ -325,7 +325,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeJou
 	progress := StartProgress(secondsFromConfig(cfg.ProgressIntervalSec, defaultProgressIntervalSec), stats, printer, checkBusy, listBusy)
 
 	// Journal: kill -9 resumability for every S3-listing run (fresh scans,
-	// -list-file recovery, -resume-journal recovery alike — a -list-file
+	// -list-file recovery, -resume-list recovery alike — a -list-file
 	// run is just as long and just as killable). File inputs do not journal:
 	// they read no listing. Created before seeding (a seed goes from the
 	// queue straight into the tracker the moment a worker takes it) and
@@ -401,17 +401,17 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeJou
 	// Seeding.
 	seeded := false
 	// seedErr captures the error of a seed file that could not be read
-	// (-list-file and -resume-journal; nothing else can fail here) so it
+	// (-list-file and -resume-list; nothing else can fail here) so it
 	// can be returned AFTER shutdown flushes output and stats.
 	var seedErr error
-	if resumeJournal != "" {
-		// -resume-journal: seed from the snapshot the killed run
+	if resumeList != "" {
+		// -resume-list: seed from the snapshot the killed run
 		// left behind, read line by line. Every directory that run had not
 		// finished goes into the queue — cursor rows from their marker,
 		// discovered rows from the top — and its listed pages into the
 		// lister's table. No re-walk of the finished tree: the snapshot IS
 		// the seed.
-		seeded, err = seedFromJournal(resumeJournal, lister)
+		seeded, err = seedFromJournal(resumeList, lister)
 		if err != nil {
 			seedErr = err
 		}
@@ -436,7 +436,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeJou
 	}
 
 	// The checkpoint loop starts only now, after the seeding branches, and
-	// only when they succeeded. A -resume-journal run reads its seeds from
+	// only when they succeeded. A -resume-list run reads its seeds from
 	// the killed run's journal file, which is this run's journal path
 	// whenever the two runs share an output dir (output_dir_timestamp=false):
 	// check_checkpoint.txt can be the very file that is being read, or that could not
@@ -450,7 +450,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeJou
 	if seedErr == nil {
 		journalRun = StartJournalCheckpoints(q, journal, out, stats, journalPath, journalInterval)
 		// The list workers start only now, right after that first snapshot.
-		// A -resume-journal run reads its file into the queue line by line,
+		// A -resume-list run reads its file into the queue line by line,
 		// and a directory's listed row comes behind its cursor row: a worker
 		// already running could take that directory and queue the listed
 		// page's sub-prefixes before the reader reached the listed row that
