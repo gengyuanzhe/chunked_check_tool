@@ -14,3 +14,4 @@
 /delete_marker_cleanup_tool/._*/
 .claude/
 .cac/
+.worktrees/
