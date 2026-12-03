@@ -25,12 +25,14 @@ func main() {
 	backupFile := flag.String("backup-file", "", "backup list file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); heads each object, validates the type against the HEAD ETag, and relays it into backup_bucket without probing")
 	resumeList := flag.String("resume-list", "", "resume file path: lines of prefix<US>marker (or prefix; US=\x1f, fields URL-escaped) from a prior run's list_failed.txt; re-enumerates from each failed page's cursor. Mutually exclusive with the other file flags")
 	resumeJournal := flag.String("resume-journal", "", "resume file path: journal.txt from a prior run killed by kill -9; seeds every directory that run had not finished (in-flight ones from their cursor). Mutually exclusive with the other file flags; -prefix must be empty (the journal defines the scope)")
+	resumeBackup := flag.String("resume-backup", "", "resume a backup run: the result directory (backup_output_dir) of a -backup-file or -resume-backup run that was killed; backs up the rows of its list after its checkpoint. Mutually exclusive with the other file flags")
 	flag.Parse()
 
 	if *cfgPath == "" || *bucket == "" {
 		fmt.Fprintln(os.Stderr, "usage: -c config.yaml -bkt <bucket> [-prefix p]")
 		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -check-file <path>   (re-check failed objects from a prior run)")
 		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -backup-file <path>  (requires backup_bucket in config)")
+		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -resume-backup <dir>  (goes on from a killed backup run's result directory)")
 		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -resume-list <path>  (resumes from list_failed.txt)")
 		os.Exit(2)
 	}
@@ -40,15 +42,15 @@ func main() {
 		log.Fatalf("load config: %v", err)
 	}
 
-	// The four file flags are mutually exclusive input sources.
+	// The five file flags are mutually exclusive input sources.
 	fileFlags := 0
-	for _, s := range []string{*checkFile, *backupFile, *resumeList, *resumeJournal} {
+	for _, s := range []string{*checkFile, *backupFile, *resumeBackup, *resumeList, *resumeJournal} {
 		if s != "" {
 			fileFlags++
 		}
 	}
 	if fileFlags > 1 {
-		fmt.Fprintln(os.Stderr, "usage: -check-file / -backup-file / -resume-list / -resume-journal are mutually exclusive")
+		fmt.Fprintln(os.Stderr, "usage: -check-file / -backup-file / -resume-backup / -resume-list / -resume-journal are mutually exclusive")
 		os.Exit(2)
 	}
 	if *checkFile != "" && !cfg.IsCheck {
@@ -61,12 +63,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: -resume-journal cannot be combined with -prefix (the journal defines the scan scope)")
 		os.Exit(2)
 	}
-	if *backupFile != "" && cfg.BackupBucket == "" {
-		fmt.Fprintln(os.Stderr, "usage: -backup-file requires -c config with backup_bucket=<name>")
+	// A resumed backup run needs what a fresh one needs.
+	backupRun := *backupFile != "" || *resumeBackup != ""
+	if backupRun && cfg.BackupBucket == "" {
+		fmt.Fprintln(os.Stderr, "usage: -backup-file / -resume-backup require -c config with backup_bucket=<name>")
 		os.Exit(2)
 	}
-	if *backupFile != "" && cfg.BackupOutputDir == "" {
-		fmt.Fprintln(os.Stderr, "usage: -backup-file requires -c config with backup_output_dir=<path>")
+	if backupRun && cfg.BackupOutputDir == "" {
+		fmt.Fprintln(os.Stderr, "usage: -backup-file / -resume-backup require -c config with backup_output_dir=<path>")
 		os.Exit(2)
 	}
 
@@ -76,7 +80,7 @@ func main() {
 	// (if any) is also captured. The dir may not exist yet, so mkdir here
 	// first.
 	outDir := cfg.OutputDir
-	if *backupFile != "" {
+	if backupRun {
 		outDir = cfg.BackupOutputDir
 	}
 	if err := os.MkdirAll(outDir, 0755); err != nil {
@@ -92,9 +96,16 @@ func main() {
 	mwErr := io.MultiWriter(os.Stderr, runLog)
 	log.SetOutput(mwErr)
 
-	printConfig(mwOut, *cfgPath, cfg, *bucket, *prefix, *checkFile, *backupFile, "", *resumeList, *resumeJournal, runLogPath)
+	printConfig(mwOut, *cfgPath, cfg, *bucket, *prefix, *checkFile, *backupFile, *resumeBackup, *resumeList, *resumeJournal, runLogPath)
 
-	if err := run(cfg, *bucket, *prefix, *checkFile, *backupFile, *resumeList, *resumeJournal, mwOut); err != nil {
+	// A resumed backup run goes straight to runBackup: like -backup-file it
+	// reads no listing, and unlike it, it has no input file to pass run().
+	if *resumeBackup != "" {
+		err = runBackup(cfg, *bucket, "", *resumeBackup, mwOut)
+	} else {
+		err = run(cfg, *bucket, *prefix, *checkFile, *backupFile, *resumeList, *resumeJournal, mwOut)
+	}
+	if err != nil {
 		log.Fatalf("run: %v", err)
 	}
 }
@@ -217,7 +228,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	// Backup mode: an entirely separate pipeline (HEAD + type gate + relay);
 	// see runBackup. Dispatched before any list/check wiring.
 	if backupFile != "" {
-		return runBackup(cfg, bucket, backupFile, stdout)
+		return runBackup(cfg, bucket, backupFile, "", stdout)
 	}
 
 	// Preflight: verify every endpoint and the bucket before starting. Catches
@@ -512,13 +523,30 @@ func newWorker(cfg *Config, workerIdx int, bucket string, stats *Stats, act *wor
 	return w
 }
 
-// runBackup drives the -backup-file pipeline: upload the input list to the
-// backup bucket, then check_concurrency workers consume BackupTasks
+// runBackup drives the backup pipeline: make the run's list and archive it
+// to the backup bucket, then check_concurrency workers consume backupJobs
 // (HEAD → type validation → relay). See BackupChecker for the per-task
 // routing.
-func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
+//
+// The run's list is <BackupOutputDir>/backup_list.txt. A -backup-file run
+// copies its input file there. A -resume-backup run names the result
+// directory of a run that was killed: its list holds the rows of that run's
+// list after that run's checkpoint, the rows that run did not handle, and
+// the work goes on from there. Either way the run keeps a checkpoint of its
+// own, so it can be resumed in turn. Exactly one of backupFile and
+// resumeBackup is set.
+func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.Writer) error {
 	if err := preflightCheck(cfg, bucket); err != nil {
 		return err
+	}
+	dir := cfg.BackupOutputDir
+	if resumeBackup != "" {
+		// Checked before this run opens its result files. With
+		// output_dir_timestamp: false they are the previous run's files, and
+		// a run that cannot resume has to leave them as they are.
+		if _, err := os.Stat(filepath.Join(resumeBackup, backupListName)); err != nil {
+			return fmt.Errorf("resume backup: %s has no %s (it is not the result directory of a backup run, or that run was killed before its list was in place; start again with -backup-file)", resumeBackup, backupListName)
+		}
 	}
 	// The per-node slow-worker table, shared by the backup workers' slow modes
 	// and read by the progress line (nodes_ok=<not isolated>/<total>). Built
@@ -534,10 +562,29 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 	printer.SetNodeStatusProvider(nodes.Counts)
 	start := time.Now()
 
+	// The run's list. A failure here ends the run before any object is
+	// touched.
+	listPath := filepath.Join(dir, backupListName)
+	archiveBase := "backup_list"
+	switch {
+	case resumeBackup != "":
+		listRows, checkpoint, remaining, err := writeResumeList(resumeBackup, dir)
+		if err != nil {
+			out.Close()
+			return fmt.Errorf("resume backup: %w", err)
+		}
+		log.Printf("backup: resume from %s: %d rows in its list, checkpoint after row %d, %d rows to back up", resumeBackup, listRows, checkpoint, remaining)
+	default:
+		archiveBase = strings.TrimSuffix(filepath.Base(backupFile), ".txt")
+		if err := copyBackupList(backupFile, dir); err != nil {
+			out.Close()
+			return fmt.Errorf("copy the backup list to %s: %w", listPath, err)
+		}
+	}
 	// The list archive is the record of what this run intended to back up,
 	// so it goes up FIRST — a run that dies mid-way still leaves its input
 	// archived. Abort before touching any object if this fails.
-	if err := uploadBackupList(context.Background(), cfg, bucket, backupFile); err != nil {
+	if err := uploadBackupList(context.Background(), cfg, bucket, listPath, archiveBase); err != nil {
 		out.Close()
 		return err
 	}
@@ -549,11 +596,13 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 			objChCap = 2000
 		}
 	}
-	ch := make(chan BackupTask, objChCap)
+	ch := make(chan backupJob, objChCap)
 	backupBusy := newWorkerPool("backup", cfg.CheckConcurrency)
 	printer.SetQueueSnapshotProvider(func() QueueSnapshot { return QueueSnapshot{ObjCh: len(ch)} })
 	progress := StartProgress(secondsFromConfig(cfg.ProgressIntervalSec, defaultProgressIntervalSec), stats, printer, backupBusy)
 
+	// rows tells the checkpoint how far the list is handled (see rowTracker).
+	rows := newRowTracker()
 	var wg sync.WaitGroup
 	for i := 0; i < cfg.CheckConcurrency; i++ {
 		wg.Add(1)
@@ -566,12 +615,22 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 			defer wg.Done()
 			c := NewBackupChecker(w, out, stats, cfg)
 			// runWorker owns the busy marking around each task and feeds
-			// Handle's node verdict into the slow mode.
-			runWorker(ch, c.Handle, backupBusy, i, slow)
+			// Handle's node verdict into the slow mode. The row is reported
+			// to the checkpoint once Handle has returned: by then the row's
+			// result is handed to the output, so the checkpoint may pass it.
+			runWorker(ch, func(job backupJob) (nodeVerdict, error) {
+				verdict, err := c.Handle(job.task)
+				rows.handled(job.row)
+				return verdict, err
+			}, backupBusy, i, slow)
 		}(workerS3, i, slow)
 	}
+	checkpoints := newBackupCheckpoints(filepath.Join(dir, backupCheckpointName), backupCheckpointInterval(cfg), rows, out)
+	checkpoints.Start()
 
-	src := newFileSource[BackupTask](backupFile, bucket, out, stats, parseMixedLine)
+	src := newFileSource[backupJob](listPath, bucket, out, stats, parseBackupJob)
+	// A malformed row is over as soon as its line is handed to parse_failed.
+	src.onMalformed = rows.handled
 	// srcErr is the input read error, if any: like -check-file, the lines
 	// that were read are relayed and the summary printed, then the error is
 	// returned and the process exits non-zero.
@@ -582,6 +641,10 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 	}()
 
 	wg.Wait()
+	// The last checkpoint has the result files written first, so it needs
+	// the output's writers still running: it comes before the output is
+	// closed.
+	checkpoints.Stop()
 	// No progress line after this point: the summary follows.
 	progress.Stop()
 	if err := out.Close(); err != nil {
@@ -592,11 +655,11 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 	return srcErr
 }
 
-// uploadBackupList archives the input list file into the backup bucket under
-// .backup_lists/<basename>_<YYYYMMDD_HHMMSS>.txt. The file is STREAMED from
+// uploadBackupList archives the run's list into the backup bucket under
+// .backup_lists/<base>_<YYYYMMDD_HHMMSS>.txt. The file is STREAMED from
 // disk — the corrupted-objects list is the disaster artifact and can be
 // gigabytes, so it must never be fully buffered in memory.
-func uploadBackupList(ctx context.Context, cfg *Config, bucket, backupFile string) error {
+func uploadBackupList(ctx context.Context, cfg *Config, bucket, path, base string) error {
 	// Worker index just past the backup worker pool (0..check_concurrency-1),
 	// so the archive upload is bound to endpoints[check_concurrency % number
 	// of endpoints] (the design's pick). That can be the same node as the
@@ -604,9 +667,8 @@ func uploadBackupList(ctx context.Context, cfg *Config, bucket, backupFile strin
 	// endpoint count — which is fine: this one upload is done before the
 	// workers start.
 	w := newWorker(cfg, cfg.CheckConcurrency, bucket, NewStats(), nil, nil, nil)
-	base := strings.TrimSuffix(filepath.Base(backupFile), ".txt")
 	listKey := fmt.Sprintf(".backup_lists/%s_%s.txt", base, time.Now().Format("20060102_150405"))
-	if _, err := w.PutObjectLocal(ctx, cfg.BackupBucket, listKey, backupFile); err != nil {
+	if _, err := w.PutObjectLocal(ctx, cfg.BackupBucket, listKey, path); err != nil {
 		return fmt.Errorf("upload backup list to %s/%s: %w", cfg.BackupBucket, listKey, err)
 	}
 	return nil

@@ -361,6 +361,13 @@ func TestRunBackupFileEndToEnd(t *testing.T) {
 	assertFileContent(t, cfg.OutputDir, "mismatch.txt", mm1Row+"\n")
 	assertFileContent(t, cfg.OutputDir, "parse_failed.txt", badRow+"\n")
 
+	// The run keeps its list and its last checkpoint in the result
+	// directory: the input file, byte for byte, and a checkpoint past all
+	// five rows — the malformed one counts, its result went to
+	// parse_failed.txt as it was read.
+	assertFileContent(t, cfg.BackupOutputDir, backupListName, content)
+	assertFileContent(t, cfg.BackupOutputDir, backupCheckpointName, "5\n")
+
 	// Remote side: the list archive landed under .backup_lists/ with a
 	// timestamp suffix.
 	if len(f.listPuts) != 1 {
@@ -624,4 +631,162 @@ func TestRunBackupProgressLineNamesTheQueuedTasks(t *testing.T) {
 	if !strings.Contains(summary, "backup_ok: 3 backup_failed: 0") {
 		t.Errorf("summary missing backup_ok: 3 backup_failed: 0\n%s", summary)
 	}
+}
+
+// backupRunConfig is a Config for a backup run against f that writes its
+// result files into dir. A Config built this way leaves
+// backup_checkpoint_interval_sec at 0, which takes the default.
+func backupRunConfig(f *fakeBackupS3Server, dir string) *Config {
+	return &Config{
+		Endpoints:        []string{strings.TrimPrefix(f.srv.URL, "http://")},
+		Scheme:           "http",
+		AK:               "test",
+		SK:               "test",
+		OutputDir:        dir,
+		BackupOutputDir:  dir,
+		BackupBucket:     "dstbucket",
+		CheckConcurrency: 2,
+		ListConcurrency:  2,
+	}
+}
+
+// TestRunBackupResumeBacksUpOnlyTheRowsAfterTheCheckpoint — a resumed run
+// takes the rows of the previous run's list after its checkpoint and leaves
+// the ones before it alone. Its own directory then holds the shorter list
+// and a checkpoint of its own.
+func TestRunBackupResumeBacksUpOnlyTheRowsAfterTheCheckpoint(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	content := []byte("plain regular object body")
+	rows := make([]string, 0, 5)
+	for i := 1; i <= 5; i++ {
+		key := fmt.Sprintf("k%d", i)
+		f.objects[key] = fakeBackupObject{ETag: md5Hex(content), Content: content}
+		rows = append(rows, "srcbucket\x1f"+key+"\x1f"+md5Hex(content))
+	}
+	// The previous run was killed once its checkpoint passed row 2.
+	prev := t.TempDir()
+	writeFile(t, prev, backupListName, strings.Join(rows, "\n")+"\n")
+	writeFile(t, prev, backupCheckpointName, "2\n")
+	dir := t.TempDir()
+
+	var buf bytes.Buffer
+	if err := runBackup(backupRunConfig(f, dir), "srcbucket", "", prev, &buf); err != nil {
+		t.Fatalf("run returned err: %v", err)
+	}
+	for _, want := range []string{"read: 3", "backup_ok: 3"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("summary missing %s\nfull:\n%s", want, buf.String())
+		}
+	}
+	for i := 3; i <= 5; i++ {
+		if got := f.relayed[fmt.Sprintf("k%d", i)]; !bytes.Equal(got, content) {
+			t.Errorf("k%d was not relayed after the checkpoint; got %q, want %q", i, got, content)
+		}
+	}
+	for i := 1; i <= 2; i++ {
+		if _, ok := f.relayed[fmt.Sprintf("k%d", i)]; ok {
+			t.Errorf("k%d was relayed although its row is before the checkpoint", i)
+		}
+	}
+	assertFileContent(t, dir, backupListName, strings.Join(rows[2:], "\n")+"\n")
+	assertFileContent(t, dir, backupCheckpointName, "3\n")
+}
+
+// TestRunBackupResumeRefusesADirectoryWithoutAList — the directory named to
+// -resume-backup holds no list, here because that run was killed while
+// copying it. Nothing is backed up and no list is written.
+func TestRunBackupResumeRefusesADirectoryWithoutAList(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	content := []byte("plain regular object body")
+	f.objects["k1"] = fakeBackupObject{ETag: md5Hex(content), Content: content}
+	prev := t.TempDir()
+	writeFile(t, prev, backupListName+".tmp", "srcbucket\x1fk1\x1f"+md5Hex(content)+"\n")
+	dir := t.TempDir()
+
+	var buf bytes.Buffer
+	err := runBackup(backupRunConfig(f, dir), "srcbucket", "", prev, &buf)
+	if err == nil || !strings.Contains(err.Error(), backupListName) {
+		t.Fatalf("run error = %v, want one naming the missing %s", err, backupListName)
+	}
+	if len(f.relayed) != 0 {
+		t.Errorf("relayed %v although the run could not resume", f.relayed)
+	}
+	assertFileAbsent(t, dir, backupListName)
+}
+
+// TestRunBackupWithAnEmptyList — a run with nothing to back up ends with a
+// checkpoint at row 0, and resuming from it has nothing to do either.
+func TestRunBackupWithAnEmptyList(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	dir := t.TempDir()
+	cfg := backupRunConfig(f, dir)
+	input := filepath.Join(t.TempDir(), "empty.txt")
+	if err := os.WriteFile(input, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := runBackup(cfg, "srcbucket", input, "", &buf); err != nil {
+		t.Fatalf("first run returned err: %v", err)
+	}
+	if !strings.Contains(buf.String(), "read: 0") {
+		t.Errorf("first run's summary is missing read: 0\nfull:\n%s", buf.String())
+	}
+	assertFileContent(t, dir, backupCheckpointName, "0\n")
+
+	buf.Reset()
+	if err := runBackup(cfg, "srcbucket", "", dir, &buf); err != nil {
+		t.Fatalf("resumed run returned err: %v", err)
+	}
+	if !strings.Contains(buf.String(), "read: 0") {
+		t.Errorf("resumed run's summary is missing read: 0\nfull:\n%s", buf.String())
+	}
+	assertFileContent(t, dir, backupListName, "")
+	assertFileContent(t, dir, backupCheckpointName, "0\n")
+}
+
+// TestFileSourceReportsAMalformedRowAsHandled — a malformed row is over
+// once its line is in parse_failed.txt: the list reader reports it at once,
+// so a checkpoint is not held up by it.
+func TestFileSourceReportsAMalformedRowAsHandled(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	content := []byte("plain regular object body")
+	f.objects["k1"] = fakeBackupObject{ETag: md5Hex(content), Content: content}
+	dir := t.TempDir()
+	cfg := backupRunConfig(f, dir)
+	out, err := NewBackupOutput(cfg, "srcbucket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputDir := t.TempDir()
+	path := filepath.Join(inputDir, "list.txt")
+	input := "not a row\n" + "srcbucket\x1fk1\x1f" + md5Hex(content) + "\n"
+	if err := os.WriteFile(path, []byte(input), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var reported []int64
+	src := newFileSource[backupJob](path, "srcbucket", out, NewStats(), parseBackupJob)
+	src.onMalformed = func(row int64) { reported = append(reported, row) }
+	ch := make(chan backupJob, 4)
+	if err := src.Run(ch); err != nil {
+		t.Fatal(err)
+	}
+	close(ch)
+
+	var jobs []backupJob
+	for job := range ch {
+		jobs = append(jobs, job)
+	}
+	if len(jobs) != 1 || jobs[0].task.Key != "k1" || jobs[0].row != 2 {
+		t.Errorf("jobs = %+v; want one, the row 2 object k1", jobs)
+	}
+	if len(reported) != 1 || reported[0] != 1 {
+		t.Errorf("malformed rows reported = %v; want [1]", reported)
+	}
+	// The result lines reach the file when the output is closed.
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertFileContent(t, dir, "parse_failed.txt", "not a row\n")
 }

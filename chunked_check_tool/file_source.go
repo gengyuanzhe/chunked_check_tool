@@ -38,6 +38,11 @@ type fileSource[T any] struct {
 	out    *Output
 	stats  *Stats
 	parse  func(line, expectedBucket string, lineNum int) (T, error)
+	// onMalformed, when set, is called with the line number of every
+	// malformed line once its line is handed to parse_failed: from then on
+	// that row of the list is over. The backup checkpoint keeps track of
+	// rows that are over.
+	onMalformed func(row int64)
 }
 
 func newFileSource[T any](path, bucket string, out *Output, stats *Stats, parse func(string, string, int) (T, error)) *fileSource[T] {
@@ -81,6 +86,9 @@ func (s *fileSource[T]) Run(ch chan<- T) error {
 			s.out.WriteParseFailed(line)
 			s.out.WriteListFailedLog(line, 0, "", "", err)
 			s.stats.IncrParseFailed()
+			if s.onMalformed != nil {
+				s.onMalformed(int64(lineNum))
+			}
 			continue
 		}
 		ch <- task

@@ -165,3 +165,28 @@ func (c *backupCheckpoints) Stop() {
 		log.Printf("backup: checkpoint not written: %v", err)
 	}
 }
+
+// backupJob is one row of the run's list on its way to a worker: the task
+// the row parses to, and the row's number, by which the worker reports the
+// row handled.
+type backupJob struct {
+	task BackupTask
+	row  int64
+}
+
+// parseBackupJob parses one row of a backup run's list. The row's number is
+// its line number in the list.
+func parseBackupJob(line, bucket string, lineNum int) (backupJob, error) {
+	task, err := parseMixedLine(line, bucket, lineNum)
+	return backupJob{task: task, row: int64(lineNum)}, err
+}
+
+// backupCheckpointInterval is how often a backup run writes its checkpoint.
+// A Config built without LoadConfig leaves the field at 0; that takes the
+// default, as 0 in a config file does.
+func backupCheckpointInterval(cfg *Config) time.Duration {
+	if cfg.BackupCheckpointIntervalSec > 0 {
+		return time.Duration(cfg.BackupCheckpointIntervalSec) * time.Second
+	}
+	return defaultBackupCheckpointIntervalSec * time.Second
+}
