@@ -3,8 +3,10 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -54,9 +56,75 @@ func TestRowTrackerConcurrentHandled(t *testing.T) {
 	}
 }
 
+// TestRowTrackerStaysSmallWhileARowIsStuck — a worker held on one row, a
+// large object or a node that stopped answering, must not cost memory with
+// every row the other workers finish after it: on a long list that would
+// grow with the list.
+func TestRowTrackerStaysSmallWhileARowIsStuck(t *testing.T) {
+	rows := newRowTracker()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for row := int64(2); row <= 2_000_000; row++ { // row 1 is never handled
+		rows.handled(row)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if got := rows.safeRow(); got != 0 {
+		t.Fatalf("safe row = %d with row 1 not handled; want 0", got)
+	}
+	if grew := int64(after.HeapAlloc) - int64(before.HeapAlloc); grew > 4<<20 {
+		t.Errorf("the tracker grew by %.1f MB over 2,000,000 handled rows; want under 4 MB", float64(grew)/1e6)
+	}
+}
+
+// TestRowTrackerMatchesASimpleTracker — whatever order the rows are
+// reported in, the safe row is what a plain set of the handled rows says:
+// the row before the smallest one missing.
+func TestRowTrackerMatchesASimpleTracker(t *testing.T) {
+	const last = 400
+	rng := rand.New(rand.NewSource(1))
+	for round := 0; round < 50; round++ {
+		rows := newRowTracker()
+		handled := map[int64]bool{}
+		order := rng.Perm(last)
+		for _, r := range order[:rng.Intn(last)+1] {
+			row := int64(r + 1)
+			rows.handled(row)
+			handled[row] = true
+			want := int64(0)
+			for handled[want+1] {
+				want++
+			}
+			if got := rows.safeRow(); got != want {
+				t.Fatalf("round %d: after row %d the safe row is %d; a plain set of the handled rows says %d", round, row, got, want)
+			}
+		}
+	}
+}
+
+// TestRowTrackerJoinsTheRangesAroundARow — a row that closes the gap between
+// two ranges of handled rows makes one range of the three.
+func TestRowTrackerJoinsTheRangesAroundARow(t *testing.T) {
+	rows := newRowTracker()
+	for _, row := range []int64{3, 5, 4} { // 4 closes the gap between 3 and 5
+		rows.handled(row)
+	}
+	rows.handled(1)
+	if got := rows.safeRow(); got != 1 {
+		t.Fatalf("safe row = %d with row 2 not handled; want 1", got)
+	}
+	rows.handled(2) // closes the last gap: rows 1 to 5 are handled
+	if got := rows.safeRow(); got != 5 {
+		t.Fatalf("safe row = %d once rows 1 to 5 are handled; want 5", got)
+	}
+}
+
 // flushSpy stands in for the output of a run: it counts how often it is
 // asked to flush and notes what the checkpoint said at that moment, and it
-// can fail the way a full disk would.
+// can fail the way a full disk would. Its counters are written from the
+// checkpoint goroutine, so a test reads them only once the checkpoints
+// have been stopped.
 type flushSpy struct {
 	dir        string
 	flushes    int
@@ -135,7 +203,9 @@ func TestBackupCheckpointWriteKeepsTheOldRowWhenResultsCannotBeFlushed(t *testin
 	}
 }
 
-func TestBackupCheckpointsWriteWhileRunningAndOnceAtStop(t *testing.T) {
+// TestBackupCheckpointsWriteWhileRunning — checkpoints are written while
+// the run goes, and none once it has stopped.
+func TestBackupCheckpointsWriteWhileRunning(t *testing.T) {
 	dir := t.TempDir()
 	rows := newRowTracker()
 	spy := &flushSpy{dir: dir}
@@ -145,7 +215,6 @@ func TestBackupCheckpointsWriteWhileRunningAndOnceAtStop(t *testing.T) {
 		rows.handled(row)
 	}
 	waitCheckpoint(t, dir, 20)
-	flushesWhileRunning := spy.flushes
 	c.Stop()
 
 	rows.handled(21)
@@ -153,8 +222,21 @@ func TestBackupCheckpointsWriteWhileRunningAndOnceAtStop(t *testing.T) {
 	if got, err := readBackupCheckpoint(dir); err != nil || got != 20 {
 		t.Fatalf("checkpoint = %d, %v after Stop; want 20: nothing is written once the run has stopped", got, err)
 	}
-	if spy.flushes != flushesWhileRunning+1 {
-		t.Fatalf("results flushed %d times in all, %d of them while running; want one more for the last checkpoint", spy.flushes, flushesWhileRunning)
+}
+
+// TestBackupCheckpointsStopWritesTheLastCheckpoint — the interval is longer
+// than any run, so the checkpoint on disk after Stop can only be Stop's own.
+func TestBackupCheckpointsStopWritesTheLastCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	spy := &flushSpy{dir: dir}
+	c := newBackupCheckpoints(filepath.Join(dir, backupCheckpointName), time.Hour, trackerHandledThrough(5), spy)
+	c.Start()
+	c.Stop()
+	if got, err := readBackupCheckpoint(dir); err != nil || got != 5 {
+		t.Fatalf("checkpoint = %d, %v after Stop; want 5", got, err)
+	}
+	if spy.flushes != 1 {
+		t.Fatalf("results flushed %d times; want once, for the last checkpoint", spy.flushes)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,28 +25,53 @@ import (
 // number (see backupCheckpoints), and a resumed run starts at the row
 // after it.
 type rowTracker struct {
-	mu     sync.Mutex
-	safe   int64          // every row 1..safe is handled
-	beyond map[int64]bool // handled rows above safe, waiting for the gap below them to close
+	mu   sync.Mutex
+	safe int64 // every row 1..safe is handled
+	// runs are the handled rows above safe, as ranges [start, end). They are
+	// in order and none touches the next. A worker held on one row while
+	// the others go on adds no more than one range per worker: the rows
+	// each of them finishes in a row join the same range. A set with one
+	// entry per row would grow with every row finished after the held one.
+	runs [][2]int64
 }
 
 func newRowTracker() *rowTracker {
-	return &rowTracker{beyond: map[int64]bool{}}
+	return &rowTracker{}
 }
 
 // handled reports that row of the list is handled. Rows are numbered from 1.
 func (t *rowTracker) handled(row int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if row != t.safe+1 {
-		t.beyond[row] = true
+	if row <= t.safe {
 		return
 	}
-	t.safe = row
-	for t.beyond[t.safe+1] {
-		delete(t.beyond, t.safe+1)
+	if row == t.safe+1 {
 		t.safe++
+		for len(t.runs) > 0 && t.runs[0][0] == t.safe+1 {
+			t.safe = t.runs[0][1] - 1 // the range ends after its last row
+			t.runs = t.runs[1:]
+		}
+		return
 	}
+	// The row is above the gap that holds the safe row back: it joins the
+	// ranges before and after it if it touches them.
+	i := sort.Search(len(t.runs), func(i int) bool { return t.runs[i][0] > row })
+	if i > 0 && t.runs[i-1][1] == row {
+		t.runs[i-1][1] = row + 1
+		if i < len(t.runs) && t.runs[i][0] == row+1 {
+			t.runs[i-1][1] = t.runs[i][1]
+			t.runs = append(t.runs[:i], t.runs[i+1:]...)
+		}
+		return
+	}
+	if i < len(t.runs) && t.runs[i][0] == row+1 {
+		t.runs[i][0] = row
+		return
+	}
+	t.runs = append(t.runs, [2]int64{})
+	copy(t.runs[i+1:], t.runs[i:])
+	t.runs[i] = [2]int64{row, row + 1}
 }
 
 // safeRow returns n: every row up to n is handled.
