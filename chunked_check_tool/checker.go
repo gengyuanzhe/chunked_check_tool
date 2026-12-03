@@ -131,6 +131,13 @@ func (c *Checker) SetJournal(j *JournalTracker) {
 // file-input mode (-check-file) does not bump them either (no S3 LIST);
 // its summary reports read instead of list_all.
 //
+// The returned error is the one that counts toward the worker's slow mode:
+// non-nil exactly when a request error settled this task into
+// check_failed.txt or mp_check_failed.txt (a 404 is a missing object, not a
+// failing node — slowModeErr filters it out even though the task is still
+// written to the failure file), nil for every other outcome: clean,
+// corrupted, unverified. runWorker feeds it into the worker's slowMode.
+//
 // HeadFirst (set by the file-input sources) HEADs the object to fill ETag/Size
 // before probing — file input rows omit Size, and it is needed by
 // buildProbesStatic to compute the tail probe (@Size-128). The first thing
@@ -151,7 +158,7 @@ func (c *Checker) SetJournal(j *JournalTracker) {
 //     at; the object is recorded unverified in mp.txt the same way, and
 //     run.log gets a line. Offsets that are wrong but inside the object
 //     cannot be told from right ones and are probed at as they stand.
-func (c *Checker) Handle(task VerifyTask) {
+func (c *Checker) Handle(task VerifyTask) error {
 	if c.journal != nil {
 		// Terminal AFTER the body pushed the result line into its output
 		// channel: the deferred call runs after every write in Handle, so
@@ -175,7 +182,7 @@ func (c *Checker) Handle(task VerifyTask) {
 				c.out.WriteCheckFailedLog(task.Key, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 				c.stats.IncrCheckFailed()
 			}
-			return
+			return slowModeErr(err)
 		}
 		task.ETag = etag
 		task.Size = size
@@ -218,9 +225,9 @@ func (c *Checker) Handle(task VerifyTask) {
 			c.out.WriteSuccess(task.OwnerID, task.Key, task.ETag) // Output gates it on the success-log switch
 			c.stats.IncrOkObjects()
 		}
-		return
+		return nil
 	}
-	c.verify(task)
+	return c.verify(task)
 }
 
 // offsetsFitSize says whether every part offset lies inside an object of
@@ -246,7 +253,11 @@ func offsetsFitSize(offs []int64, size int64) bool {
 // for this object's shape (small-object fast-path / head+tail / head+
 // boundary+tail) and probeAndRoute runs each probe; first settled
 // (corrupted or failed) wins. All probes clean → ok_object / ok_mp.
-func (c *Checker) verify(task VerifyTask) {
+//
+// It returns the error that counts toward the worker's slow mode (see
+// Handle): non-nil only when a part/whole-object probe request error routed
+// the task to check_failed.txt or mp_check_failed.txt.
+func (c *Checker) verify(task VerifyTask) error {
 	if task.IsMultipart && len(task.Offsets) == 0 {
 		if c.out.listParseFailedEnabled {
 			c.out.WriteListParseFailedLog(task.Key, task.OwnerID, task.Size, task.ETag)
@@ -255,7 +266,7 @@ func (c *Checker) verify(task VerifyTask) {
 		} else {
 			c.out.WriteMultipartAll(task.OwnerID, task.Key, task.ETag)
 		}
-		return
+		return nil
 	}
 	result, err := runProbes(context.Background(), c.worker, task, c.cfg.WholeObjectProbeThreshold)
 	switch result {
@@ -267,6 +278,7 @@ func (c *Checker) verify(task VerifyTask) {
 			c.out.WriteCorrupted(task.OwnerID, task.Key, task.ETag)
 			c.stats.IncrCorruptedObjects()
 		}
+		return nil
 	case probeFailed:
 		if task.IsMultipart {
 			c.out.WriteMpCheckFailed(task.Key, task.ETag, task.Offsets)
@@ -277,18 +289,19 @@ func (c *Checker) verify(task VerifyTask) {
 			c.out.WriteCheckFailedLog(task.Key, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 			c.stats.IncrCheckFailed()
 		}
-	case probeClean:
-		// The success lines are gated by Output, not here: bucket mode
-		// honours is_success_log / is_multipart_success_log, -check-file
-		// always records them.
-		if task.IsMultipart {
-			c.out.WriteMultipartOk(task.OwnerID, task.Key, task.ETag, task.Offsets)
-			c.stats.IncrOkMp()
-		} else {
-			c.out.WriteSuccess(task.OwnerID, task.Key, task.ETag)
-			c.stats.IncrOkObjects()
-		}
+		return slowModeErr(err)
 	}
+	// probeClean: the success lines are gated by Output, not here: bucket
+	// mode honours is_success_log / is_multipart_success_log, -check-file
+	// always records them.
+	if task.IsMultipart {
+		c.out.WriteMultipartOk(task.OwnerID, task.Key, task.ETag, task.Offsets)
+		c.stats.IncrOkMp()
+	} else {
+		c.out.WriteSuccess(task.OwnerID, task.Key, task.ETag)
+		c.stats.IncrOkObjects()
+	}
+	return nil
 }
 
 // probeResult is the outcome of running a VerifyTask's probe matrix.

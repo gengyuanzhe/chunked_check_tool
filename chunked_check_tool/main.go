@@ -330,13 +330,10 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 				if journal != nil {
 					c.SetJournal(journal)
 				}
-				for obj := range objCh {
-					// Busy from one object to the next: a checker outside
-					// these two calls is waiting for work.
-					checkBusy.begin(i)
-					c.Handle(obj)
-					checkBusy.end(i)
-				}
+				// runWorker owns the busy marking around each task and
+				// feeds Handle's error into the slow mode; the slow mode is
+				// not wired up yet, so slow is nil for now.
+				runWorker(objCh, c.Handle, checkBusy, i, nil)
 			}(workerS3, i)
 		}
 	}

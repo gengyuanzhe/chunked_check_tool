@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -230,5 +234,269 @@ func TestErrorSummaryNamesTheStatusOrTheText(t *testing.T) {
 	dial := errors.New("dial tcp 10.0.0.5:9000: connect: connection refused")
 	if got := errorSummary(dial); got != dial.Error() {
 		t.Errorf("errorSummary(dial error) = %q, want %q", got, dial.Error())
+	}
+}
+
+// callLog is the shared part of the runWorker test doubles (the later tasks
+// of this plan wrap other methods on top of it): it records when each
+// request arrived and hands out the scripted errors in order.
+type callLog struct {
+	// errs holds one error per request, in order; nil means the request
+	// succeeds, and once the script has run out no request errors either.
+	errs  []error
+	mu    sync.Mutex
+	times []time.Time
+}
+
+// arrive records that a request arrived now and returns the scripted error
+// for it: nil once the script has run out.
+func (l *callLog) arrive() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.times = append(l.times, time.Now())
+	if len(l.errs) == 0 {
+		return nil
+	}
+	err := l.errs[0]
+	l.errs = l.errs[1:]
+	return err
+}
+
+// recorded returns when the requests arrived so far, in order.
+func (l *callLog) recorded() []time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]time.Time(nil), l.times...)
+}
+
+// rangeGetRecorder is the S3API double of the check-worker tests: a FakeS3
+// whose RangeGetAt goes through the callLog — every call is recorded, and
+// answered with the scripted error or, once the script has run out, with the
+// FakeS3's own answer.
+type rangeGetRecorder struct {
+	*FakeS3
+	log *callLog
+}
+
+func (r *rangeGetRecorder) RangeGetAt(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	if err := r.log.arrive(); err != nil {
+		return nil, err
+	}
+	return r.FakeS3.RangeGetAt(ctx, key, offset, length)
+}
+
+var _ S3API = (*rangeGetRecorder)(nil)
+
+// gapsBetween labels the gap between each pair of neighbouring request
+// times: "short" when it is under interval, "wait" when it is at least
+// interval — the wait a worker in slow mode added between two requests.
+func gapsBetween(times []time.Time, interval time.Duration) []string {
+	if len(times) < 2 {
+		return nil
+	}
+	gaps := make([]string, 0, len(times)-1)
+	for i := 1; i < len(times); i++ {
+		if times[i].Sub(times[i-1]) < interval {
+			gaps = append(gaps, "short")
+		} else {
+			gaps = append(gaps, "wait")
+		}
+	}
+	return gaps
+}
+
+// runCheckWorkerOver pushes the tasks through one check worker — the
+// synchronous runWorker the tests stand in for the goroutine run() starts —
+// then closes the output so the result files are on disk. Every RangeGetAt
+// is recorded in the callLog and answered per errs. It returns the request
+// log and the stats the worker filled.
+func runCheckWorkerOver(t *testing.T, cfg *Config, errs []error, slow *slowMode, tasks []VerifyTask) (*callLog, *Stats) {
+	t.Helper()
+	out, err := NewOutput(cfg, "test-bkt", FileInputNone)
+	if err != nil {
+		t.Fatalf("NewOutput: %v", err)
+	}
+	s := NewStats()
+	reqs := &callLog{errs: errs}
+	c := NewChecker(&rangeGetRecorder{FakeS3: &FakeS3{}, log: reqs}, out, s, cfg)
+	ch := make(chan VerifyTask, len(tasks))
+	for _, task := range tasks {
+		ch <- task
+	}
+	close(ch)
+	runWorker(ch, c.Handle, nil, 0, slow)
+	if err := out.Close(); err != nil {
+		t.Fatalf("close output: %v", err)
+	}
+	return reqs, s
+}
+
+// regularTasks builds n one-byte regular objects to feed a check worker.
+func regularTasks(n int) []VerifyTask {
+	tasks := make([]VerifyTask, 0, n)
+	for i := 0; i < n; i++ {
+		tasks = append(tasks, VerifyTask{
+			Key:  fmt.Sprintf("obj-%d", i),
+			ETag: "0123456789abcdef0123456789abcdef",
+			Size: 1,
+		})
+	}
+	return tasks
+}
+
+// err503s builds a script of n SlowDown errors.
+func err503s(n int) []error {
+	errs := make([]error, 0, n)
+	for i := 0; i < n; i++ {
+		errs = append(errs, fakeS3Err(503, "SlowDown", "", ""))
+	}
+	return errs
+}
+
+// TestCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode — the
+// error Handle returns is exactly the one that counts toward the worker's
+// slow mode: non-nil when a request error settled the task into
+// check_failed.txt, nil when the task failed on a 404 (a missing object is
+// still written to check_failed.txt but is not a failing node), and nil when
+// the object settles without a request error.
+func TestCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantErr    bool
+		wantFailed bool // the object is in check_failed.txt
+	}{
+		{"503 SlowDown", fakeS3Err(503, "SlowDown", "", ""), true, true},
+		{"404 NoSuchKey", fakeS3Err(404, "NoSuchKey", "", ""), false, true},
+		{"clean object", nil, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := &Config{OutputDir: dir, IsCheck: true}
+			out, err := NewOutput(cfg, "test-bkt", FileInputNone)
+			if err != nil {
+				t.Fatalf("NewOutput: %v", err)
+			}
+			s := NewStats()
+			c := NewChecker(&FakeS3{Err: tc.err, Body: []byte("normal object content")}, out, s, cfg)
+			got := c.Handle(VerifyTask{Key: "path/obj", ETag: "0123456789abcdef0123456789abcdef", Size: 1})
+			if err := out.Close(); err != nil {
+				t.Fatalf("close output: %v", err)
+			}
+			if (got != nil) != tc.wantErr {
+				t.Errorf("Handle returned %v, want an error: %v", got, tc.wantErr)
+			}
+			cf, err := os.ReadFile(filepath.Join(dir, "check_failed.txt"))
+			if err != nil {
+				t.Fatalf("read check_failed.txt: %v", err)
+			}
+			wantLine := "test-bkt\x1fpath/obj\x1f0123456789abcdef0123456789abcdef"
+			if tc.wantFailed {
+				if line := strings.TrimSpace(string(cf)); line != wantLine {
+					t.Errorf("check_failed.txt = %q, want %q", line, wantLine)
+				}
+			} else if strings.Contains(string(cf), "path/obj") {
+				t.Errorf("check_failed.txt = %q, want the object absent", cf)
+			}
+		})
+	}
+}
+
+// TestRunCheckWorkerSlowsDownAfterFailuresInARow — five objects whose every
+// GET fails with a 503: the first two gaps between requests stay short, and
+// from the third failure in a row on (threshold 3) each next request waits a
+// full interval first.
+func TestRunCheckWorkerSlowsDownAfterFailuresInARow(t *testing.T) {
+	cfg := &Config{OutputDir: t.TempDir(), IsCheck: true}
+	slow := &slowMode{threshold: 3, interval: 100 * time.Millisecond}
+	reqs, s := runCheckWorkerOver(t, cfg, err503s(5), slow, regularTasks(5))
+	if got := gapsBetween(reqs.recorded(), 100*time.Millisecond); !slices.Equal(got, []string{"short", "short", "wait", "wait"}) {
+		t.Errorf("gaps between requests = %v, want [short short wait wait]", got)
+	}
+	if n := len(reqs.recorded()); n != 5 {
+		t.Errorf("requests = %d, want 5 (one per object)", n)
+	}
+	if got := s.Snapshot().CheckFailed; got != 5 {
+		t.Errorf("check_failed = %d, want 5", got)
+	}
+}
+
+// TestRunCheckWorkerOneSuccessEndsTheSlowMode — three failures in a row put
+// the worker in slow mode (the third gap is a wait); the fourth object
+// succeeds, which ends it: the fifth request goes out with no wait, and the
+// two objects that succeed are counted ok.
+func TestRunCheckWorkerOneSuccessEndsTheSlowMode(t *testing.T) {
+	cfg := &Config{OutputDir: t.TempDir(), IsCheck: true}
+	slow := &slowMode{threshold: 3, interval: 100 * time.Millisecond}
+	errs := append(err503s(3), nil, nil)
+	reqs, s := runCheckWorkerOver(t, cfg, errs, slow, regularTasks(5))
+	if got := gapsBetween(reqs.recorded(), 100*time.Millisecond); !slices.Equal(got, []string{"short", "short", "wait", "short"}) {
+		t.Errorf("gaps between requests = %v, want [short short wait short]", got)
+	}
+	if got := s.Snapshot().OkObjects; got != 2 {
+		t.Errorf("ok_obj = %d, want 2 (the two objects after the script runs out)", got)
+	}
+}
+
+// TestRunCheckWorkerA404RestartsTheFailureStreak — a 404 (a missing object)
+// does not count as a failure, so it also breaks the streak: 503, 503, 404,
+// 503, 503 never reaches three failures in a row and no gap waits. The 404
+// object is still written to check_failed.txt like any other.
+func TestRunCheckWorkerA404RestartsTheFailureStreak(t *testing.T) {
+	cfg := &Config{OutputDir: t.TempDir(), IsCheck: true}
+	slow := &slowMode{threshold: 3, interval: 100 * time.Millisecond}
+	errs := append(err503s(2), fakeS3Err(404, "NoSuchKey", "", ""))
+	errs = append(errs, err503s(2)...)
+	reqs, s := runCheckWorkerOver(t, cfg, errs, slow, regularTasks(5))
+	if got := gapsBetween(reqs.recorded(), 100*time.Millisecond); !slices.Equal(got, []string{"short", "short", "short", "short"}) {
+		t.Errorf("gaps between requests = %v, want four short gaps (no wait: the streak never reaches 3)", got)
+	}
+	if got := s.Snapshot().CheckFailed; got != 5 {
+		t.Errorf("check_failed = %d, want 5 (the 404 object fails like any other)", got)
+	}
+}
+
+// TestRunCheckWorkerCountsAFailedMultipartObjectOnce — a multipart object
+// whose first part probe fails is settled by that one request (the object
+// goes to mp_check_failed.txt), and that failure counts toward the streak
+// like a regular object's: four objects, one request each, so the gaps are
+// short, short, wait. The zero-value whole_object_probe_threshold leaves
+// each part offset its own probe instead of the one-read fast path.
+func TestRunCheckWorkerCountsAFailedMultipartObjectOnce(t *testing.T) {
+	cfg := &Config{OutputDir: t.TempDir(), IsCheck: true, MultipartCheckMode: MultipartCheckModeOffset}
+	slow := &slowMode{threshold: 3, interval: 100 * time.Millisecond}
+	tasks := make([]VerifyTask, 0, 4)
+	for i := 0; i < 4; i++ {
+		tasks = append(tasks, VerifyTask{
+			Key:         fmt.Sprintf("mp-%d", i),
+			ETag:        "0123456789abcdef0123456789abcdef-2",
+			IsMultipart: true,
+			Size:        10,
+			Offsets:     []int64{0, 5},
+		})
+	}
+	reqs, s := runCheckWorkerOver(t, cfg, err503s(4), slow, tasks)
+	if got := gapsBetween(reqs.recorded(), 100*time.Millisecond); !slices.Equal(got, []string{"short", "short", "wait"}) {
+		t.Errorf("gaps between requests = %v, want [short short wait]", got)
+	}
+	if n := len(reqs.recorded()); n != 4 {
+		t.Errorf("requests = %d, want 4 (the first part's failure settles each object)", n)
+	}
+	if got := s.Snapshot().MpCheckFailed; got != 4 {
+		t.Errorf("mp_check_failed = %d, want 4", got)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.OutputDir, "mp_check_failed.txt"))
+	if err != nil {
+		t.Fatalf("read mp_check_failed.txt: %v", err)
+	}
+	if got, want := strings.Count(string(data), "\n"), 4; got != want {
+		t.Errorf("mp_check_failed.txt holds %d lines, want %d; content:\n%s", got, want, data)
+	}
+	for i := 0; i < 4; i++ {
+		want := fmt.Sprintf("test-bkt\x1fmp-%d\x1f0123456789abcdef0123456789abcdef-2\x1f0\x1f5", i)
+		if !strings.Contains(string(data), want) {
+			t.Errorf("mp_check_failed.txt missing %q; content:\n%s", want, data)
+		}
 	}
 }

@@ -172,6 +172,38 @@ func slowModeErr(err error) error {
 	return err
 }
 
+// runWorker is the loop the check and the backup workers run: until ch
+// closes, wait out the slow mode, take one task, and handle it between
+// busy.begin(i) and busy.end(i) — the progress line counts a worker busy
+// exactly while it has a task in hand, so one waiting in slow mode (in
+// slow.wait, or for the next task) is not busy. A non-nil error from handle
+// is a failed request (the caller filtered 404s out beforehand, see
+// slowModeErr) and goes to slow.failed; a nil one to slow.succeeded. busy
+// and slow may both be nil: no activity row, no counting, no waiting.
+func runWorker[T any](ch <-chan T, handle func(T) error, busy *workerPool, i int, slow *slowMode) {
+	for {
+		// The wait comes before the receive: it paces the worker between
+		// items instead of holding a task it has already taken.
+		slow.wait()
+		task, ok := <-ch
+		if !ok {
+			return
+		}
+		if busy != nil {
+			busy.begin(i)
+		}
+		err := handle(task)
+		if busy != nil {
+			busy.end(i)
+		}
+		if err != nil {
+			slow.failed(err)
+		} else {
+			slow.succeeded()
+		}
+	}
+}
+
 // errorSummary renders an error for the isolated log line: the HTTP status
 // and the S3 error code when the error carries a response ("503
 // ServiceUnavailable", code left out when empty), the error's own text
