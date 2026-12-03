@@ -36,9 +36,9 @@ import (
 //
 // Handle returns, with the nodeVerdict, what this task's requests said about
 // the worker's node (runWorker): nodeFailed with the request error only when
-// the HEAD or the relay failed and it was not a 404; nodeAnswered — with a
-// nil error — for everything else: a 404 (the object is gone, the node
-// answered, the row still lands in backup_failed.txt), a rewritten object
+// the HEAD or the relay failed because of the node (no answer, or a 5xx); nodeAnswered — with a
+// nil error — for everything else: a 4xx (the object is gone or the request was refused: the node
+// answered, and the row still lands in backup_failed.txt), a rewritten object
 // (mismatch), a failed ETag verification (the requests succeeded; the copy
 // is bad), and a passed backup. A backup task always opens with a HEAD, so
 // there is no nodeUntested here.
@@ -159,8 +159,8 @@ func (c *BackupChecker) relayMultipart(task BackupTask, size int64) (string, err
 
 // fail writes the task's result files and returns the slow-mode verdict for
 // the request that failed: nodeFailed with the error itself, or nodeAnswered
-// with a nil error when it was a 404 (a missing object is not a failing
-// node, but the node answered).
+// with a nil error for a 4xx (the node is up: the object is gone, or the
+// request was refused).
 func (c *BackupChecker) fail(task BackupTask, stage string, err error) (nodeVerdict, error) {
 	c.out.WriteBackupFailed(task.RawLine)
 	c.out.WriteBackupFailedLog(task.Key, stage, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)

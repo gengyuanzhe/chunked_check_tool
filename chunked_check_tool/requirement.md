@@ -90,7 +90,7 @@ inflight_threshold_sec: 10  # 一个请求发出多少秒还没返回就点名�
 
 ### 其他：
 
-1. **worker 绑定节点与慢速模式**：启动时各 worker 轮询绑定一个 endpoint（`endpoints[i % N]`），一旦确定，worker 发送请求的节点保持固定。请求失败**不重试**，照常记 `list_failed`/`check_failed`/`backup_failed`，不阻塞流程（普通 S3 业务错误 404 一样记失败文件）。同一个 worker 连续失败 `failure_threshold` 次（404 不算）进入**慢速模式**：两次请求之间先等 `slow_mode_interval_sec` 秒，节点应答过一次（成功或 404）就恢复正常速度；不发请求就落定的对象（空对象、没有分段边界的多段对象）既不算失败、也不结束慢速模式，上一项是这类对象时下一项之前也不等。节点的隔离状态显示在进度行上（`nodes_ok=<正常数>/<总数>`，不写地址）；节点被隔离、恢复时 run.log 各记一行，带节点地址。
+1. **worker 绑定节点与慢速模式**：启动时各 worker 轮询绑定一个 endpoint（`endpoints[i % N]`），一旦确定，worker 发送请求的节点保持固定。请求失败**不重试**，照常记 `list_failed`/`check_failed`/`backup_failed`，不阻塞流程（普通 S3 业务错误 404 一样记失败文件）。同一个 worker 连续失败 `failure_threshold` 次（只有节点出故障才算失败：请求没有拿到应答，或者应答是 5xx；404、403 这类 4xx 不算，照常记失败文件）进入**慢速模式**：两次请求之间先等 `slow_mode_interval_sec` 秒，节点应答过一次（成功或任何 4xx）就恢复正常速度；不发请求就落定的对象（空对象、没有分段边界的多段对象）既不算失败、也不结束慢速模式，上一项是这类对象时下一项之前也不等。节点的隔离状态显示在进度行上（`nodes_ok=<正常数>/<总数>`，不写地址）；节点被隔离、恢复时 run.log 各记一行，带节点地址。
 2. **统计 list 的时延和程序运行的总时延**（见上方统计字段）。
 3. **列举/校验失败分流**：列举失败和校验失败**分别**写入 `list_failed.txt` 和 `check_failed.txt`，支持后续另行处理。checker goroutine 绝不因错误退出（否则 `objCh` 无人消费、list worker 永久阻塞）。
 4. **进度打印**：stdout 每 `progress_interval_sec` 秒打印一行进度（默认 10 秒），由一个独立的定时器打，与 worker 数量、处理速度无关——打多勤只由这个间隔决定。行里带上一个间隔以来的速率（`rate=N/s`）、每类 worker 的活跃数（`check_active=忙/总` 这样，「忙」= 手上有活，其余在等任务）和两处排队的长度（`q=pfx:N obj:N`：等列举的目录数、等检查的对象数；结果文件自己的写盘缓冲不报）；有 worker 的一个请求发出超过 `inflight_threshold_sec`（默认 10 秒）还没返回时，紧跟一行 `inflight:` 点名。**以性能优先**：worker 在热路径上只做两次 atomic store（取到活时、做完时），没有锁、没有分配。（2026-12-02 之前是每个 worker 每处理 `progress_interval` 个对象打一行，输出量随并发和速度线性增长。）

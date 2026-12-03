@@ -200,11 +200,15 @@ func TestNodeStatusLogsOnceWhenWorkersOnOneNodeEnterTogether(t *testing.T) {
 	}
 }
 
-// TestSlowModeErrPassesEverythingButA404 — a 404 is a missing object, not a
-// failing node: it must not count toward slow mode. Everything else, with
-// or without an HTTP response, passes through unchanged.
-func TestSlowModeErrPassesEverythingButA404(t *testing.T) {
+// TestSlowModeErrCountsOnlyNodeFaults — only a node in trouble counts toward
+// slow mode: a request that got no HTTP response at all (a timeout, a
+// refused or broken connection) or a 5xx answer. A 4xx answer is a node
+// that is up and refuses this one request — a 404 says the object is gone,
+// a 403 that it may not be read — so it does not count.
+func TestSlowModeErrCountsOnlyNodeFaults(t *testing.T) {
+	err500 := fakeS3Err(500, "InternalError", "", "")
 	err503 := fakeS3Err(503, "SlowDown", "", "")
+	err507 := fakeS3Err(507, "InsufficientStorage", "", "")
 	dial := errors.New("dial tcp 10.0.0.5:9000: connect: connection refused")
 	cases := []struct {
 		name string
@@ -213,7 +217,12 @@ func TestSlowModeErrPassesEverythingButA404(t *testing.T) {
 	}{
 		{"nil", nil, nil},
 		{"404 NoSuchKey", fakeS3Err(404, "NoSuchKey", "", ""), nil},
+		{"403 AccessDenied", fakeS3Err(403, "AccessDenied", "", ""), nil},
+		{"400 BadRequest", fakeS3Err(400, "BadRequest", "", ""), nil},
+		{"416 InvalidRange", fakeS3Err(416, "InvalidRange", "", ""), nil},
+		{"500 InternalError", err500, err500},
 		{"503 SlowDown", err503, err503},
+		{"507 InsufficientStorage", err507, err507},
 		{"deadline exceeded", context.DeadlineExceeded, context.DeadlineExceeded},
 		{"dial refused", dial, dial},
 	}
@@ -454,10 +463,11 @@ func err503s(n int) []error {
 
 // TestCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode — the
 // verdict and the error Handle returns are exactly what drives the worker's
-// slow mode: nodeFailed with the request error when a request error settled
-// the task into check_failed.txt; nodeAnswered with a nil error when the
-// node answered — a clean object, or a 404 (a missing object still lands in
-// check_failed.txt but the node is up); nodeUntested when the task was
+// slow mode: nodeFailed with the request error when the node failed a
+// request (a 5xx, or no answer) and the task landed in check_failed.txt;
+// nodeAnswered with a nil error when the node answered — a clean object, or
+// a 4xx (a missing object or a refused request still lands in
+// check_failed.txt, but the node is up); nodeUntested when the task was
 // settled with no request at all (an empty object; a multipart object
 // without part offsets in multipart_check_mode 0).
 func TestCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *testing.T) {
@@ -478,6 +488,13 @@ func TestCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *testing.
 		{
 			name:        "404 NoSuchKey",
 			err:         fakeS3Err(404, "NoSuchKey", "", ""),
+			task:        VerifyTask{Key: "path/obj", ETag: "0123456789abcdef0123456789abcdef", Size: 1},
+			wantVerdict: nodeAnswered,
+			wantFailed:  true,
+		},
+		{
+			name:        "403 AccessDenied",
+			err:         fakeS3Err(403, "AccessDenied", "", ""),
 			task:        VerifyTask{Key: "path/obj", ETag: "0123456789abcdef0123456789abcdef", Size: 1},
 			wantVerdict: nodeAnswered,
 			wantFailed:  true,
@@ -567,6 +584,41 @@ func TestRunCheckWorkerOneSuccessEndsTheSlowMode(t *testing.T) {
 	}
 	if got := s.Snapshot().OkObjects; got != 2 {
 		t.Errorf("ok_obj = %d, want 2 (the two objects after the script runs out)", got)
+	}
+}
+
+// TestRunCheckWorkerRefusedRequestsDoNotSlowTheWorker — a 403 is the node
+// refusing a request, not a node in trouble: five objects whose GETs all
+// answer 403 land in check_failed.txt at full speed. The worker never
+// enters slow mode, no gap waits, and its node is never isolated. (Counting
+// refusals would slow a healthy worker to one request per interval and show
+// a healthy node as isolated, as soon as one prefix holds three of them in
+// a row.)
+func TestRunCheckWorkerRefusedRequestsDoNotSlowTheWorker(t *testing.T) {
+	logs := captureLogs(t)
+	cfg := &Config{OutputDir: t.TempDir(), IsCheck: true}
+	nodes := newNodeStatus([]string{"10.0.0.5:9000"})
+	slow := &slowMode{threshold: 3, interval: 100 * time.Millisecond, nodes: nodes, worker: "check-0"}
+	refused := fakeS3Err(403, "AccessDenied", "", "")
+	errs := make([]error, 5)
+	for i := range errs {
+		errs[i] = refused
+	}
+	reqs, s := runCheckWorkerOver(t, cfg, errs, slow, regularTasks(5))
+	if got := gapsBetween(reqs.recorded(), slow.interval); !slices.Equal(got, []string{"short", "short", "short", "short"}) {
+		t.Errorf("gaps between requests = %v, want four short ones (a refused request does not put the worker in slow mode)", got)
+	}
+	if got := s.Snapshot().CheckFailed; got != 5 {
+		t.Errorf("check_failed = %d, want 5 (a refused object is still a failed check)", got)
+	}
+	if slow.inSlow {
+		t.Error("the worker is in slow mode after five refusals, want full speed")
+	}
+	if got, want := nodes.Counts(), (NodeStatus{OK: 1, Total: 1}); got != want {
+		t.Errorf("nodes = %v, want %v (a node that refuses requests is up)", got, want)
+	}
+	if strings.Contains(logs.String(), "isolated") {
+		t.Errorf("run.log has an isolated line for a node that is up:\n%s", logs.String())
 	}
 }
 
@@ -757,10 +809,11 @@ func TestRunCheckWorkerCountsAFailedMultipartObjectOnce(t *testing.T) {
 
 // TestBackupCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode —
 // the verdict and the error Handle returns are exactly what drives the
-// worker's slow mode: nodeFailed with the request error only when the HEAD or
-// the relay failed with something other than a 404. A 404 — of the HEAD or of
-// the relay's download — still lands the row in backup_failed.txt but the
-// node answered (nodeAnswered, nil); a rewritten object (mismatch) and a copy
+// worker's slow mode: nodeFailed with the request error only when the HEAD
+// or the relay failed because of the node (a 5xx, or no answer). A 4xx — a
+// 404 or a 403, of the HEAD or of the relay's download — still lands the row
+// in backup_failed.txt but the node answered (nodeAnswered, nil); a rewritten
+// object (mismatch) and a copy
 // whose ETag disagrees with the source's (stage=etag) are settled with every
 // request answered (nodeAnswered). A backup task always opens with a HEAD, so
 // no row here returns nodeUntested.
@@ -792,6 +845,23 @@ func TestBackupCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *te
 			f: &FakeS3{
 				Heads:       map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body))}},
 				DownloadErr: fakeS3Err(404, "NoSuchKey", "", ""),
+			},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeAnswered,
+			file:        "backup_failed.txt",
+		},
+		{
+			name:        "head 403 AccessDenied",
+			f:           &FakeS3{HeadErr: fakeS3Err(403, "AccessDenied", "", "")},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj"},
+			wantVerdict: nodeAnswered,
+			file:        "backup_failed.txt",
+		},
+		{
+			name: "relay 403 AccessDenied",
+			f: &FakeS3{
+				Heads:       map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body))}},
+				DownloadErr: fakeS3Err(403, "AccessDenied", "", ""),
 			},
 			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
 			wantVerdict: nodeAnswered,

@@ -133,10 +133,11 @@ func (c *Checker) SetJournal(j *JournalTracker) {
 //
 // The returned nodeVerdict and error tell the worker's slow mode what this
 // task's requests said about its node (runWorker): nodeFailed with the
-// request error exactly when one settled the task into check_failed.txt or
-// mp_check_failed.txt and it was not a 404; nodeAnswered — with a nil error —
-// when the node answered (clean, corrupted, or a 404: the object is gone
-// but the node is up, and the task is still written to its failure file);
+// request error exactly when the node failed a request (no answer, or a 5xx)
+// and that settled the task into check_failed.txt or mp_check_failed.txt;
+// nodeAnswered — with a nil error — when the node answered (clean,
+// corrupted, or a 4xx: the object is gone or the request was refused, the
+// node is up, and the task is still written to its failure file);
 // nodeUntested when the task was settled without a request at all — an
 // empty object, or a multipart object without part offsets — which neither
 // fails the node nor ends slow mode. Under HeadFirst the HEAD is answered
@@ -279,9 +280,10 @@ func offsetsFitSize(offs []int64, size int64) bool {
 //
 // It returns, with the nodeVerdict, what this task's requests said about the
 // worker's node (see Handle): nodeFailed with the request error exactly when
-// a part/whole-object probe error routed the task to check_failed.txt or
-// mp_check_failed.txt and it was not a 404; nodeAnswered when the node
-// answered (clean, corrupted, or a 404); nodeUntested when the object was
+// the node failed a request (no answer, or a 5xx) and a part/whole-object
+// probe error routed the task to check_failed.txt or mp_check_failed.txt;
+// nodeAnswered when the node answered (clean, corrupted, or a 4xx);
+// nodeUntested when the object was
 // recorded unverified with no request at all (multipart without offsets).
 func (c *Checker) verify(task VerifyTask, headAnswered bool) (nodeVerdict, error) {
 	if task.IsMultipart && len(task.Offsets) == 0 {

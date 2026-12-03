@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"log"
-	"net/http"
 	"sync/atomic"
 	"time"
 )
@@ -83,8 +82,9 @@ func (n *nodeStatus) Counts() NodeStatus {
 // reaches threshold the worker is in slow mode: it waits interval before
 // each next item instead of hammering its node at full speed and carrying
 // every failure to the result files. One success resets the count and ends
-// the waiting. What counts as a failure is the caller's call: 404s are
-// filtered out beforehand (slowModeErr).
+// the waiting. What counts as a failure is decided beforehand by
+// slowModeErr: only a node in trouble (no answer, or a 5xx), never a 4xx
+// answer.
 //
 // Only the worker itself reads and writes these fields, so they need no
 // synchronization; nodes is the one shared thing, and it is atomic inside.
@@ -161,12 +161,15 @@ func (s *slowMode) wait() {
 	}
 }
 
-// slowModeErr maps a request error onto the slow-mode decision: a 404 is a
-// missing object, not a failing node, so it counts as no failure (nil).
-// Everything else — 5xx, timeouts, connection errors — is a failure and
-// passes through unchanged.
+// slowModeErr maps a request error onto the slow-mode decision. Only a node
+// in trouble counts: a request that got no HTTP response at all (a timeout,
+// a refused or broken connection) or a 5xx answer is a failure and passes
+// through unchanged. A 4xx answer is not (nil): the node is up and refused
+// this one request — a 404 says the object is gone, a 403 that it may not be
+// read. Slowing down would not help a node that answers, and a worker that
+// counted refusals would crawl as soon as one prefix held three in a row.
 func slowModeErr(err error) error {
-	if extractHTTPStatusCode(err) == http.StatusNotFound {
+	if status := extractHTTPStatusCode(err); status != 0 && status < 500 {
 		return nil
 	}
 	return err
@@ -186,20 +189,22 @@ const (
 	// about the node: no failure, and no success that would end slow mode.
 	nodeUntested nodeVerdict = iota
 	// nodeAnswered: the node answered a request — with what the task needed,
-	// or with a 404 (the object is gone, the node is up). It counts as a
-	// success: it clears the failure count and ends slow mode.
+	// or with a 4xx (the object is gone, or the request was refused: the node
+	// is up). It counts as a success: it clears the failure count and ends
+	// slow mode.
 	nodeAnswered
-	// nodeFailed: a request failed and it was not a 404; the error returned
-	// with it is the one that counts toward slow mode.
+	// nodeFailed: the node failed a request — no answer at all, or a 5xx;
+	// the error returned with it is the one that counts toward slow mode.
 	nodeFailed
 )
 
-// verdictFromErr maps one request error onto the slow-mode verdict: a 404
-// means the node answered (the object is gone, the node is up) —
-// nodeAnswered with a nil error, which clears the failure count exactly
-// like a success; anything else is a failing node — nodeFailed with the
-// error itself, which counts toward slow mode. Call it with a real request
-// error only (a nil error would read as nodeAnswered).
+// verdictFromErr maps one request error onto the slow-mode verdict: a 4xx
+// means the node answered (the object is gone, or the request was refused:
+// the node is up) — nodeAnswered with a nil error, which clears the failure
+// count exactly like a success; a node in trouble — no answer at all, or a
+// 5xx — is nodeFailed with the error itself, which counts toward slow mode.
+// Call it with a real request error only (a nil error would read as
+// nodeAnswered).
 func verdictFromErr(err error) (nodeVerdict, error) {
 	if slowModeErr(err) == nil {
 		return nodeAnswered, nil
@@ -226,7 +231,7 @@ func (v nodeVerdict) String() string {
 // exactly while it has a task in hand, so one waiting in slow mode (in
 // slow.wait, or for the next task) is not busy. What handle reports about
 // the node drives the slow mode: nodeFailed calls slow.failed with the
-// error that counts, nodeAnswered calls slow.succeeded (a 404 is an answer
+// error that counts, nodeAnswered calls slow.succeeded (any 4xx is an answer
 // too, so it clears the count like a success), and nodeUntested — a task
 // settled without a request — does neither: the streak and slow mode stay
 // as they were. busy and slow may both be nil: no activity row, no counting,

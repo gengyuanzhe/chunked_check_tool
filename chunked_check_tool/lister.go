@@ -202,7 +202,7 @@ func (l *Lister) recordListFailure(prefix, marker string, err error) {
 //
 // The returned error is the one that counts toward the worker's slow mode:
 // the LIST error of the page that did not complete, filtered by slowModeErr
-// (a 404 is a missing object, not a failing node, and settles as nil).
+// (a 4xx is the node refusing the request, not a failing node, and settles as nil).
 // Every other ending — a prefix listed to its last page — returns nil.
 func (l *Lister) processPrefix(prefix, initialMarker string, objCh chan<- VerifyTask, s3 S3API) error {
 	marker := initialMarker
