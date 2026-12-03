@@ -542,13 +542,10 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 		go func(w S3API, i int) {
 			defer wg.Done()
 			c := NewBackupChecker(w, out, stats, cfg)
-			for task := range ch {
-				// Busy from one object to the next: a worker outside these
-				// two calls is waiting for work.
-				backupBusy.begin(i)
-				c.Handle(task)
-				backupBusy.end(i)
-			}
+			// runWorker owns the busy marking around each task and feeds
+			// Handle's error into the slow mode; the slow mode is not
+			// wired up yet, so slow is nil for now.
+			runWorker(ch, c.Handle, backupBusy, i, nil)
 		}(workerS3, i)
 	}
 

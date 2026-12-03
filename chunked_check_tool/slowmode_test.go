@@ -287,6 +287,24 @@ func (r *rangeGetRecorder) RangeGetAt(ctx context.Context, key string, offset, l
 
 var _ S3API = (*rangeGetRecorder)(nil)
 
+// headRecorder is the S3API double of the backup-worker tests: a FakeS3
+// whose HeadObject goes through the callLog — every call is recorded, and
+// answered with the scripted error or, once the script has run out, with
+// the FakeS3's own answer.
+type headRecorder struct {
+	*FakeS3
+	log *callLog
+}
+
+func (r *headRecorder) HeadObject(ctx context.Context, key string) (string, int64, error) {
+	if err := r.log.arrive(); err != nil {
+		return "", 0, err
+	}
+	return r.FakeS3.HeadObject(ctx, key)
+}
+
+var _ S3API = (*headRecorder)(nil)
+
 // gapsBetween labels the gap between each pair of neighbouring request
 // times: "short" when it is under interval, "wait" when it is at least
 // interval — the wait a worker in slow mode added between two requests.
@@ -320,6 +338,35 @@ func runCheckWorkerOver(t *testing.T, cfg *Config, errs []error, slow *slowMode,
 	reqs := &callLog{errs: errs}
 	c := NewChecker(&rangeGetRecorder{FakeS3: &FakeS3{}, log: reqs}, out, s, cfg)
 	ch := make(chan VerifyTask, len(tasks))
+	for _, task := range tasks {
+		ch <- task
+	}
+	close(ch)
+	runWorker(ch, c.Handle, nil, 0, slow)
+	if err := out.Close(); err != nil {
+		t.Fatalf("close output: %v", err)
+	}
+	return reqs, s
+}
+
+// runBackupWorkerOver pushes the tasks through one backup worker — the
+// synchronous runWorker the tests stand in for the goroutine runBackup
+// starts — then closes the output so the result files are on disk. Every
+// HeadObject is recorded in the callLog and answered per errs, or by the
+// FakeS3 itself once the script has run out. It returns the request log
+// and the stats the worker filled.
+func runBackupWorkerOver(t *testing.T, f *FakeS3, errs []error, slow *slowMode, tasks []BackupTask) (*callLog, *Stats) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &Config{OutputDir: dir, BackupOutputDir: dir, BackupBucket: "dstbucket"}
+	out, err := NewBackupOutput(cfg, "mybucket")
+	if err != nil {
+		t.Fatalf("NewBackupOutput: %v", err)
+	}
+	s := NewStats()
+	reqs := &callLog{errs: errs}
+	c := NewBackupChecker(&headRecorder{FakeS3: f, log: reqs}, out, s, cfg)
+	ch := make(chan BackupTask, len(tasks))
 	for _, task := range tasks {
 		ch <- task
 	}
@@ -498,5 +545,120 @@ func TestRunCheckWorkerCountsAFailedMultipartObjectOnce(t *testing.T) {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("mp_check_failed.txt missing %q; content:\n%s", want, data)
 		}
+	}
+}
+
+// TestBackupCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode —
+// the error Handle returns is exactly the one that counts toward the
+// worker's slow mode: non-nil only when the HEAD was a request error. A
+// 404 still lands the row in backup_failed.txt but is a missing object,
+// not a failing node; a rewritten object (mismatch) and a copy whose ETag
+// disagrees with the source's (stage=etag) are settled without any request
+// failing.
+func TestBackupCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *testing.T) {
+	body := []byte("hello backup world")
+	cases := []struct {
+		name    string
+		f       *FakeS3
+		task    BackupTask
+		wantErr bool
+		file    string // the result file that holds the task's raw line
+	}{
+		{
+			name:    "head 503 SlowDown",
+			f:       &FakeS3{HeadErr: fakeS3Err(503, "SlowDown", "", "")},
+			task:    BackupTask{Key: "obj", RawLine: "mybucket|obj"},
+			wantErr: true,
+			file:    "backup_failed.txt",
+		},
+		{
+			name: "head 404 NoSuchKey",
+			f:    &FakeS3{HeadErr: fakeS3Err(404, "NoSuchKey", "", "")},
+			task: BackupTask{Key: "obj", RawLine: "mybucket|obj"},
+			file: "backup_failed.txt",
+		},
+		{
+			name: "head etag differs from the row's",
+			f:    &FakeS3{Heads: map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body))}}},
+			task: BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: "0123456789abcdef0123456789abcdef"},
+			file: "mismatch.txt",
+		},
+		{
+			name: "copy etag differs from the source's",
+			f: &FakeS3{
+				Heads:       map[string]HeadInfo{"obj": {ETag: "00000000000000000000000000000000", Size: int64(len(body))}},
+				RelayBodies: map[string][]byte{"obj": body},
+			},
+			// The row carries the bogus source ETag so the relay happens; the
+			// copy's real MD5 then disagrees with it.
+			task: BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: "00000000000000000000000000000000"},
+			file: "backup_failed.txt",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, dir, flush := newBackupTestEnv(t, tc.f)
+			got := c.Handle(tc.task)
+			flush()
+			if (got != nil) != tc.wantErr {
+				t.Errorf("Handle returned %v, want an error: %v", got, tc.wantErr)
+			}
+			if data := readBackupFile(t, dir, tc.file); data != tc.task.RawLine+"\n" {
+				t.Errorf("%s = %q, want the raw line %q", tc.file, data, tc.task.RawLine)
+			}
+		})
+	}
+}
+
+// TestRunBackupWorkerSlowsDownAfterFailuresInARow — five objects whose
+// every HEAD fails with a 503: the first two gaps between requests stay
+// short, and from the third failure in a row on (threshold 3) each next
+// request waits a full interval first.
+func TestRunBackupWorkerSlowsDownAfterFailuresInARow(t *testing.T) {
+	f := &FakeS3{HeadErr: fakeS3Err(503, "SlowDown", "", "")}
+	slow := &slowMode{threshold: 3, interval: 100 * time.Millisecond}
+	tasks := make([]BackupTask, 0, 5)
+	for i := 0; i < 5; i++ {
+		tasks = append(tasks, BackupTask{Key: fmt.Sprintf("obj-%d", i), RawLine: fmt.Sprintf("mybucket|obj-%d", i)})
+	}
+	reqs, s := runBackupWorkerOver(t, f, nil, slow, tasks)
+	if got := gapsBetween(reqs.recorded(), 100*time.Millisecond); !slices.Equal(got, []string{"short", "short", "wait", "wait"}) {
+		t.Errorf("gaps between requests = %v, want [short short wait wait]", got)
+	}
+	if n := len(reqs.recorded()); n != 5 {
+		t.Errorf("requests = %d, want 5 (one per object)", n)
+	}
+	if got := s.Snapshot().BackupFailed; got != 5 {
+		t.Errorf("backup_failed = %d, want 5", got)
+	}
+}
+
+// TestRunBackupWorkerOneSuccessEndsTheSlowMode — three failures in a row put
+// the worker in slow mode (the third gap is a wait); the fourth object backs
+// up, which ends it: the fifth request goes out with no wait, and the two
+// objects that back up are counted ok.
+func TestRunBackupWorkerOneSuccessEndsTheSlowMode(t *testing.T) {
+	body := []byte("relay me")
+	f := &FakeS3{
+		Heads:       map[string]HeadInfo{},
+		RelayBodies: map[string][]byte{},
+	}
+	tasks := make([]BackupTask, 0, 5)
+	for i := 0; i < 5; i++ {
+		key := fmt.Sprintf("obj-%d", i)
+		f.Heads[key] = HeadInfo{ETag: md5Hex(body), Size: int64(len(body))}
+		f.RelayBodies[key] = body
+		tasks = append(tasks, BackupTask{Key: key, RawLine: "mybucket|" + key, ETag: md5Hex(body)})
+	}
+	slow := &slowMode{threshold: 3, interval: 100 * time.Millisecond}
+	reqs, s := runBackupWorkerOver(t, f, err503s(3), slow, tasks)
+	if got := gapsBetween(reqs.recorded(), 100*time.Millisecond); !slices.Equal(got, []string{"short", "short", "wait", "short"}) {
+		t.Errorf("gaps between requests = %v, want [short short wait short]", got)
+	}
+	if got := s.Snapshot().BackupFailed; got != 3 {
+		t.Errorf("backup_failed = %d, want 3 (the scripted HEAD failures)", got)
+	}
+	if got := s.Snapshot().BackupOk; got != 2 {
+		t.Errorf("backup_ok = %d, want 2 (the two objects after the script runs out)", got)
 	}
 }
