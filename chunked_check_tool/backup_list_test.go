@@ -54,6 +54,58 @@ func TestCopyBackupListLeavesNoListWhenTheSourceCannotBeRead(t *testing.T) {
 	assertFileAbsent(t, dir, backupListName+".tmp")
 }
 
+// TestPutBackupListWritesTheRemovedCheckpointToDiskBeforeTheNewListAppears
+// — after a power loss the directory must never hold the new list together
+// with the checkpoint of the old one, which would send the next run past
+// rows of the new list that were never handled. So the removal of the
+// checkpoint is made durable (the directory is fsynced) before the rename
+// that puts the new list in place.
+func TestPutBackupListWritesTheRemovedCheckpointToDiskBeforeTheNewListAppears(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, backupListName, "old\n")
+	writeFile(t, dir, backupCheckpointName, "7\n")
+	var syncs []string
+	backupDirSync = func(d string) error {
+		syncs = append(syncs, d)
+		if _, err := os.Stat(filepath.Join(d, backupCheckpointName)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the directory was fsynced while the old checkpoint was still in it (stat error: %v)", err)
+		}
+		if got := readTestFile(t, d, backupListName); got != "old\n" {
+			t.Errorf("the list is %q when the directory is fsynced; want the old one still, %q", got, "old\n")
+		}
+		return nil
+	}
+	t.Cleanup(func() { backupDirSync = fsyncDir })
+
+	if err := putBackupList(dir, func(w *bufio.Writer) error {
+		_, err := w.WriteString("new\n")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(syncs) != 1 || syncs[0] != dir {
+		t.Fatalf("the directory was fsynced at %v; want once, %s", syncs, dir)
+	}
+	assertFileContent(t, dir, backupListName, "new\n")
+}
+
+// TestPutBackupListGoesOnWhenTheDirectoryCannotBeFsynced — not every
+// filesystem lets a directory be fsynced. That costs the guarantee above,
+// not the run.
+func TestPutBackupListGoesOnWhenTheDirectoryCannotBeFsynced(t *testing.T) {
+	dir := t.TempDir()
+	backupDirSync = func(string) error { return errors.New("operation not supported") }
+	t.Cleanup(func() { backupDirSync = fsyncDir })
+
+	if err := putBackupList(dir, func(w *bufio.Writer) error {
+		_, err := w.WriteString("new\n")
+		return err
+	}); err != nil {
+		t.Fatalf("putting the list failed because the directory could not be fsynced: %v", err)
+	}
+	assertFileContent(t, dir, backupListName, "new\n")
+}
+
 func TestPutBackupListRemovesTheCheckpointAfterTheNewListIsWritten(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, backupCheckpointName, "7\n")

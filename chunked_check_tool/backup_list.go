@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,8 +27,10 @@ const backupListName = "backup_list.txt"
 // The directory's checkpoint is removed between the two steps, after the
 // new list is complete and before it is visible. The checkpoint describes
 // the list that was there; left in place beside a new, shorter list it
-// would send the next run past rows that were never handled. When the
-// write fails nothing changes: the old list and its checkpoint both stay.
+// would send the next run past rows that were never handled. The removal
+// is made durable before the list is renamed, so that a power loss cannot
+// leave the new list beside the old checkpoint. When the write fails
+// nothing changes: the old list and its checkpoint both stay.
 func putBackupList(dir string, write func(w *bufio.Writer) error) error {
 	path := filepath.Join(dir, backupListName)
 	tmp := path + ".tmp"
@@ -53,7 +56,31 @@ func putBackupList(dir string, write func(w *bufio.Writer) error) error {
 	if err := os.Remove(filepath.Join(dir, backupCheckpointName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	// A filesystem that cannot fsync a directory costs the guarantee above,
+	// not the run: the failure is logged, as the journal logs the failure of
+	// its own directory fsync.
+	if err := backupDirSync(dir); err != nil {
+		log.Printf("backup: fsync %s: %v", dir, err)
+	}
 	return os.Rename(tmp, path)
+}
+
+// backupDirSync makes the directory's latest change — for putBackupList, the
+// removal of a file — reach the disk. A var so tests can observe the call
+// and fail it.
+var backupDirSync = fsyncDir
+
+// fsyncDir fsyncs the directory dir.
+func fsyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		d.Close()
+		return err
+	}
+	return d.Close()
 }
 
 // copyBackupList makes <dir>/backup_list.txt a copy of src.
