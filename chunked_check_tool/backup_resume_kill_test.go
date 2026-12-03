@@ -278,11 +278,13 @@ func TestBackupRunSurvivesKillAndResumesToEnd(t *testing.T) {
 	// 1. A fresh backup, killed once its checkpoint has passed row 30 while
 	// the GET of row 31 is still held.
 	const done = backupKillHeldRow - 1 // the row the checkpoint has reached when the kill lands
+	// Every checkpoint written says so in the log, naming its row. The line
+	// comes after the file, so waiting for it waits for both.
+	checkpointLine := "backup: checkpoint " + filepath.Join(outDir, backupCheckpointName) + ": row "
 	f.setHold(true)
 	first := startBackupRound(t, work, "first", "-c", cfgPath, "-bkt", "srcbucket", "-backup-file", input)
-	waitUntil(t, first, "the fake to hold row 31 and the checkpoint to reach row 30", func() bool {
-		at, err := readBackupCheckpoint(outDir)
-		return f.isHolding() && err == nil && at == done
+	waitUntil(t, first, "the fake to hold row 31 and the checkpoint line for row 30", func() bool {
+		return f.isHolding() && strings.Contains(first.output(), checkpointLine+"30\n")
 	})
 	if err := first.cmd.Process.Kill(); err != nil {
 		t.Fatalf("kill the first run: %v", err)
@@ -322,6 +324,11 @@ func TestBackupRunSurvivesKillAndResumesToEnd(t *testing.T) {
 	}
 	if out := second.output(); !strings.Contains(out, "read: 30") || !strings.Contains(out, "backup_ok: 30") {
 		t.Errorf("the resumed run's output lacks read: 30 and backup_ok: 30:\n%s", out)
+	}
+	// Its last checkpoint, written once every row of its list is handled,
+	// is row 30 of that list; the log says so.
+	if out := second.output(); !strings.Contains(out, checkpointLine+"30\n") {
+		t.Errorf("the resumed run's output has no checkpoint line for row 30, its last checkpoint:\n%s", out)
 	}
 
 	// Every object of the list is in the backup bucket, but the one the

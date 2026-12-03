@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"log"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -237,6 +239,38 @@ func TestBackupCheckpointsStopWritesTheLastCheckpoint(t *testing.T) {
 	}
 	if spy.flushes != 1 {
 		t.Fatalf("results flushed %d times; want once, for the last checkpoint", spy.flushes)
+	}
+}
+
+// TestBackupCheckpointWriteLogsTheRow — every checkpoint written says in
+// run.log which row it names, as a journal snapshot has its line: short of
+// opening the file, a backup gives no sign of how far its checkpoint is. A
+// checkpoint that could not be written logs no such line; its caller logs
+// that it was not written.
+func TestBackupCheckpointWriteLogsTheRow(t *testing.T) {
+	var logs bytes.Buffer
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(oldWriter); log.SetFlags(oldFlags) })
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, backupCheckpointName)
+	c := newBackupCheckpoints(path, time.Second, trackerHandledThrough(8), &flushSpy{dir: dir})
+	if err := c.write(); err != nil {
+		t.Fatal(err)
+	}
+	if want := "backup: checkpoint " + path + ": row 8\n"; logs.String() != want {
+		t.Errorf("log = %q, want exactly %q", logs.String(), want)
+	}
+
+	logs.Reset()
+	c = newBackupCheckpoints(path, time.Second, trackerHandledThrough(12), &flushSpy{dir: dir, err: errors.New("disk full")})
+	if err := c.write(); err == nil {
+		t.Fatal("write succeeded although the result files could not be flushed")
+	}
+	if logs.Len() != 0 {
+		t.Errorf("a checkpoint that was not written logged %q", logs.String())
 	}
 }
 

@@ -183,7 +183,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
    - 多段对象：按行内 offsets 分段，第 i 段 = `[offset_i, offset_{i+1})`，末段到对象末尾；逐段流式 GET → UploadPart，最后 CompleteMultipartUpload
    - 目标 key 与源 key 相同，直接放 `backup_bucket` 根
 5. ETag 终验：中转完成后比对目标 ETag 与 HEAD 源 ETag，不一致 → `backup_failed.txt`（坏副本保留在目标桶留证据）。多段对象按原始段边界重新分段上传，字节保真时目标 ETag 与源完全相同（`MD5(各段MD5)-N`），任一段损坏/截断都会被检出
-6. 运行中每隔 `backup_checkpoint_interval_sec`（默认 60 秒）写一次 checkpoint：先把结果文件写到磁盘，再把「清单里这个行号之前的行都已处理完」记进结果目录下的 `backup_checkpoint.txt`；全部做完后再写最后一次。进程被杀后用 `-resume-backup` 从这个行号之后接着备份（见下文「备份被中断后的续跑」）
+6. 运行中每隔 `backup_checkpoint_interval_sec`（默认 60 秒）写一次 checkpoint：先把结果文件写到磁盘，再把「清单里这个行号之前的行都已处理完」记进结果目录下的 `backup_checkpoint.txt`；全部做完后再写最后一次。每写成功一次，`run.log` 里有一行 `backup: checkpoint <结果目录>/backup_checkpoint.txt: row N`，N 是这次写进去的行号。进程被杀后用 `-resume-backup` 从这个行号之后接着备份（见下文「备份被中断后的续跑」）
 
 约束与说明：
 
@@ -321,6 +321,8 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 - `-check-file`：重跑原输入文件，或用结果文件求差集只跑没有定论的对象（见上文「kill -9 后的续跑」）
 
 S3 扫描的汇总最后一行是 `journal_snapshot_failed: N`，即这一轮写快照失败的次数。不是 0 时到 `run.log` 里找 `journal: snapshot` 的错误行：这一轮的 `check_checkpoint.txt` 可能是旧的，也可能根本不存在。
+
+备份模式（`-backup-file`、`-resume-backup`）每写成功一次 checkpoint，`run.log` 里有一行 `backup: checkpoint <结果目录>/backup_checkpoint.txt: row N`，N 是这次写进去的行号。备份被杀之后看它最后一行，就知道 checkpoint 到了第几行。写不出来的那次是一行 `backup: checkpoint not written: …`，上一个 checkpoint 保留。
 
 **跨轮合并**：`output_dir_timestamp` 默认 true，每轮（含每轮补跑）独立目录；逻辑结果 = 跨目录并集，收敛判据 = 最新一轮失败文件为空。备份续跑是例外：续跑不重试 checkpoint 之前的失败行，每个被杀轮次目录里的 `backup_failed.txt` 都要各自重试（见「备份被中断后的续跑」）。最终备份输入：
 

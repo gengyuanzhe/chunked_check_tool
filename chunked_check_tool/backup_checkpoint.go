@@ -149,6 +149,10 @@ func newBackupCheckpoints(path string, interval time.Duration, rows *rowTracker,
 // result lines that never reached the disk — a failure that leaves no
 // trace, on a row the next run skips. When the results cannot be written
 // the checkpoint stays where it was.
+//
+// A checkpoint that is written says so in the log, naming its row: it is
+// the only place a running backup shows how far its checkpoint is, and
+// after a kill it is what tells how far the killed run had got.
 func (c *backupCheckpoints) write() error {
 	row := c.rows.safeRow()
 	if err := c.out.FlushAndSync(); err != nil {
@@ -157,6 +161,7 @@ func (c *backupCheckpoints) write() error {
 	if err := writeCheckpoint(c.path, row); err != nil {
 		return fmt.Errorf("write %s: %w", c.path, err)
 	}
+	log.Printf("backup: checkpoint %s: row %d", c.path, row)
 	return nil
 }
 
