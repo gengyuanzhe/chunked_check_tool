@@ -332,7 +332,8 @@ git commit -m "feat(progress): print nodes_ok=<not isolated>/<total> on the prog
 ### Task 5: 检查 worker 的慢速模式
 
 **Files:**
-- Modify: `checker.go`（`Handle` 的三处失败返回、新函数 `runCheckWorker`）
+- Modify: `checker.go`（`Handle` 的三处失败返回）
+- Modify: `slowmode.go`（新函数 `runWorker`）
 - Modify: `main.go`（`run` 里检查 worker 的循环）
 - Test: `slowmode_test.go`
 
@@ -340,23 +341,22 @@ git commit -m "feat(progress): print nodes_ok=<not isolated>/<total> on the prog
 - Consumes: Task 3 的 `slowMode`、`slowModeErr`。
 - Produces（Task 8 依赖）：
   - `func (c *Checker) Handle(task VerifyTask) error`：任务因请求出错写进了 `check_failed.txt` 或 `mp_check_failed.txt` 时返回 `slowModeErr(err)`，其余情况返回 nil
-  - `func runCheckWorker(ch <-chan VerifyTask, c *Checker, busy *workerPool, i int, slow *slowMode)`：循环到 `ch` 关闭为止。每一圈先 `slow.wait()`，再取任务，取到后在 `busy.begin(i)` 和 `busy.end(i)` 之间调 `c.Handle`；返回的 error 不是 nil 就 `slow.failed(err)`，否则 `slow.succeeded()`。`busy`、`slow` 都可以是 nil。
+  - `func runWorker[T any](ch <-chan T, handle func(T) error, busy *workerPool, i int, slow *slowMode)`（放在 `slowmode.go`，检查 worker 和备份 worker 共用）：循环到 `ch` 关闭为止。每一圈先 `slow.wait()`，再取任务，取到后在 `busy.begin(i)` 和 `busy.end(i)` 之间调 `handle(task)`；返回的 error 不是 nil 就 `slow.failed(err)`，否则 `slow.succeeded()`。`busy`、`slow` 都可以是 nil。
 
 - [ ] **Step 1: 写失败的测试**（都在 `slowmode_test.go`）
 
-先写一个测试替身，后面的测试都用它：
+先写测试替身的公共部分，Task 6、Task 7 也用它：
 
 ```go
-// getScript 按顺序决定每个 range GET 是出错还是正常返回，并记下每个请求到达的时刻。
-type getScript struct {
-	*FakeS3
-	errs  []error // 每个 range GET 一个，按顺序；nil 表示正常返回
+// callLog 是下面几个测试替身共用的部分：记下每个请求到达的时刻，并按顺序交出脚本里的出错。
+type callLog struct {
+	errs  []error // 每个请求一个，按顺序；nil 表示不出错，用完之后也不再出错
 	mu    sync.Mutex
 	times []time.Time
 }
 ```
 
-再写一个辅助函数 `gapsBetween(times []time.Time) []time.Duration`。
+在它上面给要记时刻的方法各写一个薄包装（本任务是在 `RangeGetAt` 上），「记时刻、按脚本出错」的逻辑只写一份。再写一个辅助函数 `gapsBetween(times []time.Time, interval time.Duration) []string`：相邻两次请求的间隔不到 `interval` 记 `"short"`，否则记 `"wait"`。
 
 `TestCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode`（照 `checker_test.go:143-160` 的写法建 `Output` 和任务）：
 
@@ -377,20 +377,20 @@ want := []string{"short", "short", "wait", "wait"}
 
 `TestRunCheckWorkerA404RestartsTheFailureStreak`：`errs` 是 503、503、404、503、503。5 个对象，4 个间隔都是 `short`。
 
-`TestRunCheckWorkerCountsAFailedMultipartObjectOnce`：4 个多段对象，`Offsets` 是 `[]int64{0, 5}`（每个对象 2 次请求），每次请求都返回 503。按对象算的间隔是 `short, short, wait, wait`。
+`TestRunCheckWorkerCountsAFailedMultipartObjectOnce`：4 个多段对象，`Offsets` 是 `[]int64{0, 5}`，`Size` 是 10；每个 GET 都返回 503。第一段读失败，这个对象就定了，所以每个对象只发 1 个请求，一共 4 个请求、3 个间隔，期望是 `short, short, wait`。它钉的是：多段对象的分段检查失败（写进 `mp_check_failed.txt` 的那条路）同样计入连续失败。
 
 「等待中的 worker 在进度行里不算忙」这一条不在单元测试里钉，由 Task 8 的 `TestRunCheckFileEndsWhileItsWorkerIsInSlowMode` 对着完整的 `run()` 钉。
 
 - [ ] **Step 2: 跑测试，确认失败**
 
 Run: `/Users/gengyuanzhe/sdk/go1.27.1/bin/go test -run 'TestCheckerHandleReturnsOnly|TestRunCheckWorker' -count=1 .`
-Expected: 编译不过（`Handle` 没有返回值、`runCheckWorker` 不存在）。
+Expected: 编译不过（`Handle` 没有返回值、`runWorker` 不存在）。
 
 - [ ] **Step 3: 实现**
 
 - `Checker.Handle` 加返回值 `error`，类型注释里写明返回值的含义。三处写失败文件的地方（`-check-file` 的 HEAD 失败两处、探测失败 `probeFailed` 一处）改成 `return slowModeErr(err)`，其余返回 `nil`。开头的 `defer c.journal.Terminal(…)` 不动。
-- 新增 `runCheckWorker`（放在 `checker.go`）。循环用 `for { slow.wait(); task, ok := <-ch; if !ok { return } … }`，不要写成 `for range ch`，这样等待发生在取任务之前。
-- `main.go` 的 `run`：检查 worker 的循环体换成调用 `runCheckWorker(objCh, c, checkBusy, i, nil)`。建 `Checker` 和设置 journal 的几行留在原处。
+- 在 `slowmode.go` 新增 `runWorker`。循环用 `for { slow.wait(); task, ok := <-ch; if !ok { return } … }`，不要写成 `for range ch`，这样等待发生在取任务之前。
+- `main.go` 的 `run`：检查 worker 的循环体换成调用 `runWorker(objCh, c.Handle, checkBusy, i, nil)`。建 `Checker` 和设置 journal 的几行留在原处。
 
 - [ ] **Step 4: 跑测试，确认通过**
 
@@ -400,7 +400,7 @@ Expected: 全部通过。
 - [ ] **Step 5: 提交**
 
 ```bash
-git add checker.go main.go slowmode_test.go
+git add checker.go slowmode.go main.go slowmode_test.go
 git commit -m "feat(check): slow down a check worker that keeps failing"
 ```
 
@@ -409,15 +409,15 @@ git commit -m "feat(check): slow down a check worker that keeps failing"
 ### Task 6: 备份 worker 的慢速模式
 
 **Files:**
-- Modify: `backup.go`（`Handle`、`backup`、`fail`、新函数 `runBackupWorker`）
+- Modify: `backup.go`（`Handle`、`backup`、`fail`）
 - Modify: `main.go`（`runBackup` 里备份 worker 的循环）
 - Test: `slowmode_test.go`
 
 **Interfaces:**
-- Consumes: Task 3 的 `slowMode`、`slowModeErr`。
+- Consumes: Task 3 的 `slowMode`、`slowModeErr`；Task 5 的 `runWorker` 和测试替身的公共部分 `callLog`、`gapsBetween`。
 - Produces（Task 8 依赖）：
   - `func (c *BackupChecker) Handle(task BackupTask) error`
-  - `func runBackupWorker(ch <-chan BackupTask, c *BackupChecker, busy *workerPool, i int, slow *slowMode)`，循环的写法同 `runCheckWorker`
+  - 备份 worker 的循环调用 `runWorker(ch, c.Handle, busy, i, slow)`，不再另写一个循环函数
 
 - [ ] **Step 1: 写失败的测试**（都在 `slowmode_test.go`）
 
@@ -432,7 +432,7 @@ git commit -m "feat(check): slow down a check worker that keeps failing"
 
 `TestRunBackupWorkerSlowsDownAfterFailuresInARow`：5 个任务，`HeadErr` 是 503，`slowMode{threshold: 3, interval: 100ms}`。在 `HeadObject` 上记时刻，期望的间隔是 `short, short, wait, wait`。
 
-`TestRunBackupWorkerOneSuccessEndsTheSlowMode`：替身照 `getScript` 再写一个在 `HeadObject` 上按脚本出错、记时刻的版本，脚本是 503、503、503，之后都成功。5 个任务，期望的间隔是 `short, short, wait, short`。
+`TestRunBackupWorkerOneSuccessEndsTheSlowMode`：用 `callLog` 加一个在 `HeadObject` 上记时刻、按脚本出错的薄包装，脚本是 503、503、503，之后都成功。5 个任务，期望的间隔是 `short, short, wait, short`。
 
 - [ ] **Step 2: 跑测试，确认失败**
 
@@ -444,7 +444,7 @@ Expected: 编译不过。
 - `Handle` 加返回值 `error`：HEAD 失败时返回 `c.fail(task, "head", err)`；ETag 不一致返回 nil；其余返回 `c.backup(task, headETag, size)`。
 - `backup` 加返回值 `error`：中转出错返回 `c.fail(task, "upload", err)`；备份后的 ETag 对不上时照常调 `c.fail(task, "etag", …)`，但返回 nil（它不是请求出错）；成功返回 nil。
 - `fail` 加返回值 `error`，返回 `slowModeErr(err)`。
-- 新增 `runBackupWorker`。`main.go` 的 `runBackup` 里备份 worker 的循环体换成调用它，`slow` 先传 nil。
+- `main.go` 的 `runBackup`：备份 worker 的循环体换成调用 `runWorker(ch, c.Handle, backupBusy, i, nil)`，`slow` 先传 nil。
 
 - [ ] **Step 4: 跑测试，确认通过**
 
@@ -475,17 +475,7 @@ git commit -m "feat(backup): slow down a backup worker that keeps failing"
 
 - [ ] **Step 1: 写失败的测试**（都在 `slowmode_test.go`）
 
-替身：
-
-```go
-// listScript 按顺序决定每个 LIST 是出错还是返回空的一页，并记下每个请求到达的时刻。
-type listScript struct {
-	S3API
-	errs  []error // 每个 LIST 一个，按顺序；nil 表示返回空的一页
-	mu    sync.Mutex
-	times []time.Time
-}
-```
+替身：用 Task 5 的 `callLog` 加一个在 `ListPage` 上记时刻、按脚本出错的薄包装。脚本里的 nil 表示返回空的一页。
 
 辅助函数 `runOneListWorker(t, cfg, s3 S3API, prefixes int) *Lister`：建 `Queue`、`Output`、`Stats`、`Lister`，`Seed` 那么多个前缀，用一个 worker 跑 `Run`，等它结束，返回 `Lister`（测试用它拿输出目录）。
 
@@ -585,9 +575,9 @@ printer.SetNodeStatusProvider(nodes.Counts)
 lister.SetNodeStatus(nodes) // 在启动列举 worker 之前
 ```
 
-检查 worker 的 `runCheckWorker` 的最后一个参数传 `newSlowMode(cfg, nodes, i+cfg.ListConcurrency, fmt.Sprintf("check-%d", i))`。
+检查 worker 调用 `runWorker(objCh, c.Handle, checkBusy, i, slow)`，其中 `slow` 是 `newSlowMode(cfg, nodes, i+cfg.ListConcurrency, fmt.Sprintf("check-%d", i))`。
 
-`runBackup()`：同样建 `nodes`、设提供方；备份 worker 传 `newSlowMode(cfg, nodes, i, fmt.Sprintf("backup-%d", i))`。
+`runBackup()`：同样建 `nodes`、设提供方；备份 worker 的 `slow` 是 `newSlowMode(cfg, nodes, i, fmt.Sprintf("backup-%d", i))`。
 
 - [ ] **Step 5: 跑全量测试，确认通过**
 
