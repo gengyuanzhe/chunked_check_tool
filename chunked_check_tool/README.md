@@ -28,6 +28,7 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_arm64 .
 ./chunked_check_tool -c config.yaml -bkt mybucket -prefix data/2026/
 ./chunked_check_tool -c config.yaml -bkt mybucket -check-file retry.txt   # 重查失败对象（check_failed/mp_check_failed/mismatch 的统一重试入口）
 ./chunked_check_tool -c config.yaml -bkt mybucket -backup-file list.txt  # 损坏对象备份，不校验直接中转（见 ## backup-file 模式）
+./chunked_check_tool -c config.yaml -bkt mybucket -resume-backup <backup_out_<时间戳>>  # 备份被中断后，从那一轮结果目录的 checkpoint 接着备份（见「备份被中断后的续跑」）
 ./chunked_check_tool -c config.yaml -bkt mybucket -resume-list <list_failed.txt>  # 从上次列举失败的断点续跑
 ```
 
@@ -41,6 +42,7 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_arm64 .
 | `-prefix` | 否 | 列举前缀，默认空（整个桶）                                         |
 | `-check-file` | 否 | 重查文件路径；mixed 格式（`bkt\x1fkey\x1f<etag>` 普通行 / `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff...` 多段行），即 check_failed.txt + mp_check_failed.txt + mismatch.txt 的统一重试载体；需 `is_check=true`（见 `## check-file 模式`） |
 | `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 之后先比 ETag + 中转 + ETag 终验，**不探测损坏**；需配置 `backup_bucket`（见 `## backup-file 模式`） |
+| `-resume-backup` | 否 | 续跑被中断的备份：上一轮 `-backup-file` 或 `-resume-backup` 运行的结果目录。工具从那一轮 checkpoint 之后的那一行接着备份；与其他文件 flag 互斥。需配置 `backup_bucket` 和 `backup_output_dir`（见「备份被中断后的续跑」） |
 | `-resume-list` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1f<marker>`（第一页失败时为单字段 `prefix`），工具按 `(prefix, marker)` 重新 seed 进 BFS 队列，从失败那一页的 marker 续页，避免重复枚举已成功的前几页 |
 | `-resume-journal` | 否 | 被 kill -9 的那一轮留下的 `journal.txt` 的路径；与其他文件 flag 互斥，`-prefix` 必须为空（journal 就是扫描范围）。工具把那一轮没做完的目录重新放进队列：在途的从游标续列，其余的从头列。见下文「停止与断点续传」 |
 
@@ -80,6 +82,7 @@ slow_mode_interval_sec: 60          # 慢速模式下两次请求之间至少隔
 dial_timeout: 10                    # 单次 TCP 建连超时秒数（黑洞 IP 默认 10s 兜底；不配或 0 用默认 10，负值报错）
 response_header_timeout: 30          # 等服务端响应头超时秒数：LIST/HEAD/GET 共用的唯一超时，默认 30，0=不限时，负值报错
 journal_checkpoint_interval_sec: 3600 # journal 快照间隔秒数（扫描每隔这么久把所有未完成的目录整体重写一遍 journal.txt 并 fsync；默认 3600，即 1 小时，负值报错；间隔越小被杀后重做越少、写盘越多）
+backup_checkpoint_interval_sec: 60  # 备份模式写 checkpoint 的间隔秒数（备份被中断后，-resume-backup 最多重做一个间隔里处理的行；默认 60，负值报错）
 progress_interval_sec: 10            # 进度行间隔（秒）：每隔这么久打一行进度，默认 10；负值报错
 inflight_threshold_sec: 10           # 一个请求发出多少秒还没返回，就在进度行后面点名它的 worker；默认 10，负值报错
 obj_ch_capacity: 0                  # lister→checker channel 容量；0=max(check_concurrency*4, 2000)
@@ -111,6 +114,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | `dial_timeout` | `10` | 单次 TCP 建连超时（秒）：建连阶段（SYN→SYN-ACK→ACK）上限。黑洞 IP（不路由、不回 RST）场景 OS 默认 SYN 重试要 ~75s（macOS）/ ~127s（Linux），默认 10s 兜底；不配或 0 取默认 10。负值启动报错。只控制建连阶段，不影响已建立连接上的请求/响应传输。TLS 握手另有固定的 10 秒上限（不可配置，`https` 时才用到） |
 | `response_header_timeout` | `30` | 等服务端响应头超时（秒）：请求发出后等服务端响应头的上限，不含响应体传输。节点收下请求后不应答，过了这么久这次尝试就放弃。所有请求共用它，LIST、HEAD、GET 在代码里都没有别的超时。不配是 30；写 0 表示不限时；负值启动报错。SDK 对同一次请求会自己先尝试 3 次、每次到这个时间被切断，所以一次请求要到约 3 倍这个时间之后才报错（默认约 90 秒；报错原样返回给调用方，不换节点重试） |
 | `journal_checkpoint_interval_sec` | `3600` | journal 快照间隔（秒）：扫描每隔该值把扫描进度写一次 `journal.txt`，被 kill -9 后最多重做一个间隔的进度。`journal.txt` 是覆盖式快照，只有还没做完的目录；每份快照把所有未完成的目录整体重写一遍并 fsync。间隔越小重做越少、写盘越多；负值启动报错 |
+| `backup_checkpoint_interval_sec` | `60` | 备份模式写 checkpoint 的间隔（秒）：每隔该值，先把结果文件写到磁盘，再把「清单里这个行号之前的行都已处理完」记进结果目录的 `backup_checkpoint.txt`。备份被 kill -9 后，`-resume-backup` 从这个行号之后接着备份，最多重做一个间隔里处理的行。间隔越短重做的越少；0 与不配相同取默认 60，负值启动报错 |
 | `progress_interval_sec` | `10` | 进度行间隔（秒）：独立的定时器每隔这么久打一行进度，与 worker 数量、处理速度无关（见下方「进度行」）。0 与不配相同取默认 10，负值、NaN、无穷大启动报错。2026-12-02 之前叫 `progress_interval`（每个 worker 每处理多少个对象打一行）；旧配置里的那个键现在被忽略 |
 | `inflight_threshold_sec` | `10` | 一个请求发出多少秒还没返回，进度行后面就点名它的 worker（`inflight:` 行，见「进度行」）。0 与不配相同取默认 10，负值、NaN、无穷大启动报错 |
 
@@ -171,68 +175,57 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 流程：
 
-1. 启动时先把输入列表文件**流式**上传到 `backup_bucket` 的 `.backup_lists/<原名>_<YYYYMMDD_HHMMSS>.txt`（磁盘直读、不进内存——损坏清单可能有数 GB；失败则中止，不处理任何对象）
+1. 把输入列表文件复制成本轮结果目录下的 `backup_list.txt`，再把它**流式**上传到 `backup_bucket` 的 `.backup_lists/<原名>_<YYYYMMDD_HHMMSS>.txt`（磁盘直读、不进内存——损坏清单可能有数 GB）。任一步失败都中止，不处理任何对象
 2. 逐对象 HEAD，取对象现在的 ETag 和 Size
-3. ETag 校验（mismatch）：HEAD 的 ETag 和行里的不一样 → 对象在写这一行之后被改写过，现在的不是检查判为损坏的那个。原始行写入 `mismatch.txt`，`mismatch.log` 记行里的 ETag、HEAD 的 ETag 和原因，不中转这个对象。类型对不上只是其中一种。**mismatch 行可喂 `-check-file` 重查当前状态**。这是对输入列表的校验，与第 6 步 ETag 终验失败（`backup_failed.txt`，stage=etag）是两回事
+3. ETag 校验（mismatch）：HEAD 的 ETag 和行里的不一样 → 对象在写这一行之后被改写过，现在的不是检查判为损坏的那个。原始行写入 `mismatch.txt`，`mismatch.log` 记行里的 ETag、HEAD 的 ETag 和原因，不中转这个对象。类型对不上只是其中一种。**mismatch 行可喂 `-check-file` 重查当前状态**。这是对输入列表的校验，与第 5 步 ETag 终验失败（`backup_failed.txt`，stage=etag）是两回事
 4. 中转 = 客户端下载再上传（非服务端 copy）：
    - 普通对象：整对象流式 GET → 单次 PUT，流式转发不缓冲
    - 多段对象：按行内 offsets 分段，第 i 段 = `[offset_i, offset_{i+1})`，末段到对象末尾；逐段流式 GET → UploadPart，最后 CompleteMultipartUpload
    - 目标 key 与源 key 相同，直接放 `backup_bucket` 根
 5. ETag 终验：中转完成后比对目标 ETag 与 HEAD 源 ETag，不一致 → `backup_failed.txt`（坏副本保留在目标桶留证据）。多段对象按原始段边界重新分段上传，字节保真时目标 ETag 与源完全相同（`MD5(各段MD5)-N`），任一段损坏/截断都会被检出
+6. 运行中每隔 `backup_checkpoint_interval_sec`（默认 60 秒）写一次 checkpoint：先把结果文件写到磁盘，再把「清单里这个行号之前的行都已处理完」记进结果目录下的 `backup_checkpoint.txt`；全部做完后再写最后一次。进程被杀后用 `-resume-backup` 从这个行号之后接着备份（见下文「备份被中断后的续跑」）
 
 约束与说明：
 
-- 四个文件 flag（`-check-file`/`-backup-file`/`-resume-list`/`-resume-journal`）互斥；配置必须含非空 `backup_bucket` 与 `backup_output_dir`
+- 五个文件 flag（`-check-file`/`-backup-file`/`-resume-backup`/`-resume-list`/`-resume-journal`）互斥；配置必须含非空 `backup_bucket` 与 `backup_output_dir`
 - 三个备份结果文件（`backup_ok.txt`/`backup_failed.txt`/`mismatch.txt`）均写入**原始输入行**（`bkt\x1fkey\x1f<etag>` 或 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset…`），与输入文件同构：`backup_failed.txt` 可直接作为 `-backup-file` 输入重试失败对象（行内自带 offsets）；`.log` 文件保持结构化（key + 错误详情）
 - HEAD/中转失败 → 原始输入行写入 `backup_failed.txt`，`backup_failed.log` 记录失败阶段（head/upload/etag）与错误；多段中转失败会 AbortMultipartUpload 清理未完成分片
 - 坏行（格式错误/bkt 不匹配）与文件模式一致：写入 `parse_failed.txt` 并跳过
-- **输入文件读不出来时，进程以退出码 1 结束**：读取中途出错（例如某一行超过 1 MiB）时，已读入的行照常备份、汇总照常打印，然后报错退出，错误信息带行号。文件不存在时更早失败，因为归档上传那一步会先打开它
+- **输入文件读不出来时，进程以退出码 1 结束**：读取中途出错（例如某一行超过 1 MiB）时，已读入的行照常备份、汇总照常打印，然后报错退出，错误信息带行号。文件不存在时更早失败，因为复制清单那一步会先打开它
 - 复用 `check_concurrency` 作为备份 worker 数；每个 worker 绑定一个节点、整轮不换，失败的请求不重试——流式中转一旦开始，中途失败（流不可重放）整对象记为失败
 - S3 多段约束：非末段必须 ≥5MB。输入行语义是原始 part 边界（原上传本来合规）；喂入非末段小于 5MB 的行会被 S3 拒绝（EntityTooSmall）→ `backup_failed`
 - `mp.txt`（mode=0 未验证多段、`-check-file` 时 HEAD 的 ETag 和行里不一样的多段对象，或行里的 offsets 放不进对象大小的多段行）**无 offsets，无法自动中转**（ETag 终验对不上），需人工补 part 边界后走 `-check-file`/`-backup-file`；不补直接喂进去，这些行会进 `parse_failed.txt`。mode=1 ETag 解析失败的对象落到根目录 `list_parse_failed.txt`（同样无 offsets，无法自动中转）
 - 观测指标（无 S3 LIST，不显示 `list_*`）：进度行 `[progress] read=X list_failed=… backup_ok=… backup_failed=… backup_mismatch=… get_calls=… get_avg_ms=… (rate=N/s) backup_active=忙/总 nodes_ok=正常/总 q=obj:N`（每 `progress_interval_sec` 一行，见「进度行」）；汇总 `read: X` + `list_failed` + `get_calls` + `backup_ok: N backup_failed: N backup_mismatch: N`
-- **中断恢复**：进程不拦截信号，Ctrl-C / kill 都是立即退出；重跑同一输入文件即可（探测/中转幂等，重复中转 = 覆盖写）。输入很大时用差集只重跑没备份成功的对象，见下方「kill -9 后的续跑」
+- **中断恢复**：进程不拦截信号，Ctrl-C / kill 都是立即退出。被杀之后用 `-resume-backup <这一轮的结果目录>` 接着备份，见下文「备份被中断后的续跑」
 
-### kill -9 后的续跑（`-check-file` / `-backup-file`）
+### 备份被中断后的续跑（`-resume-backup`）
 
-这两个模式没有快照，也不记录输入读到哪一行。进程被 `kill -9` 或 OOM 杀掉后，用"原输入减去已有定论的对象"得到重跑输入。规则对两个模式统一：
+每一轮备份都在自己的结果目录里留下两样东西：
 
-- **按 key 过滤**：只比每行的第 2 个字段（同一个桶内，key 唯一确定对象）。
-- **只有有定论的结果算完成**，其余的行留在重跑输入里：
+- `backup_list.txt`：这一轮打算备份的清单。第一次备份（`-backup-file`）时是输入文件的副本；续跑时是上一轮清单里没做完的那部分。
+- `backup_checkpoint.txt`：一个行号，表示这一轮的清单从第 1 行到这一行都已处理完。备份成功、备份失败、mismatch、坏行都算处理完。
 
-| 模式 | 算完成 | 不算完成，留在重跑输入里 |
-|---|---|---|
-| `-backup-file` | `backup_ok.txt` | `backup_failed.txt`、`mismatch.txt`、`parse_failed.txt` |
-| `-check-file` | `_unknown/` 下的 `ok_objects.txt`、`ok_mp.txt`、`corrupted_objects.txt`、`corrupted_mp.txt` | `mp.txt`、`check_failed.txt`、`mp_check_failed.txt`、`parse_failed.txt` |
+进程被杀之后：
 
 ```bash
-# -backup-file
-D=<被杀那一轮的输出目录>              # backup_output_dir（默认带 <时间戳> 后缀）
-IN=<那一轮的原始输入文件>
-OUT=retry.txt                         # 生成的重跑输入
-W=$(mktemp -d)                        # 中间文件目录
-export LC_ALL=C                      # sort 和 join 必须用同一套字典序
-US=$(printf '\037')                  # 字段分隔符 \x1f
-
-# 结果文件末行没有换行符 = 被 kill 时写了一半，去掉这一行；文件不存在则不输出
-drop_torn() { { if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then sed '$d' "$1"; else cat "$1"; fi; } 2>/dev/null; }
-
-# 1) 有定论的对象（只有 backup_ok.txt），按 key 排序
-drop_torn "$D/backup_ok.txt" | sort -t "$US" -k2,2 > "$W/done.bykey"
-# 2) 原输入按 key 排序
-sort -t "$US" -k2,2 "$IN" > "$W/input.bykey"
-# 3) 关联，只留没有定论的行。关联字段 key 会被放到行首，所以把前两个字段换回来
-join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
-  | awk -F "$US" -v OFS="$US" '{ k = $1; $1 = $2; $2 = k; print }' > "$OUT"
-
-# 多轮的结果都算数时，把各轮的 backup_ok.txt 都接到第 1 步：
-# { drop_torn <轮1>/backup_ok.txt; drop_torn <轮2>/backup_ok.txt; } | sort -t "$US" -k2,2 > "$W/done.bykey"
-# 续跑（落新的时间戳目录）：
-# ./chunked_check_tool -c config.yaml -bkt <bucket> -backup-file retry.txt
+./chunked_check_tool -c config.yaml -bkt <bucket> -resume-backup <被杀那一轮的结果目录>
 ```
 
-```bash
-# -check-file
+工具读出上一轮的 checkpoint，把上一轮清单里这个行号之后的行写成本轮的 `backup_list.txt`，然后开始备份。续跑的这一轮自己也会留下清单和 checkpoint，再次被杀时把它的结果目录传给 `-resume-backup` 即可。
+
+规则：
+
+- **checkpoint 之前的行不再处理。** 备份失败的行还在上一轮目录的 `backup_failed.txt` 里，照旧用 `-backup-file <目录>/backup_failed.txt` 重试；mismatch 的行照旧喂给 `-check-file`。
+- **checkpoint 之后已经处理过的行会再做一遍。** 成功的行再备份一次，结果不变；失败的行重试一次；mismatch 的行在本轮目录里再记一次。重复的量最多是一个间隔（`backup_checkpoint_interval_sec`，默认 60 秒）里处理的行。
+- **上一轮目录里没有 `backup_list.txt`**（目录传错了，或那一轮在复制完清单之前就被杀了）：报错退出，不处理任何对象。这时用原始清单重新运行 `-backup-file`。
+- `output_dir_timestamp: false` 时各轮共用一个结果目录，同样可以续跑。
+
+### kill -9 后的续跑（`-check-file`）
+
+`-check-file` 模式没有 checkpoint，也不记录输入读到哪一行。进程被 `kill -9` 或 OOM 杀掉后，用"原输入减去已有定论的对象"得到重跑输入：
+
+- **按 key 过滤**：只比每行的第 2 个字段（同一个桶内，key 唯一确定对象）。
+- **只有有定论的结果算完成**，其余的行留在重跑输入里：算完成的是 `_unknown/` 下的 `ok_objects.txt`、`ok_mp.txt`、`corrupted_objects.txt`、`corrupted_mp.txt`；不算完成的是 `mp.txt`、`check_failed.txt`、`mp_check_failed.txt`、`parse_failed.txt`。
 D=<被杀那一轮的输出目录>              # output_dir（默认带 <时间戳> 后缀）
 IN=<那一轮的原始输入文件>
 OUT=retry.txt                         # 生成的重跑输入
@@ -260,7 +253,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 几点说明：
 
 - **为什么按 key 而不按整行**：`-check-file` 的结果行是按字段重新拼的。对象在两轮之间被改写成普通对象后，结果行没有分段边界，按整行比永远对不上。
-- **`mismatch.txt` 和 `mp.txt` 为什么不算完成**：它们表示"这一行处理不了"，不是定论。同一个 key 可能在输入里有两行（一行写普通对象、一行写多段对象）；算完成会跳过另一行，对象就得不到处理。
+- **`mp.txt` 为什么不算完成**：它表示"这一行处理不了"，不是定论。同一个 key 可能在输入里有两行（一行写普通对象、一行写多段对象）；算完成会跳过另一行，对象就得不到处理。
 - `LC_ALL=C` 必须设。被杀那一轮的结果文件末行可能只写了一半，`drop_torn` 会去掉它，这个对象因此留在重跑输入里。
 - 速度：全程只用外部排序和顺序关联，内存不随输入增长。macOS 上实测 500 万行（180 MB）约 4 秒，是整行比的 1.7 倍。
 - 详细原因和验证记录见 `AGENTS.md` §7.4。
@@ -286,6 +279,8 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 ├── backup_failed.log           # 备份失败结构化错误（stage=head/upload/etag）
 ├── mismatch.txt                # HEAD 的 ETag 和行里不一样的原始行：对象在写这一行之后被改写过（-backup-file 模式；不中转；可直喂 -check-file 重查）
 ├── mismatch.log                # 上一行的结构化诊断：line_is_multipart/line_etag/head_etag/head_size/reason（-backup-file 模式）
+├── backup_list.txt             # 本轮打算备份的清单：-backup-file 时是输入文件的副本，-resume-backup 时是上一轮清单里没做完的部分（备份模式）
+├── backup_checkpoint.txt       # 一个行号：本轮清单的第 1 行到这一行都已处理完；被杀后 -resume-backup 从下一行接着备份（备份模式）
 └── <ownerID>/                  # OwnerID 为空（含全部文件输入模式）时落到 _unknown/
     ├── corrupted_objects.txt   # 损坏普通对象：key + ETag（Range GET 命中 chunk-signature/trailer）
     ├── ok_objects.txt          # 正常普通对象：key + ETag（主扫描 is_success_log=true 时；-check-file 恒写）
@@ -320,7 +315,8 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 被杀之后按运行模式续跑：
 
 - S3 扫描：`-resume-journal <被杀那一轮的目录>/journal.txt`，最多重做一个快照间隔的进度（默认 1 小时，见 `journal_checkpoint_interval_sec`）。`journal.txt` 是覆盖式快照，只有还没做完的目录，每次快照整体重写并 fsync（整机断电也能续跑）。续跑要用和被杀那一轮相同的 `max_keys`：不同的话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）
-- `-check-file` / `-backup-file`：重跑原输入文件，或用结果文件求差集只跑没有定论的对象（见上文「kill -9 后的续跑」）
+- 备份（`-backup-file`、`-resume-backup`）：`-resume-backup <被杀那一轮的结果目录>`，从那一轮 checkpoint 之后的那一行接着备份，最多重做一个间隔（默认 60 秒，见 `backup_checkpoint_interval_sec`）里处理的行（见上文「备份被中断后的续跑」）
+- `-check-file`：重跑原输入文件，或用结果文件求差集只跑没有定论的对象（见上文「kill -9 后的续跑」）
 
 S3 扫描的汇总最后一行是 `journal_snapshot_failed: N`，即这一轮写快照失败的次数。不是 0 时到 `run.log` 里找 `journal: snapshot` 的错误行：这一轮的 `journal.txt` 可能是旧的，也可能根本不存在。
 
