@@ -749,7 +749,7 @@ func TestOutputRecordFileSeparatorAndEscape(t *testing.T) {
 
 // TestOutputListFailedSingleFieldAndEmpty — a failed first page writes the
 // bare prefix (no trailing separator); the root prefix failure writes an
-// empty line (the -resume-list legal entry). An empty marker with an empty
+// empty line (the -list-file legal entry). An empty marker with an empty
 // prefix stays empty.
 func TestOutputListFailedSingleFieldAndEmpty(t *testing.T) {
 	dir := t.TempDir()

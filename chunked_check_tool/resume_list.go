@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// resumeEntry is one parsed line of a -resume-list file: a prefix and an
+// resumeEntry is one parsed line of the file -list-file names: a prefix and an
 // optional marker to resume listing from.
 type resumeEntry struct {
 	prefix string
@@ -46,7 +46,7 @@ func parseResumeListLine(line string) (resumeEntry, error) {
 	}
 	prefix, marker, err := splitEscaped2(line)
 	if err != nil {
-		return resumeEntry{}, fmt.Errorf("resume-list line: %w", err)
+		return resumeEntry{}, fmt.Errorf("list-file line: %w", err)
 	}
 	return resumeEntry{prefix: prefix, marker: marker}, nil
 }
@@ -73,14 +73,14 @@ func splitEscaped2(line string) (string, string, error) {
 	return ua, ub, nil
 }
 
-// readResumeList reads a -resume-list file line-by-line, parses each line as
+// readResumeList reads the file -list-file names line by line, parses each line as
 // a (prefix, marker) pair, and returns the entries. Malformed lines
 // (whitespace-only, or an invalid %XX escape) are written to parse_failed.txt
 // and bump the parse-failed counter; processing continues.
 func readResumeList(path string, out *Output, stats *Stats) ([]resumeEntry, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("open resume-list %q: %w", path, err)
+		return nil, fmt.Errorf("open list-file %q: %w", path, err)
 	}
 	defer f.Close()
 	scanner := bufio.NewScanner(f)
@@ -101,7 +101,7 @@ func readResumeList(path string, out *Output, stats *Stats) ([]resumeEntry, erro
 		entries = append(entries, e)
 	}
 	if err := scanner.Err(); err != nil {
-		return entries, fmt.Errorf("scan resume-list: %w", err)
+		return entries, fmt.Errorf("scan list-file: %w", err)
 	}
 	return entries, nil
 }

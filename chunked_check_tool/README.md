@@ -29,7 +29,7 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_arm64 .
 ./chunked_check_tool -c config.yaml -bkt mybucket -check-file retry.txt   # 重查失败对象（check_failed/mp_check_failed/mismatch 的统一重试入口）
 ./chunked_check_tool -c config.yaml -bkt mybucket -backup-file list.txt  # 损坏对象备份，不校验直接中转（见 ## backup-file 模式）
 ./chunked_check_tool -c config.yaml -bkt mybucket -resume-backup <backup_out_<时间戳>>  # 备份被中断后，从那一轮结果目录的 checkpoint 接着备份（见「备份被中断后的续跑」）
-./chunked_check_tool -c config.yaml -bkt mybucket -resume-list <list_failed.txt>  # 从上次列举失败的断点续跑
+./chunked_check_tool -c config.yaml -bkt mybucket -list-file <list_failed.txt>  # 从上次列举失败的断点续跑
 ```
 
 
@@ -43,7 +43,7 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_arm64 .
 | `-check-file` | 否 | 重查文件路径；mixed 格式（`bkt\x1fkey\x1f<etag>` 普通行 / `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff...` 多段行），即 check_failed.txt + mp_check_failed.txt + mismatch.txt 的统一重试载体；需 `is_check=true`（见 `## check-file 模式`） |
 | `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 之后先比 ETag + 中转 + ETag 终验，**不探测损坏**；需配置 `backup_bucket`（见 `## backup-file 模式`） |
 | `-resume-backup` | 否 | 续跑被中断的备份：上一轮 `-backup-file` 或 `-resume-backup` 运行的结果目录。工具从那一轮 checkpoint 之后的那一行接着备份；与其他文件 flag 互斥。需配置 `backup_bucket` 和 `backup_output_dir`（见「备份被中断后的续跑」） |
-| `-resume-list` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1f<marker>`（第一页失败时为单字段 `prefix`），工具按 `(prefix, marker)` 重新 seed 进 BFS 队列，从失败那一页的 marker 续页，避免重复枚举已成功的前几页 |
+| `-list-file` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1f<marker>`（第一页失败时为单字段 `prefix`），工具按 `(prefix, marker)` 重新 seed 进 BFS 队列，从失败那一页的 marker 续页，避免重复枚举已成功的前几页 |
 | `-resume-journal` | 否 | 被 kill -9 的那一轮留下的 `check_checkpoint.txt` 的路径；与其他文件 flag 互斥，`-prefix` 必须为空（journal 就是扫描范围）。工具把那一轮没做完的目录重新放进队列：在途的从游标续列，其余的从头列。见下文「停止与断点续传」 |
 
 > **行分隔符**：工具内所有 `bkt|key|partcnt|off...` 形式的行格式都改用 ASCII Unit Separator `\x1f`（`<US>`）作字段分隔——S3 key 可合法包含 `|`，旧 pipe 分隔会把含 `|` 的 key 静默错切。Server 字段（key/prefix/marker/ETag）写入文件时按 S3 `encoding-type=url` 的编码规则转义（`escapeServerField`：字母、数字和 `- _ . / *` 原样，空格 `+`，其余 `%XX`），读取侧 `QueryUnescape`，含 `\x1f`、`%`、`+`、`/` 的 key 都能逐字节往返。owner 非空时为 `[a-z0-9]+`，不编不解。
@@ -187,7 +187,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 约束与说明：
 
-- 五个文件 flag（`-check-file`/`-backup-file`/`-resume-backup`/`-resume-list`/`-resume-journal`）互斥；配置必须含非空 `backup_bucket` 与 `backup_output_dir`
+- 五个文件 flag（`-check-file`/`-backup-file`/`-resume-backup`/`-list-file`/`-resume-journal`）互斥；配置必须含非空 `backup_bucket` 与 `backup_output_dir`
 - 三个备份结果文件（`backup_ok.txt`/`backup_failed.txt`/`mismatch.txt`）均写入**原始输入行**（`bkt\x1fkey\x1f<etag>` 或 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset…`），与输入文件同构：`backup_failed.txt` 可直接作为 `-backup-file` 输入重试失败对象（行内自带 offsets）；`.log` 文件保持结构化（key + 错误详情）
 - HEAD/中转失败 → 原始输入行写入 `backup_failed.txt`，`backup_failed.log` 记录失败阶段（head/upload/etag）与错误；多段中转失败会 AbortMultipartUpload 清理未完成分片
 - 坏行（格式错误/bkt 不匹配）与文件模式一致：写入 `parse_failed.txt` 并跳过
@@ -267,9 +267,9 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 ```
 <output_dir>/
 ├── run.log                     # 进程运行日志
-├── list_failed.txt             # 列举失败 `prefix\x1f<marker>`；marker 是失败那一页的 marker，即上一页的 `NextMarker`（第一页失败/未启动时为单字段 prefix）。未配 `-prefix` 时根 prefix 失败写空行（合法条目，可喂 `-resume-list` 续跑）
+├── list_failed.txt             # 列举失败 `prefix\x1f<marker>`；marker 是失败那一页的 marker，即上一页的 `NextMarker`（第一页失败/未启动时为单字段 prefix）。未配 `-prefix` 时根 prefix 失败写空行（合法条目，可喂 `-list-file` 续跑）
 ├── list_failed.log             # 列举失败结构化错误
-├── parse_failed.txt            # -check-file / -backup-file / -resume-list 输入解析失败的原始行（坏行、bkt 不匹配、whitespace-only 行、无效 %XX 转义）；不可自动续跑，需人工修输入文件
+├── parse_failed.txt            # -check-file / -backup-file / -list-file 输入解析失败的原始行（坏行、bkt 不匹配、whitespace-only 行、无效 %XX 转义）；不可自动续跑，需人工修输入文件
 ├── check_failed.txt            # 普通对象 RangeGet 失败 `bkt\x1fkey\x1f<md5>`（可直喂 -check-file / -backup-file 普通对象输入）
 ├── check_failed.log            # 普通对象 RangeGet 失败结构化错误
 ├── mp_check_failed.txt         # 多段分段 RangeGet 失败 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1f...`（可直喂 -check-file / -backup-file 多段输入）
@@ -299,7 +299,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 
 | 文件 | 触发场景 | 是否可自动补跑 | 补跑方式 |
 |---|---|---|---|
-| `list_failed.txt` | S3 LIST 调用失败（5xx/超时/连接错误） | 是 | `-resume-list <list_failed.txt>`（从失败页 marker 续页） |
+| `list_failed.txt` | S3 LIST 调用失败（5xx/超时/连接错误） | 是 | `-list-file <list_failed.txt>`（从失败页 marker 续页） |
 | `parse_failed.txt` | 输入文件解析失败（坏行/bkt 不匹配/whitespace-only 行/无效 %XX 转义） | 否 | 人工修输入文件后重跑 |
 | `check_failed.txt` | 普通对象 RangeGet 失败（状态未知） | 是 | `-check-file check_failed.txt` 重查；确认损坏后再 `-backup-file` |
 | `mp_check_failed.txt` | 多段对象分段 RangeGet 失败（状态未知） | 是 | `-check-file mp_check_failed.txt` 重查 |
@@ -308,7 +308,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 | `list_parse_failed.txt` | mode=offset 多段 ETag 解析失败（服务端未返回 `internal-list-mp-offset` 或 ETag 格式不合法） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file`（不补就直接喂 `-check-file`，这些行会进 `parse_failed.txt`：行里没有 offsets） |
 | `mp.txt` | 未验证多段（mode=0、`-check-file` 时 HEAD 的 ETag 和行里不一样的多段对象，或行里的 offsets 放不进对象大小的多段行） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file` |
 
-`list_failed.txt` 行格式 `prefix\x1f<marker>`：marker 是失败那一页的 marker，即上一页返回的 `NextMarker`。第一页就失败时没有 marker，整行就是单字段 `prefix`。补跑时 `-resume-list` 读这些行，把 `(prefix, marker)` 作为初始状态 seed 进 BFS 队列，`processPrefix` 从该 marker 续页，避免重复枚举已成功的前几页。
+`list_failed.txt` 行格式 `prefix\x1f<marker>`：marker 是失败那一页的 marker，即上一页返回的 `NextMarker`。第一页就失败时没有 marker，整行就是单字段 `prefix`。补跑时 `-list-file` 读这些行，把 `(prefix, marker)` 作为初始状态 seed 进 BFS 队列，`processPrefix` 从该 marker 续页，避免重复枚举已成功的前几页。
 
 ### 停止与断点续传
 
@@ -334,7 +334,7 @@ cat out_*/corrupted_objects.txt out_*/corrupted_mp.txt | sort -u > backup_input.
 # Stage 1 全量扫描
 ./chunked_check_tool -c config.yaml -bkt B [-prefix P]                 → out_<t1>/
 # Stage 2 补齐列举（循环至 list_failed 为空）
-./chunked_check_tool -c config.yaml -bkt B -resume-list out_<tN>/list_failed.txt
+./chunked_check_tool -c config.yaml -bkt B -list-file out_<tN>/list_failed.txt
 # Stage 3 补齐检查（循环至失败文件为空）
 cat out_*/{check_failed,mp_check_failed,mismatch}.txt | sort -u > retry.txt
 ./chunked_check_tool -c config.yaml -bkt B -check-file retry.txt
@@ -343,4 +343,4 @@ cat out_*/corrupted_objects.txt out_*/corrupted_mp.txt | sort -u > backup_in.txt
 ./chunked_check_tool -c config.yaml -bkt B -backup-file backup_in.txt   → backup_out_<t>/
 ```
 
-**stats 注意**：补跑（`-resume-list` 或 append 模式重跑）会让 `list_obj`/`list_mp`/`ok_obj`/`corrupt_mp` 等 atomic 计数器累加重复对象——summary 数字会翻倍，结果文件会有重复行。这是已知行为：append 模式不去重，使用者需自行知晓。`corrupted_mp.txt` 单文件内字节级重复行可用 `sort -u` 去重（同一对象同 offsets 字节级相同）。
+**stats 注意**：补跑（`-list-file` 或 append 模式重跑）会让 `list_obj`/`list_mp`/`ok_obj`/`corrupt_mp` 等 atomic 计数器累加重复对象——summary 数字会翻倍，结果文件会有重复行。这是已知行为：append 模式不去重，使用者需自行知晓。`corrupted_mp.txt` 单文件内字节级重复行可用 `sort -u` 去重（同一对象同 offsets 字节级相同）。

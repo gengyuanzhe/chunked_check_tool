@@ -19,8 +19,8 @@ import (
 // appears in a key. The second guarantee is the escape rule below: server
 // fields go through escapeServerField on write, so '|', '\n', '\r' and \x1f
 // itself (%7C, %0A, %0D, %1F) can never reach the file raw — the line
-// structure cannot tear. Parse side (resume-list, file inputs, journal)
-// splits on \x1f and unescapes exactly once.
+// structure cannot tear. Parse side (the file inputs, the journal) splits on
+// \x1f and unescapes exactly once.
 const rowSep = "\x1f"
 
 // escapeServerField is how a server field (key, prefix, marker, ETag) is
@@ -824,7 +824,7 @@ func orDash(s string) string {
 // callers). Line format `prefix\x1f<marker>`, both fields escaped by
 // escapeServerField;
 // when marker=="" the line is just the escaped prefix, when prefix=="" too
-// the line is empty (the -resume-list root-prefix entry). -resume-list
+// the line is empty (the -list-file root-prefix entry). -list-file
 // parses these lines and feeds (prefix, marker) back into the BFS queue to
 // continue enumeration from the failed page.
 func (o *Output) WriteListFailed(prefix, marker string) {
@@ -856,7 +856,7 @@ func (o *Output) WriteListFailedLog(prefix string, statusCode int, s3Code, reqID
 // WriteParseFailed records a malformed input line from -check-file / -backup-file
 // (e.g. too few fields, bucket mismatch, non-integer offset). Lines go to
 // parse_failed.txt — distinct from list_failed.txt (which is for S3 LIST
-// failures and is -resume-list compatible). parse_failed lines are not
+// failures and is -list-file compatible). parse_failed lines are not
 // auto-resumable; they signal a bad input file needing manual fixing.
 func (o *Output) WriteParseFailed(line string) { o.parseFailedCh <- line }
 

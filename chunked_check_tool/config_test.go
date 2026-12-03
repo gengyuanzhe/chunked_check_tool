@@ -973,6 +973,17 @@ func TestPrintConfigNamesTheBackupCheckpointSettings(t *testing.T) {
 	}
 }
 
+// TestPrintConfigNamesTheListFile — the config snapshot shows the list retry
+// file under its flag's name, as it shows the check and backup files, so
+// run.log says which file a retry round was seeded from.
+func TestPrintConfigNamesTheListFile(t *testing.T) {
+	var buf bytes.Buffer
+	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "/prev/list_failed.txt", "", "run.log")
+	if want := "\n    list_file: /prev/list_failed.txt\n"; !strings.Contains(buf.String(), want) {
+		t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
+	}
+}
+
 // TestPrintConfigNamesTheSlowModeSettings — the snapshot shows the two
 // slow-mode settings as they are in effect, so run.log says after a run both
 // when a worker went slow (failure_threshold) and how slow it went

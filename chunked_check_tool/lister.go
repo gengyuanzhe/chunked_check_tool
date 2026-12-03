@@ -90,7 +90,7 @@ func (l *Lister) Seed(prefix string) {
 
 // SeedWithMarker pushes a starting prefix with an initial marker
 // (the cursor to resume listing from — i.e. the `next` returned by the last
-// successful page of a prior run). Two callers: -resume-list, where
+// successful page of a prior run). Two callers: -list-file, where
 // list_failed.txt carries (prefix, marker) pairs and re-listing from the
 // marker skips pages that previously succeeded; and the cursor rows of a
 // snapshot on -resume-journal (seedFromJournal), which name the first page
@@ -197,7 +197,7 @@ func (l *Lister) recordListFailure(prefix, marker string, err error) {
 //
 // Failure recording: the marker recorded is always the cursor of
 // the page that did NOT complete — the `next` of the last successful page
-// (empty when the first page failed) — so a -resume-list round skips the
+// (empty when the first page failed) — so a -list-file round skips the
 // pages that already succeeded.
 //
 // The returned error is the one that counts toward the worker's slow mode:

@@ -329,6 +329,85 @@ func TestRunCheckFileInputReadErrorFailsTheRun(t *testing.T) {
 	}
 }
 
+// TestRunListFileRelistsOnlyTheFailedPages — a -list-file round takes the
+// rows of a prior run's list_failed.txt and lists each failed page again: a
+// row with a marker from that marker, a single-field row from the top of its
+// prefix, and the root prefix's row with an empty prefix field. Nothing else
+// is listed: the pages before each marker were listed by the run that wrote
+// the file, and their objects are in that run's result files.
+func TestRunListFileRelistsOnlyTheFailedPages(t *testing.T) {
+	f := newFakeListS3()
+	defer f.Close()
+	// Three failed pages: the root's page that starts at marker B1, a/'s page
+	// that starts at A1, and b/'s first page, which has no marker.
+	f.pages["|B1"] = pageXML(map[string]string{"top": "top body"})
+	f.pages["a/|A1"] = pageXML(map[string]string{"a/x": "x body"})
+	f.pages["b/|"] = pageXML(map[string]string{"b/y": "y body"})
+	f.objs["top"], f.objs["a/x"], f.objs["b/y"] = "top body", "x body", "y body"
+	dir := t.TempDir()
+	listFile := filepath.Join(dir, "list_failed.txt")
+	// The rows as WriteListFailed writes them; the root prefix is an empty field.
+	if err := os.WriteFile(listFile, []byte("\x1fB1\na/\x1fA1\nb/\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := run(listingConfig(f, dir), "srcbucket", "", "", "", listFile, "", &buf); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	f.mu.Lock()
+	pages := "\n" + strings.Join(f.lists, "\n") + "\n"
+	n := len(f.lists)
+	f.mu.Unlock()
+	// A page is asked for as "<prefix>|<marker>".
+	for _, page := range []string{"|B1", "a/|A1", "b/|"} {
+		if got := strings.Count(pages, "\n"+page+"\n"); got != 1 {
+			t.Errorf("the failed page %s was listed %d times; want once. LIST requests: %v", page, got, f.lists)
+		}
+	}
+	if n != 3 {
+		t.Errorf("the run made %d LIST requests (%v); want only the three failed pages, none from before a marker", n, f.lists)
+	}
+	if !strings.Contains(buf.String(), "list_all: 3") || !strings.Contains(buf.String(), "list_failed: 0") {
+		t.Errorf("summary does not count the three objects and no failed page\nfull:\n%s", buf.String())
+	}
+	// A result row is the bucket, the escaped key, and the object's ETag.
+	var rows strings.Builder
+	for _, k := range []string{"top", "a/x", "b/y"} {
+		rows.WriteString("srcbucket\x1f" + k + "\x1f" + md5Hex([]byte(f.objs[k])) + "\n")
+	}
+	assertFileContentUnordered(t, dir, filepath.Join("_unknown", "ok_objects.txt"), rows.String())
+}
+
+// TestRunListFileUnreadableInputFailsTheRun — a -list-file that cannot be
+// opened fails the run, and the error names the file as the list file, the
+// way the check and backup inputs do. A retry round that listed nothing must
+// not end like a completed one.
+func TestRunListFileUnreadableInputFailsTheRun(t *testing.T) {
+	dir := t.TempDir()
+	// Use a real fake server so preflight passes; the run must still fail
+	// when the list file does not exist.
+	f := newFakeBackupS3Server(t)
+	host := strings.TrimPrefix(f.srv.URL, "http://")
+	cfg := &Config{Endpoints: []string{host}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir, IsCheck: true,
+		CheckConcurrency: 1, ListConcurrency: 1}
+	missing := filepath.Join(dir, "no-such-list_failed.txt")
+	var buf bytes.Buffer
+	err := run(cfg, "srcbucket", "", "", "", missing, "", &buf)
+	if err == nil {
+		t.Fatal("run returned nil for a list file that does not exist, want an error")
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("run error = %v, want one that wraps fs.ErrNotExist", err)
+	}
+	if !strings.Contains(err.Error(), `open list-file "`+missing+`"`) {
+		t.Errorf("run error = %v, want it to name the file as the list file", err)
+	}
+	// The summary is still printed before the error is returned.
+	if !strings.Contains(buf.String(), "=== summary ===") {
+		t.Errorf("no summary before the error\nfull:\n%s", buf.String())
+	}
+}
+
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v

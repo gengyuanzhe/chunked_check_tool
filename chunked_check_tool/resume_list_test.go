@@ -8,7 +8,7 @@ import (
 
 // TestWriteListFailedMarkerFormat — WriteListFailed(prefix, marker) writes
 // `prefix|marker` to list_failed.txt; empty marker writes just `prefix`.
-// -resume-list parses these lines and feeds (prefix, marker) back into BFS.
+// -list-file parses these lines and feeds (prefix, marker) back into BFS.
 func TestWriteListFailedMarkerFormat(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: false}
@@ -166,7 +166,7 @@ func TestReadResumeListEndToEnd(t *testing.T) {
 	cfg := &Config{OutputDir: dir, IsCheck: false}
 	o, _ := NewOutput(cfg, "test-bkt", FileInputNone)
 
-	// Write the resume-list file manually (simulating a prior run's output).
+	// Write the list file manually (simulating a prior run's output).
 	resumePath := filepath.Join(dir, "list_failed.txt")
 	content := "data/2026/\ndata/2027/\x1fmarkerABC\ndata/2028/\x1fmarkerDEF\n"
 	if err := os.WriteFile(resumePath, []byte(content), 0644); err != nil {
