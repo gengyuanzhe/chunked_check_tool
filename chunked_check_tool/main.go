@@ -141,6 +141,8 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, check
 	fmt.Fprintf(w, "    response_header_timeout: %d\n", cfg.ResponseHeaderTimeout)
 	fmt.Fprintf(w, "    progress_interval_sec: %g\n", cfg.ProgressIntervalSec)
 	fmt.Fprintf(w, "    inflight_threshold_sec: %g\n", cfg.InflightThresholdSec)
+	fmt.Fprintf(w, "    failure_threshold: %d\n", cfg.FailureThreshold)
+	fmt.Fprintf(w, "    slow_mode_interval_sec: %g\n", cfg.SlowModeIntervalSec)
 	fmt.Fprintf(w, "    max_keys: %d\n", cfg.MaxKeys)
 	fmt.Fprintf(w, "    encoding_type_url: %t\n", cfg.EncodingTypeURL)
 	fmt.Fprintf(w, "    debug_log: %t\n", cfg.DebugLog)

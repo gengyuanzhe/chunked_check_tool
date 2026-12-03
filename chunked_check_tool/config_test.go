@@ -870,3 +870,63 @@ func TestPrintConfigNamesTheTimeouts(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadConfig_SlowMode — the two slow-mode settings: failure_threshold is
+// how many consecutive failures a worker allows before it slows down, and
+// slow_mode_interval_sec is how long it waits between requests once slow.
+// Both fall back to defaults when absent (3 and 60); negative values are
+// rejected, and the interval also rejects NaN.
+func TestLoadConfig_SlowMode(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		yaml         string
+		wantFailure  int
+		wantInterval float64
+		err          string
+	}{
+		{"default", "", 3, 60, ""},
+		{"explicit", "failure_threshold: 5\nslow_mode_interval_sec: 120\n", 5, 120, ""},
+		{"negative failure_threshold", "failure_threshold: -1\n", 0, 0, "failure_threshold"},
+		{"negative interval", "slow_mode_interval_sec: -1\n", 0, 0, "slow_mode_interval_sec"},
+		{"not a number", "slow_mode_interval_sec: .nan\n", 0, 0, "slow_mode_interval_sec"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "cfg.yaml")
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			if err := os.WriteFile(path, content, 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("expected %q error, got %v", tc.err, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.FailureThreshold != tc.wantFailure {
+				t.Errorf("FailureThreshold = %d, want %d", cfg.FailureThreshold, tc.wantFailure)
+			}
+			if cfg.SlowModeIntervalSec != tc.wantInterval {
+				t.Errorf("SlowModeIntervalSec = %v, want %v", cfg.SlowModeIntervalSec, tc.wantInterval)
+			}
+		})
+	}
+}
+
+// TestPrintConfigNamesTheSlowModeSettings — the snapshot shows the two
+// slow-mode settings as they are in effect, so run.log says after a run both
+// when a worker went slow (failure_threshold) and how slow it went
+// (slow_mode_interval_sec).
+func TestPrintConfigNamesTheSlowModeSettings(t *testing.T) {
+	var buf bytes.Buffer
+	printConfig(&buf, "cfg.yaml", &Config{FailureThreshold: 3, SlowModeIntervalSec: 60}, "bkt", "", "", "", "", "", "")
+	for _, want := range []string{"\n    failure_threshold: 3\n", "\n    slow_mode_interval_sec: 60\n"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
+		}
+	}
+}

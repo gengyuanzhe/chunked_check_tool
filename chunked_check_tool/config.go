@@ -37,6 +37,14 @@ const defaultProgressIntervalSec = 10
 // named on the progress line.
 const defaultInflightThresholdSec = 10
 
+// defaultFailureThreshold is failure_threshold when the config leaves it
+// out: this many consecutive failures switch a worker into slow mode.
+const defaultFailureThreshold = 3
+
+// defaultSlowModeIntervalSec is slow_mode_interval_sec when the config
+// leaves it out: a worker in slow mode waits this long between requests.
+const defaultSlowModeIntervalSec = 60
+
 // defaultResponseHeaderTimeoutSec is response_header_timeout when the
 // config leaves it out.
 const defaultResponseHeaderTimeoutSec = 30
@@ -122,6 +130,16 @@ type Config struct {
 	// of scan progress. Default 3600 (1 hour); 0 (absent) = default,
 	// negative rejected.
 	JournalCheckpointIntervalSec int64 `yaml:"journal_checkpoint_interval_sec"`
+	// FailureThreshold is how many consecutive failures a worker allows
+	// before it switches to slow mode (waiting between requests instead of
+	// carrying the failure to the result files). Default 3; 0 (absent) =
+	// default, negative rejected. A Config built without LoadConfig keeps
+	// 0, which means no slow mode.
+	FailureThreshold int `yaml:"failure_threshold"`
+	// SlowModeIntervalSec is how long a worker in slow mode waits between
+	// two requests. A float so that tests can use fractions of a second.
+	// Default 60; 0 (absent) = default, negative, NaN and infinity rejected.
+	SlowModeIntervalSec float64 `yaml:"slow_mode_interval_sec"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -249,6 +267,23 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.JournalCheckpointIntervalSec < 0 {
 		return nil, fmt.Errorf("journal_checkpoint_interval_sec must be >= 1 seconds (got %d)", cfg.JournalCheckpointIntervalSec)
+	}
+	// Slow mode. failure_threshold: how many consecutive failures before a
+	// worker slows down; absent (0) = 3, negative rejected.
+	if cfg.FailureThreshold < 0 {
+		return nil, fmt.Errorf("failure_threshold must be >= 0 (got %d)", cfg.FailureThreshold)
+	}
+	if cfg.FailureThreshold == 0 {
+		cfg.FailureThreshold = defaultFailureThreshold
+	}
+	// slow_mode_interval_sec: how long a slow worker waits between requests;
+	// absent (0) = 60, and negative, NaN and infinity are rejected — same
+	// shape as progress_interval_sec above.
+	if cfg.SlowModeIntervalSec < 0 || math.IsNaN(cfg.SlowModeIntervalSec) || math.IsInf(cfg.SlowModeIntervalSec, 0) {
+		return nil, fmt.Errorf("slow_mode_interval_sec must be a finite number of seconds >= 0 (got %v)", cfg.SlowModeIntervalSec)
+	}
+	if cfg.SlowModeIntervalSec == 0 {
+		cfg.SlowModeIntervalSec = defaultSlowModeIntervalSec
 	}
 	return &cfg, nil
 }
