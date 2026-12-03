@@ -344,7 +344,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 					c.SetJournal(journal)
 				}
 				// runWorker owns the busy marking around each task and feeds
-				// Handle's error into the slow mode.
+				// Handle's node verdict into the slow mode.
 				runWorker(objCh, c.Handle, checkBusy, i, slow)
 			}(workerS3, i, slow)
 		}
@@ -564,7 +564,7 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 			defer wg.Done()
 			c := NewBackupChecker(w, out, stats, cfg)
 			// runWorker owns the busy marking around each task and feeds
-			// Handle's error into the slow mode.
+			// Handle's node verdict into the slow mode.
 			runWorker(ch, c.Handle, backupBusy, i, slow)
 		}(workerS3, i, slow)
 	}

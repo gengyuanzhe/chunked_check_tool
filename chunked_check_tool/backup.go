@@ -34,10 +34,14 @@ import (
 //     the bad copy stays in the backup
 //     bucket as evidence
 //
-// Handle returns the error that counts toward the worker's slow mode
-// (runWorker): non-nil only when a request failed and it was not a 404 —
-// a missing object, a rewritten one, and a bad copy are all settled
-// without the node failing.
+// Handle returns, with the nodeVerdict, what this task's requests said about
+// the worker's node (runWorker): nodeFailed with the request error only when
+// the HEAD or the relay failed and it was not a 404; nodeAnswered — with a
+// nil error — for everything else: a 404 (the object is gone, the node
+// answered, the row still lands in backup_failed.txt), a rewritten object
+// (mismatch), a failed ETag verification (the requests succeeded; the copy
+// is bad), and a passed backup. A backup task always opens with a HEAD, so
+// there is no nodeUntested here.
 type BackupChecker struct {
 	worker S3API
 	out    *Output
@@ -49,7 +53,7 @@ func NewBackupChecker(worker S3API, out *Output, stats *Stats, cfg *Config) *Bac
 	return &BackupChecker{worker: worker, out: out, stats: stats, cfg: cfg}
 }
 
-func (c *BackupChecker) Handle(task BackupTask) error {
+func (c *BackupChecker) Handle(task BackupTask) (nodeVerdict, error) {
 	if headETag, size, err := c.worker.HeadObject(context.Background(), task.Key); err != nil {
 		return c.fail(task, "head", err)
 	} else if headETag != task.ETag {
@@ -61,7 +65,7 @@ func (c *BackupChecker) Handle(task BackupTask) error {
 		c.out.WriteMismatch(task.RawLine)
 		c.out.WriteMismatchLog(task.Key, task.IsMultipart, task.ETag, headETag, size)
 		c.stats.IncrBackupMismatch()
-		return nil
+		return nodeAnswered, nil
 	} else {
 		return c.backup(task, headETag, size)
 	}
@@ -72,7 +76,7 @@ func (c *BackupChecker) Handle(task BackupTask) error {
 // exactly at the input line's original offsets: a byte-faithful relay
 // then reproduces the source's md5-of-part-md5s-N ETag (regular objects:
 // plain MD5).
-func (c *BackupChecker) backup(task BackupTask, srcETag string, size int64) error {
+func (c *BackupChecker) backup(task BackupTask, srcETag string, size int64) (nodeVerdict, error) {
 	var dstETag string
 	var err error
 	if task.IsMultipart {
@@ -85,14 +89,14 @@ func (c *BackupChecker) backup(task BackupTask, srcETag string, size int64) erro
 	}
 	if dstETag != srcETag {
 		// Not a request error: the relay succeeded, the copy just does not
-		// reproduce the source ETag. It is recorded like any failure but
-		// does not count toward the worker's slow mode.
+		// reproduce the source ETag. It is recorded like any failure, but the
+		// node answered every request, so the verdict is nodeAnswered.
 		c.fail(task, "etag", fmt.Errorf("backup bucket etag %q != source etag %q", dstETag, srcETag))
-		return nil
+		return nodeAnswered, nil
 	}
 	c.out.WriteBackupOk(task.RawLine)
 	c.stats.IncrBackupOk()
-	return nil
+	return nodeAnswered, nil
 }
 
 // relayRegular streams the whole object through one PUT. size==0 skips the
@@ -153,12 +157,13 @@ func (c *BackupChecker) relayMultipart(task BackupTask, size int64) (string, err
 	return dstETag, nil
 }
 
-// fail writes the task's result files and returns the error that counts
-// toward the worker's slow mode: the error itself, or nil when it was a
-// 404 (a missing object is not a failing node).
-func (c *BackupChecker) fail(task BackupTask, stage string, err error) error {
+// fail writes the task's result files and returns the slow-mode verdict for
+// the request that failed: nodeFailed with the error itself, or nodeAnswered
+// with a nil error when it was a 404 (a missing object is not a failing
+// node, but the node answered).
+func (c *BackupChecker) fail(task BackupTask, stage string, err error) (nodeVerdict, error) {
 	c.out.WriteBackupFailed(task.RawLine)
 	c.out.WriteBackupFailedLog(task.Key, stage, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 	c.stats.IncrBackupFailed()
-	return slowModeErr(err)
+	return verdictFromErr(err)
 }

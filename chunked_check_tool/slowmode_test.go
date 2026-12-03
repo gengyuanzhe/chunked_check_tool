@@ -453,21 +453,50 @@ func err503s(n int) []error {
 }
 
 // TestCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode — the
-// error Handle returns is exactly the one that counts toward the worker's
-// slow mode: non-nil when a request error settled the task into
-// check_failed.txt, nil when the task failed on a 404 (a missing object is
-// still written to check_failed.txt but is not a failing node), and nil when
-// the object settles without a request error.
+// verdict and the error Handle returns are exactly what drives the worker's
+// slow mode: nodeFailed with the request error when a request error settled
+// the task into check_failed.txt; nodeAnswered with a nil error when the
+// node answered — a clean object, or a 404 (a missing object still lands in
+// check_failed.txt but the node is up); nodeUntested when the task was
+// settled with no request at all (an empty object; a multipart object
+// without part offsets in multipart_check_mode 0).
 func TestCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *testing.T) {
 	cases := []struct {
-		name       string
-		err        error
-		wantErr    bool
-		wantFailed bool // the object is in check_failed.txt
+		name        string
+		err         error
+		task        VerifyTask
+		wantVerdict nodeVerdict
+		wantFailed  bool // the object is in check_failed.txt
 	}{
-		{"503 SlowDown", fakeS3Err(503, "SlowDown", "", ""), true, true},
-		{"404 NoSuchKey", fakeS3Err(404, "NoSuchKey", "", ""), false, true},
-		{"clean object", nil, false, false},
+		{
+			name:        "503 SlowDown",
+			err:         fakeS3Err(503, "SlowDown", "", ""),
+			task:        VerifyTask{Key: "path/obj", ETag: "0123456789abcdef0123456789abcdef", Size: 1},
+			wantVerdict: nodeFailed,
+			wantFailed:  true,
+		},
+		{
+			name:        "404 NoSuchKey",
+			err:         fakeS3Err(404, "NoSuchKey", "", ""),
+			task:        VerifyTask{Key: "path/obj", ETag: "0123456789abcdef0123456789abcdef", Size: 1},
+			wantVerdict: nodeAnswered,
+			wantFailed:  true,
+		},
+		{
+			name:        "clean object",
+			task:        VerifyTask{Key: "path/obj", ETag: "0123456789abcdef0123456789abcdef", Size: 1},
+			wantVerdict: nodeAnswered,
+		},
+		{
+			name:        "empty object (no request)",
+			task:        VerifyTask{Key: "path/obj", ETag: "0123456789abcdef0123456789abcdef", Size: 0},
+			wantVerdict: nodeUntested,
+		},
+		{
+			name:        "multipart without offsets (no request)",
+			task:        VerifyTask{Key: "path/obj", ETag: "0123456789abcdef0123456789abcdef-2", IsMultipart: true, Size: 10},
+			wantVerdict: nodeUntested,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -479,18 +508,21 @@ func TestCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *testing.
 			}
 			s := NewStats()
 			c := NewChecker(&FakeS3{Err: tc.err, Body: []byte("normal object content")}, out, s, cfg)
-			got := c.Handle(VerifyTask{Key: "path/obj", ETag: "0123456789abcdef0123456789abcdef", Size: 1})
+			verdict, gotErr := c.Handle(tc.task)
 			if err := out.Close(); err != nil {
 				t.Fatalf("close output: %v", err)
 			}
-			if (got != nil) != tc.wantErr {
-				t.Errorf("Handle returned %v, want an error: %v", got, tc.wantErr)
+			if verdict != tc.wantVerdict {
+				t.Errorf("Handle returned verdict %v, want %v", verdict, tc.wantVerdict)
+			}
+			if (gotErr != nil) != (tc.wantVerdict == nodeFailed) {
+				t.Errorf("Handle returned error %v, want a non-nil one exactly for nodeFailed", gotErr)
 			}
 			cf, err := os.ReadFile(filepath.Join(dir, "check_failed.txt"))
 			if err != nil {
 				t.Fatalf("read check_failed.txt: %v", err)
 			}
-			wantLine := "test-bkt\x1fpath/obj\x1f0123456789abcdef0123456789abcdef"
+			wantLine := "test-bkt\x1fpath/obj\x1f" + tc.task.ETag
 			if tc.wantFailed {
 				if line := strings.TrimSpace(string(cf)); line != wantLine {
 					t.Errorf("check_failed.txt = %q, want %q", line, wantLine)
@@ -556,6 +588,82 @@ func TestRunCheckWorkerA404RestartsTheFailureStreak(t *testing.T) {
 	}
 }
 
+// TestRunCheckWorkerAnObjectWithoutARequestKeepsTheSlowMode — an object that
+// is settled without a request says nothing about the node: a multipart
+// object with no part offsets (which is every multipart object under the
+// default multipart_check_mode: 0; an empty object is the same story) must
+// neither add a failure nor end slow mode. Three failing GETs isolate the
+// node; the multipart object after them is recorded unverified with no
+// request, and the worker stays in slow mode: no recovered line, and the
+// node still counts as isolated.
+func TestRunCheckWorkerAnObjectWithoutARequestKeepsTheSlowMode(t *testing.T) {
+	logs := captureLogs(t)
+	cfg := &Config{
+		OutputDir:           t.TempDir(),
+		IsCheck:             true,
+		Endpoints:           []string{"10.0.0.5:9000"},
+		FailureThreshold:    3,
+		SlowModeIntervalSec: 0.05,
+	}
+	nodes := newNodeStatus(cfg.Endpoints)
+	slow := newSlowMode(cfg, nodes, 0, "check-0")
+	tasks := append(regularTasks(3), VerifyTask{
+		Key:         "mp-0",
+		ETag:        "0123456789abcdef0123456789abcdef-2",
+		IsMultipart: true,
+		Size:        10,
+	})
+	reqs, _ := runCheckWorkerOver(t, cfg, err503s(3), slow, tasks)
+	if n := len(reqs.recorded()); n != 3 {
+		t.Errorf("requests = %d, want 3 (the multipart object is settled without a request)", n)
+	}
+	if !slow.inSlow {
+		t.Error("the worker left slow mode on an object that sent no request; no request succeeded")
+	}
+	if got := nodes.Counts(); got != (NodeStatus{OK: 0, Total: 1}) {
+		t.Errorf("Counts after the request-less object = %+v, want {OK: 0, Total: 1} (still isolated)", got)
+	}
+	wantIsolated := "node 10.0.0.5:9000 isolated: worker check-0 failed 3 times in a row"
+	if !strings.Contains(logs.String(), wantIsolated) {
+		t.Errorf("run.log missing %q; logs:\n%s", wantIsolated, logs.String())
+	}
+	if strings.Contains(logs.String(), "recovered") {
+		t.Errorf("run.log has a recovered line although no request succeeded; logs:\n%s", logs.String())
+	}
+}
+
+// TestRunCheckWorkerObjectsWithoutARequestDoNotRestartTheStreak — an object
+// settled without a request does not break the streak of failures either:
+// regular (503) and empty objects alternating, four of each, leave four
+// failures in a row from the slow mode's point of view, so the third gap
+// between the four GETs already waits. (Reading the request-less objects as
+// successes would reset the count after every failure: twelve failing GETs,
+// never a wait.)
+func TestRunCheckWorkerObjectsWithoutARequestDoNotRestartTheStreak(t *testing.T) {
+	cfg := &Config{OutputDir: t.TempDir(), IsCheck: true}
+	slow := &slowMode{threshold: 3, interval: 100 * time.Millisecond}
+	tasks := make([]VerifyTask, 0, 8)
+	for i := 0; i < 4; i++ {
+		tasks = append(tasks,
+			VerifyTask{Key: fmt.Sprintf("obj-%d", i), ETag: "0123456789abcdef0123456789abcdef", Size: 1},
+			VerifyTask{Key: fmt.Sprintf("empty-%d", i), ETag: "0123456789abcdef0123456789abcdef", Size: 0},
+		)
+	}
+	reqs, s := runCheckWorkerOver(t, cfg, err503s(4), slow, tasks)
+	if got := gapsBetween(reqs.recorded(), 100*time.Millisecond); !slices.Equal(got, []string{"short", "short", "wait"}) {
+		t.Errorf("gaps between requests = %v, want [short short wait] (the empty objects keep the streak)", got)
+	}
+	if n := len(reqs.recorded()); n != 4 {
+		t.Errorf("requests = %d, want 4 (only the regular objects send one)", n)
+	}
+	if got := s.Snapshot().CheckFailed; got != 4 {
+		t.Errorf("check_failed = %d, want 4 (every regular object's GET fails)", got)
+	}
+	if got := s.Snapshot().OkObjects; got != 4 {
+		t.Errorf("ok_obj = %d, want 4 (the empty objects are clean without a request)", got)
+	}
+}
+
 // TestRunCheckWorkerCountsAFailedMultipartObjectOnce — a multipart object
 // whose first part probe fails is settled by that one request (the object
 // goes to mp_check_failed.txt), and that failure counts toward the streak
@@ -601,39 +709,53 @@ func TestRunCheckWorkerCountsAFailedMultipartObjectOnce(t *testing.T) {
 }
 
 // TestBackupCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode —
-// the error Handle returns is exactly the one that counts toward the
-// worker's slow mode: non-nil only when the HEAD was a request error. A
-// 404 still lands the row in backup_failed.txt but is a missing object,
-// not a failing node; a rewritten object (mismatch) and a copy whose ETag
-// disagrees with the source's (stage=etag) are settled without any request
-// failing.
+// the verdict and the error Handle returns are exactly what drives the
+// worker's slow mode: nodeFailed with the request error only when the HEAD or
+// the relay failed with something other than a 404. A 404 — of the HEAD or of
+// the relay's download — still lands the row in backup_failed.txt but the
+// node answered (nodeAnswered, nil); a rewritten object (mismatch) and a copy
+// whose ETag disagrees with the source's (stage=etag) are settled with every
+// request answered (nodeAnswered). A backup task always opens with a HEAD, so
+// no row here returns nodeUntested.
 func TestBackupCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *testing.T) {
 	body := []byte("hello backup world")
 	cases := []struct {
-		name    string
-		f       *FakeS3
-		task    BackupTask
-		wantErr bool
-		file    string // the result file that holds the task's raw line
+		name        string
+		f           *FakeS3
+		task        BackupTask
+		wantVerdict nodeVerdict
+		file        string // the result file that holds the task's raw line
 	}{
 		{
-			name:    "head 503 SlowDown",
-			f:       &FakeS3{HeadErr: fakeS3Err(503, "SlowDown", "", "")},
-			task:    BackupTask{Key: "obj", RawLine: "mybucket|obj"},
-			wantErr: true,
-			file:    "backup_failed.txt",
+			name:        "head 503 SlowDown",
+			f:           &FakeS3{HeadErr: fakeS3Err(503, "SlowDown", "", "")},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj"},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
 		},
 		{
-			name: "head 404 NoSuchKey",
-			f:    &FakeS3{HeadErr: fakeS3Err(404, "NoSuchKey", "", "")},
-			task: BackupTask{Key: "obj", RawLine: "mybucket|obj"},
-			file: "backup_failed.txt",
+			name:        "head 404 NoSuchKey",
+			f:           &FakeS3{HeadErr: fakeS3Err(404, "NoSuchKey", "", "")},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj"},
+			wantVerdict: nodeAnswered,
+			file:        "backup_failed.txt",
 		},
 		{
-			name: "head etag differs from the row's",
-			f:    &FakeS3{Heads: map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body))}}},
-			task: BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: "0123456789abcdef0123456789abcdef"},
-			file: "mismatch.txt",
+			name: "relay 404 NoSuchKey",
+			f: &FakeS3{
+				Heads:       map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body))}},
+				DownloadErr: fakeS3Err(404, "NoSuchKey", "", ""),
+			},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeAnswered,
+			file:        "backup_failed.txt",
+		},
+		{
+			name:        "head etag differs from the row's",
+			f:           &FakeS3{Heads: map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body))}}},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: "0123456789abcdef0123456789abcdef"},
+			wantVerdict: nodeAnswered,
+			file:        "mismatch.txt",
 		},
 		{
 			name: "copy etag differs from the source's",
@@ -643,17 +765,21 @@ func TestBackupCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *te
 			},
 			// The row carries the bogus source ETag so the relay happens; the
 			// copy's real MD5 then disagrees with it.
-			task: BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: "00000000000000000000000000000000"},
-			file: "backup_failed.txt",
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: "00000000000000000000000000000000"},
+			wantVerdict: nodeAnswered,
+			file:        "backup_failed.txt",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c, dir, flush := newBackupTestEnv(t, tc.f)
-			got := c.Handle(tc.task)
+			verdict, gotErr := c.Handle(tc.task)
 			flush()
-			if (got != nil) != tc.wantErr {
-				t.Errorf("Handle returned %v, want an error: %v", got, tc.wantErr)
+			if verdict != tc.wantVerdict {
+				t.Errorf("Handle returned verdict %v, want %v", verdict, tc.wantVerdict)
+			}
+			if (gotErr != nil) != (tc.wantVerdict == nodeFailed) {
+				t.Errorf("Handle returned error %v, want a non-nil one exactly for nodeFailed", gotErr)
 			}
 			if data := readBackupFile(t, dir, tc.file); data != tc.task.RawLine+"\n" {
 				t.Errorf("%s = %q, want the raw line %q", tc.file, data, tc.task.RawLine)

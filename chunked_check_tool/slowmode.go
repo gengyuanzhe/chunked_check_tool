@@ -172,15 +172,66 @@ func slowModeErr(err error) error {
 	return err
 }
 
+// nodeVerdict says what one task's requests told the worker about its node.
+// The handle functions return it next to the task's error so the worker loop
+// can keep its node bookkeeping honest: slow mode is driven by requests, not
+// by tasks, and a task that settles without a request must not read as a
+// success — that would log a recovery nothing proved and let alternating
+// request-less objects defeat slow mode entirely.
+type nodeVerdict int
+
+const (
+	// nodeUntested: the task was settled without a request — an empty
+	// object, or a multipart object without part offsets. It says nothing
+	// about the node: no failure, and no success that would end slow mode.
+	nodeUntested nodeVerdict = iota
+	// nodeAnswered: the node answered a request — with what the task needed,
+	// or with a 404 (the object is gone, the node is up). It counts as a
+	// success: it clears the failure count and ends slow mode.
+	nodeAnswered
+	// nodeFailed: a request failed and it was not a 404; the error returned
+	// with it is the one that counts toward slow mode.
+	nodeFailed
+)
+
+// verdictFromErr maps one request error onto the slow-mode verdict: a 404
+// means the node answered (the object is gone, the node is up) —
+// nodeAnswered with a nil error, which clears the failure count exactly
+// like a success; anything else is a failing node — nodeFailed with the
+// error itself, which counts toward slow mode. Call it with a real request
+// error only (a nil error would read as nodeAnswered).
+func verdictFromErr(err error) (nodeVerdict, error) {
+	if slowModeErr(err) == nil {
+		return nodeAnswered, nil
+	}
+	return nodeFailed, err
+}
+
+// String names the verdict, for test failure messages.
+func (v nodeVerdict) String() string {
+	switch v {
+	case nodeUntested:
+		return "nodeUntested"
+	case nodeAnswered:
+		return "nodeAnswered"
+	case nodeFailed:
+		return "nodeFailed"
+	}
+	return fmt.Sprintf("nodeVerdict(%d)", int(v))
+}
+
 // runWorker is the loop the check and the backup workers run: until ch
 // closes, wait out the slow mode, take one task, and handle it between
 // busy.begin(i) and busy.end(i) — the progress line counts a worker busy
 // exactly while it has a task in hand, so one waiting in slow mode (in
-// slow.wait, or for the next task) is not busy. A non-nil error from handle
-// is a failed request (the caller filtered 404s out beforehand, see
-// slowModeErr) and goes to slow.failed; a nil one to slow.succeeded. busy
-// and slow may both be nil: no activity row, no counting, no waiting.
-func runWorker[T any](ch <-chan T, handle func(T) error, busy *workerPool, i int, slow *slowMode) {
+// slow.wait, or for the next task) is not busy. What handle reports about
+// the node drives the slow mode: nodeFailed calls slow.failed with the
+// error that counts, nodeAnswered calls slow.succeeded (a 404 is an answer
+// too, so it clears the count like a success), and nodeUntested — a task
+// settled without a request — does neither: the streak and slow mode stay
+// as they were. busy and slow may both be nil: no activity row, no counting,
+// no waiting.
+func runWorker[T any](ch <-chan T, handle func(T) (nodeVerdict, error), busy *workerPool, i int, slow *slowMode) {
 	for {
 		// The wait comes before the receive: it paces the worker between
 		// items instead of holding a task it has already taken.
@@ -192,13 +243,14 @@ func runWorker[T any](ch <-chan T, handle func(T) error, busy *workerPool, i int
 		if busy != nil {
 			busy.begin(i)
 		}
-		err := handle(task)
+		verdict, err := handle(task)
 		if busy != nil {
 			busy.end(i)
 		}
-		if err != nil {
+		switch verdict {
+		case nodeFailed:
 			slow.failed(err)
-		} else {
+		case nodeAnswered:
 			slow.succeeded()
 		}
 	}

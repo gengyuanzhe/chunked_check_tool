@@ -131,12 +131,16 @@ func (c *Checker) SetJournal(j *JournalTracker) {
 // file-input mode (-check-file) does not bump them either (no S3 LIST);
 // its summary reports read instead of list_all.
 //
-// The returned error is the one that counts toward the worker's slow mode:
-// non-nil exactly when a request error settled this task into
-// check_failed.txt or mp_check_failed.txt (a 404 is a missing object, not a
-// failing node — slowModeErr filters it out even though the task is still
-// written to the failure file), nil for every other outcome: clean,
-// corrupted, unverified. runWorker feeds it into the worker's slowMode.
+// The returned nodeVerdict and error tell the worker's slow mode what this
+// task's requests said about its node (runWorker): nodeFailed with the
+// request error exactly when one settled the task into check_failed.txt or
+// mp_check_failed.txt and it was not a 404; nodeAnswered — with a nil error —
+// when the node answered (clean, corrupted, or a 404: the object is gone
+// but the node is up, and the task is still written to its failure file);
+// nodeUntested when the task was settled without a request at all — an
+// empty object, or a multipart object without part offsets — which neither
+// fails the node nor ends slow mode. Under HeadFirst the HEAD is answered
+// first, so even the paths that send nothing more report nodeAnswered.
 //
 // HeadFirst (set by the file-input sources) HEADs the object to fill ETag/Size
 // before probing — file input rows omit Size, and it is needed by
@@ -158,7 +162,7 @@ func (c *Checker) SetJournal(j *JournalTracker) {
 //     at; the object is recorded unverified in mp.txt the same way, and
 //     run.log gets a line. Offsets that are wrong but inside the object
 //     cannot be told from right ones and are probed at as they stand.
-func (c *Checker) Handle(task VerifyTask) error {
+func (c *Checker) Handle(task VerifyTask) (nodeVerdict, error) {
 	if c.journal != nil {
 		// Terminal AFTER the body pushed the result line into its output
 		// channel: the deferred call runs after every write in Handle, so
@@ -167,6 +171,11 @@ func (c *Checker) Handle(task VerifyTask) error {
 		// ordering (see runJournalCheckpoints).
 		defer c.journal.Terminal(task.JournalPrefix, task.PageSeq)
 	}
+	// headAnswered stays false in the scan (no request of the task's own
+	// came before the paths below) and turns true once HeadFirst's HEAD is
+	// answered: every later path then reports an answered node, even the
+	// ones that send nothing more.
+	headAnswered := false
 	if task.HeadFirst {
 		etag, size, err := c.worker.HeadObject(context.Background(), task.Key)
 		if err != nil {
@@ -182,8 +191,9 @@ func (c *Checker) Handle(task VerifyTask) error {
 				c.out.WriteCheckFailedLog(task.Key, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 				c.stats.IncrCheckFailed()
 			}
-			return slowModeErr(err)
+			return verdictFromErr(err)
 		}
+		headAnswered = true
 		task.ETag = etag
 		task.Size = size
 		// The row's offsets are part boundaries of the object the row was
@@ -225,9 +235,22 @@ func (c *Checker) Handle(task VerifyTask) error {
 			c.out.WriteSuccess(task.OwnerID, task.Key, task.ETag) // Output gates it on the success-log switch
 			c.stats.IncrOkObjects()
 		}
-		return nil
+		return noRequestVerdict(headAnswered), nil
 	}
-	return c.verify(task)
+	return c.verify(task, headAnswered)
+}
+
+// noRequestVerdict maps a path that settled the task without any request of
+// its own onto the slow-mode verdict: nodeUntested in the scan (an empty
+// object, or a multipart object without part offsets — nothing was asked of
+// the node, so the streak and slow mode stay as they were), nodeAnswered
+// under HeadFirst (this task's HEAD was answered, which already said the
+// node is up).
+func noRequestVerdict(headAnswered bool) nodeVerdict {
+	if headAnswered {
+		return nodeAnswered
+	}
+	return nodeUntested
 }
 
 // offsetsFitSize says whether every part offset lies inside an object of
@@ -254,10 +277,13 @@ func offsetsFitSize(offs []int64, size int64) bool {
 // boundary+tail) and probeAndRoute runs each probe; first settled
 // (corrupted or failed) wins. All probes clean → ok_object / ok_mp.
 //
-// It returns the error that counts toward the worker's slow mode (see
-// Handle): non-nil only when a part/whole-object probe request error routed
-// the task to check_failed.txt or mp_check_failed.txt.
-func (c *Checker) verify(task VerifyTask) error {
+// It returns, with the nodeVerdict, what this task's requests said about the
+// worker's node (see Handle): nodeFailed with the request error exactly when
+// a part/whole-object probe error routed the task to check_failed.txt or
+// mp_check_failed.txt and it was not a 404; nodeAnswered when the node
+// answered (clean, corrupted, or a 404); nodeUntested when the object was
+// recorded unverified with no request at all (multipart without offsets).
+func (c *Checker) verify(task VerifyTask, headAnswered bool) (nodeVerdict, error) {
 	if task.IsMultipart && len(task.Offsets) == 0 {
 		if c.out.listParseFailedEnabled {
 			c.out.WriteListParseFailedLog(task.Key, task.OwnerID, task.Size, task.ETag)
@@ -266,7 +292,7 @@ func (c *Checker) verify(task VerifyTask) error {
 		} else {
 			c.out.WriteMultipartAll(task.OwnerID, task.Key, task.ETag)
 		}
-		return nil
+		return noRequestVerdict(headAnswered), nil
 	}
 	result, err := runProbes(context.Background(), c.worker, task, c.cfg.WholeObjectProbeThreshold)
 	switch result {
@@ -278,7 +304,7 @@ func (c *Checker) verify(task VerifyTask) error {
 			c.out.WriteCorrupted(task.OwnerID, task.Key, task.ETag)
 			c.stats.IncrCorruptedObjects()
 		}
-		return nil
+		return nodeAnswered, nil
 	case probeFailed:
 		if task.IsMultipart {
 			c.out.WriteMpCheckFailed(task.Key, task.ETag, task.Offsets)
@@ -289,7 +315,7 @@ func (c *Checker) verify(task VerifyTask) error {
 			c.out.WriteCheckFailedLog(task.Key, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 			c.stats.IncrCheckFailed()
 		}
-		return slowModeErr(err)
+		return verdictFromErr(err)
 	}
 	// probeClean: the success lines are gated by Output, not here: bucket
 	// mode honours is_success_log / is_multipart_success_log, -check-file
@@ -301,7 +327,7 @@ func (c *Checker) verify(task VerifyTask) error {
 		c.out.WriteSuccess(task.OwnerID, task.Key, task.ETag)
 		c.stats.IncrOkObjects()
 	}
-	return nil
+	return nodeAnswered, nil
 }
 
 // probeResult is the outcome of running a VerifyTask's probe matrix.
