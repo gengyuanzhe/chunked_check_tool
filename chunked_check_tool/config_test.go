@@ -556,10 +556,10 @@ func TestLoadConfig_LatencyWindowSec(t *testing.T) {
 	}
 }
 
-// TestLoadConfig_JournalCheckpointIntervalSec — absent falls back to 3600s
+// TestLoadConfig_CheckCheckpointIntervalSec — absent falls back to 3600s
 // (1 hour: a kill -9 loses at most one interval of scan progress); a positive
 // explicit value is kept; negative is rejected.
-func TestLoadConfig_JournalCheckpointIntervalSec(t *testing.T) {
+func TestLoadConfig_CheckCheckpointIntervalSec(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		yaml string
@@ -567,8 +567,8 @@ func TestLoadConfig_JournalCheckpointIntervalSec(t *testing.T) {
 		err  string
 	}{
 		{"default", "", 3600, ""},
-		{"explicit", "journal_checkpoint_interval_sec: 30\n", 30, ""},
-		{"negative", "journal_checkpoint_interval_sec: -1\n", 0, "journal_checkpoint_interval_sec"},
+		{"explicit", "check_checkpoint_interval_sec: 30\n", 30, ""},
+		{"negative", "check_checkpoint_interval_sec: -1\n", 0, "check_checkpoint_interval_sec"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -587,10 +587,21 @@ func TestLoadConfig_JournalCheckpointIntervalSec(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.JournalCheckpointIntervalSec != tc.want {
-				t.Errorf("JournalCheckpointIntervalSec = %d, want %d", cfg.JournalCheckpointIntervalSec, tc.want)
+			if cfg.CheckCheckpointIntervalSec != tc.want {
+				t.Errorf("CheckCheckpointIntervalSec = %d, want %d", cfg.CheckCheckpointIntervalSec, tc.want)
 			}
 		})
+	}
+}
+
+// TestPrintConfigNamesTheCheckCheckpointInterval — the config snapshot shows
+// the scan's checkpoint interval under the key the config file uses, so
+// run.log says how much a kill -9 can cost this run.
+func TestPrintConfigNamesTheCheckCheckpointInterval(t *testing.T) {
+	var buf bytes.Buffer
+	printConfig(&buf, "cfg.yaml", &Config{CheckCheckpointIntervalSec: 3600}, "bkt", "", "", "", "", "", "", "")
+	if want := "\n    check_checkpoint_interval_sec: 3600\n"; !strings.Contains(buf.String(), want) {
+		t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
 	}
 }
 

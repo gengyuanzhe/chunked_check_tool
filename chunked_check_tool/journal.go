@@ -564,7 +564,7 @@ func snapshotNow(journalPath string, q *Queue, tr *JournalTracker, out resultFlu
 // Lifecycle: cancel ctx after listing and checking have fully finished and
 // BEFORE out.Close() — FlushAndSync must never meet closed channels.
 //
-// interval is the time between two ticks: journal_checkpoint_interval_sec.
+// interval is the time between two ticks: check_checkpoint_interval_sec.
 func runJournalCheckpoints(ctx context.Context, q *Queue, tr *JournalTracker, out resultFlusher, stats *Stats, journalPath string, interval time.Duration) {
 	snapshotNow(journalPath, q, tr, out, stats)
 	snapshotLoop(ctx, q, tr, out, stats, journalPath, interval)

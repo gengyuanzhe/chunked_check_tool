@@ -853,7 +853,7 @@ func TestSnapshotEmitsCursorWithPipeOrNewlineMarker(t *testing.T) {
 }
 
 // TestRunJournalZeroIntervalUsesDefault — a Config built without LoadConfig
-// (as tests do) leaves journal_checkpoint_interval_sec at zero. A zero
+// (as tests do) leaves check_checkpoint_interval_sec at zero. A zero
 // interval would panic the ticker and take the process down, so run() falls
 // back to the default and the run completes.
 func TestRunJournalZeroIntervalUsesDefault(t *testing.T) {

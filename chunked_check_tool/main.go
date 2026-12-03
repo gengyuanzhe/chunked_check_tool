@@ -159,7 +159,7 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, check
 	fmt.Fprintf(w, "    encoding_type_url: %t\n", cfg.EncodingTypeURL)
 	fmt.Fprintf(w, "    debug_log: %t\n", cfg.DebugLog)
 	fmt.Fprintf(w, "    latency_window_sec: %d\n", cfg.LatencyWindowSec)
-	fmt.Fprintf(w, "    journal_checkpoint_interval_sec: %d\n", cfg.JournalCheckpointIntervalSec)
+	fmt.Fprintf(w, "    check_checkpoint_interval_sec: %d\n", cfg.CheckCheckpointIntervalSec)
 	fmt.Fprintf(w, "    backup_checkpoint_interval_sec: %d\n", cfg.BackupCheckpointIntervalSec)
 	fmt.Fprintf(w, "    obj_ch_capacity: %d\n", cfg.ObjChCapacity)
 	fmt.Fprintf(w, "    output_ch_capacity: %d\n", cfg.OutputChCapacity)
@@ -248,9 +248,9 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	// negatives; a Config built without LoadConfig leaves it zero, and a
 	// zero interval would panic the ticker, so that falls back to the
 	// default too.
-	journalInterval := time.Duration(cfg.JournalCheckpointIntervalSec) * time.Second
+	journalInterval := time.Duration(cfg.CheckCheckpointIntervalSec) * time.Second
 	if journalInterval <= 0 {
-		journalInterval = time.Duration(defaultJournalCheckpointIntervalSec) * time.Second
+		journalInterval = time.Duration(defaultCheckCheckpointIntervalSec) * time.Second
 	}
 
 	fileInput := FileInputNone

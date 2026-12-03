@@ -24,9 +24,9 @@ const (
 	MultipartCheckModeOffset = 1
 )
 
-// defaultJournalCheckpointIntervalSec is journal_checkpoint_interval_sec
+// defaultCheckCheckpointIntervalSec is check_checkpoint_interval_sec
 // when the config leaves it out: 1 hour.
-const defaultJournalCheckpointIntervalSec = 3600
+const defaultCheckCheckpointIntervalSec = 3600
 
 // defaultBackupCheckpointIntervalSec is backup_checkpoint_interval_sec when
 // the config leaves it out: one checkpoint a minute. Each one costs a flush
@@ -130,11 +130,11 @@ type Config struct {
 	// diluted by early spikes and hides current-batch health. Default 60s;
 	// 0 (absent) = default, negative rejected.
 	LatencyWindowSec int `yaml:"latency_window_sec"`
-	// JournalCheckpointIntervalSec is the time between two journal
+	// CheckCheckpointIntervalSec is the time between two journal
 	// checkpoints in S3-listing scans: a kill -9 loses at most one interval
 	// of scan progress. Default 3600 (1 hour); 0 (absent) = default,
 	// negative rejected.
-	JournalCheckpointIntervalSec int64 `yaml:"journal_checkpoint_interval_sec"`
+	CheckCheckpointIntervalSec int64 `yaml:"check_checkpoint_interval_sec"`
 	// BackupCheckpointIntervalSec is the time between two checkpoints of a
 	// backup run: each records the last row of the run's list before which
 	// every row is handled, so a kill -9 loses at most one interval of
@@ -272,11 +272,11 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	// Journal checkpoint interval in seconds; absent (0) = the default.
 	// Negative is meaningless and rejected.
-	if cfg.JournalCheckpointIntervalSec == 0 {
-		cfg.JournalCheckpointIntervalSec = defaultJournalCheckpointIntervalSec
+	if cfg.CheckCheckpointIntervalSec == 0 {
+		cfg.CheckCheckpointIntervalSec = defaultCheckCheckpointIntervalSec
 	}
-	if cfg.JournalCheckpointIntervalSec < 0 {
-		return nil, fmt.Errorf("journal_checkpoint_interval_sec must be >= 1 seconds (got %d)", cfg.JournalCheckpointIntervalSec)
+	if cfg.CheckCheckpointIntervalSec < 0 {
+		return nil, fmt.Errorf("check_checkpoint_interval_sec must be >= 1 seconds (got %d)", cfg.CheckCheckpointIntervalSec)
 	}
 	// Backup checkpoint interval in seconds; absent (0) = the default.
 	// Negative is meaningless and rejected.
