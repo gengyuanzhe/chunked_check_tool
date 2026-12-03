@@ -24,7 +24,7 @@ func startJournalLoop(t *testing.T, dir string, q *Queue, tr *JournalTracker, in
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { o.Close() })
-	path = filepath.Join(dir, "journal.txt")
+	path = filepath.Join(dir, "check_checkpoint.txt")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -93,10 +93,10 @@ func TestWriteJournalSnapshotWritesQueueRows(t *testing.T) {
 	for _, s := range []string{"a/", "b/", "c/\x00tok"} {
 		q.Push(s)
 	}
-	if err := writeJournalSnapshot(filepath.Join(dir, "journal.txt"), q, NewJournalTracker(), noopFlusher{}); err != nil {
+	if err := writeJournalSnapshot(filepath.Join(dir, "check_checkpoint.txt"), q, NewJournalTracker(), noopFlusher{}); err != nil {
 		t.Fatal(err)
 	}
-	assertFileContent(t, dir, "journal.txt", "discovered\x1fa/\ndiscovered\x1fb/\ncursor\x1fc/\x1ftok\n")
+	assertFileContent(t, dir, "check_checkpoint.txt", "discovered\x1fa/\ndiscovered\x1fb/\ncursor\x1fc/\x1ftok\n")
 }
 
 // TestWriteJournalSnapshotWritesInFlightRows — each taken, unfinished prefix
@@ -111,10 +111,10 @@ func TestWriteJournalSnapshotWritesInFlightRows(t *testing.T) {
 	tr.RegisterPage("c/", "", 0, "T1")
 	tr.RegisterPage("c/", "T1", 1, "T2")
 	tr.RegisterPage("c/", "T2", 1, "T3")
-	if err := writeJournalSnapshot(filepath.Join(dir, "journal.txt"), NewQueue(), tr, noopFlusher{}); err != nil {
+	if err := writeJournalSnapshot(filepath.Join(dir, "check_checkpoint.txt"), NewQueue(), tr, noopFlusher{}); err != nil {
 		t.Fatal(err)
 	}
-	assertFileContent(t, dir, "journal.txt",
+	assertFileContent(t, dir, "check_checkpoint.txt",
 		"cursor\x1fa/\x1fS\ncursor\x1fc/\x1fT1\nlisted\x1fc/\x1fT1\x1fT2\nlisted\x1fc/\x1fT2\x1fT3\n")
 }
 
@@ -123,10 +123,10 @@ func TestWriteJournalSnapshotWritesInFlightRows(t *testing.T) {
 // nothing pending writes an empty file.
 func TestWriteJournalSnapshotReplacesPreviousFile(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "journal.txt")
+	path := filepath.Join(dir, "check_checkpoint.txt")
 	for name, content := range map[string]string{
-		"journal.txt":     "discovered\x1fold%2F\n",
-		"journal.txt.tmp": "half written by a killed process",
+		"check_checkpoint.txt":     "discovered\x1fold%2F\n",
+		"check_checkpoint.txt.tmp": "half written by a killed process",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
 			t.Fatal(err)
@@ -139,7 +139,7 @@ func TestWriteJournalSnapshotReplacesPreviousFile(t *testing.T) {
 		t.Errorf("journal with nothing pending = %q (err=%v), want empty", data, err)
 	}
 	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
-		t.Errorf("journal.txt.tmp is still there (err=%v), want removed", err)
+		t.Errorf("check_checkpoint.txt.tmp is still there (err=%v), want removed", err)
 	}
 }
 
@@ -147,7 +147,7 @@ func TestWriteJournalSnapshotReplacesPreviousFile(t *testing.T) {
 // snapshot relies on are on disk before the file that claims them appears.
 func TestWriteJournalSnapshotFlushesResultsBeforeReplacing(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "journal.txt")
+	path := filepath.Join(dir, "check_checkpoint.txt")
 	if err := os.WriteFile(path, []byte("discovered\x1fold%2F\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestWriteJournalSnapshotFlushesResultsBeforeReplacing(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !spy.oldIntact {
-		t.Error("journal.txt was already replaced when the result files were flushed")
+		t.Error("check_checkpoint.txt was already replaced when the result files were flushed")
 	}
 }
 
@@ -172,18 +172,18 @@ func TestWriteJournalSnapshotCopiesTheTrackerBeforeFlushing(t *testing.T) {
 	tr.StartPrefix("p", "")
 	tr.RegisterPage("p", "", 1, "T1") // page 0 listed, its object not checked
 	flusher := terminalMidFlush{tr: tr, prefix: "p", pageSeq: 0}
-	if err := writeJournalSnapshot(filepath.Join(dir, "journal.txt"), NewQueue(), tr, flusher); err != nil {
+	if err := writeJournalSnapshot(filepath.Join(dir, "check_checkpoint.txt"), NewQueue(), tr, flusher); err != nil {
 		t.Fatal(err)
 	}
-	assertFileContent(t, dir, "journal.txt", "discovered\x1fp\nlisted\x1fp\x1f\x1fT1\n")
+	assertFileContent(t, dir, "check_checkpoint.txt", "discovered\x1fp\nlisted\x1fp\x1f\x1fT1\n")
 }
 
 // TestWriteJournalSnapshotSyncsTempFileBeforeRename — the temp file reaches
-// the disk before it replaces journal.txt, so after a power loss the file is
+// the disk before it replaces check_checkpoint.txt, so after a power loss the file is
 // either the whole old snapshot or the whole new one.
 func TestWriteJournalSnapshotSyncsTempFileBeforeRename(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "journal.txt")
+	path := filepath.Join(dir, "check_checkpoint.txt")
 	if err := os.WriteFile(path, []byte("discovered\x1fold%2F\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestWriteJournalSnapshotSyncsTempFileBeforeRename(t *testing.T) {
 	journalFileSync = func(f *os.File) error {
 		synced = append(synced, f.Name())
 		if data, err := os.ReadFile(path); err != nil || string(data) != "discovered\x1fold%2F\n" {
-			t.Errorf("journal.txt was already replaced when the temp file was fsynced: %q (err=%v)", data, err)
+			t.Errorf("check_checkpoint.txt was already replaced when the temp file was fsynced: %q (err=%v)", data, err)
 		}
 		return nil
 	}
@@ -206,7 +206,7 @@ func TestWriteJournalSnapshotSyncsTempFileBeforeRename(t *testing.T) {
 	if len(synced) != 1 || synced[0] != path+".tmp" {
 		t.Errorf("fsynced %v, want exactly [%s]", synced, path+".tmp")
 	}
-	assertFileContent(t, dir, "journal.txt", "discovered\x1fnew/\n")
+	assertFileContent(t, dir, "check_checkpoint.txt", "discovered\x1fnew/\n")
 }
 
 // TestWriteJournalSnapshotFailureKeepsOldFile — any failure before the
@@ -215,7 +215,7 @@ func TestWriteJournalSnapshotFailureKeepsOldFile(t *testing.T) {
 	const old = "discovered\x1fold%2F\n"
 	setup := func(t *testing.T) (path string, q *Queue) {
 		t.Helper()
-		path = filepath.Join(t.TempDir(), "journal.txt")
+		path = filepath.Join(t.TempDir(), "check_checkpoint.txt")
 		if err := os.WriteFile(path, []byte(old), 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -243,7 +243,7 @@ func TestWriteJournalSnapshotFailureKeepsOldFile(t *testing.T) {
 		if err := os.Mkdir(path+".tmp", 0755); err != nil { // a directory in the way
 			t.Fatal(err)
 		}
-		checkKept(t, path, writeJournalSnapshot(path, q, NewJournalTracker(), noopFlusher{}), "journal.txt.tmp")
+		checkKept(t, path, writeJournalSnapshot(path, q, NewJournalTracker(), noopFlusher{}), "check_checkpoint.txt.tmp")
 	})
 	t.Run("temp file fsync fails", func(t *testing.T) {
 		path, q := setup(t)
@@ -253,7 +253,7 @@ func TestWriteJournalSnapshotFailureKeepsOldFile(t *testing.T) {
 		journalDirSync = func(string) error { return nil }
 		checkKept(t, path, writeJournalSnapshot(path, q, NewJournalTracker(), noopFlusher{}), "io error")
 		if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
-			t.Errorf("journal.txt.tmp left behind (err=%v)", err)
+			t.Errorf("check_checkpoint.txt.tmp left behind (err=%v)", err)
 		}
 	})
 }
@@ -268,7 +268,7 @@ func TestWriteJournalSnapshotWritesStraightFromTheQueue(t *testing.T) {
 	for i := 0; i < 200_000; i++ {
 		q.Push(fmt.Sprintf("d%08d/", i))
 	}
-	path := filepath.Join(dir, "journal.txt")
+	path := filepath.Join(dir, "check_checkpoint.txt")
 	start := time.Now()
 	if err := writeJournalSnapshot(path, q, NewJournalTracker(), noopFlusher{}); err != nil {
 		t.Fatal(err)
@@ -298,7 +298,7 @@ func TestStartJournalCheckpointsWritesFirstSnapshotSynchronously(t *testing.T) {
 	t.Cleanup(func() { o.Close() })
 	q := NewQueue()
 	q.Push("root/")
-	path := filepath.Join(dir, "journal.txt")
+	path := filepath.Join(dir, "check_checkpoint.txt")
 	r := StartJournalCheckpoints(q, NewJournalTracker(), o, NewStats(), path, time.Hour)
 	defer r.Stop()
 	data, err := os.ReadFile(path) // no waiting: it has to be there already
@@ -379,7 +379,7 @@ func TestJournalCheckpointsCountFailedSnapshots(t *testing.T) {
 	q := NewQueue()
 	q.Push("a/")
 	stats := NewStats()
-	path := filepath.Join(dir, "journal.txt")
+	path := filepath.Join(dir, "check_checkpoint.txt")
 	failSync.Store(1)
 	r := StartJournalCheckpoints(q, NewJournalTracker(), o, stats, path, 5*time.Millisecond)
 	if got := stats.Snapshot().JournalSnapshotFailed; got != 1 {
@@ -439,7 +439,7 @@ func TestSnapshotNowFailureLogNamesWhatIsKept(t *testing.T) {
 	t.Cleanup(func() { journalFileSync, journalDirSync = oldSync, oldDirSync })
 	journalFileSync = func(*os.File) error { return errors.New("disk full") }
 
-	path := filepath.Join(t.TempDir(), "journal.txt")
+	path := filepath.Join(t.TempDir(), "check_checkpoint.txt")
 	snapshotNow(path, NewQueue(), NewJournalTracker(), noopFlusher{}, NewStats())
 	if got := buf.String(); !strings.Contains(got, "no snapshot exists yet") || strings.Contains(got, "the previous snapshot is kept") {
 		t.Errorf("log for a failed first snapshot = %q, want it to say that no snapshot exists yet", got)

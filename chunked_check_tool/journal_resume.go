@@ -12,7 +12,7 @@ import (
 // journal.go.
 
 // seedFromJournal seeds a -resume-journal run from the snapshot in
-// journal.txt, one line at a time. A discovered row puts its directory in
+// check_checkpoint.txt, one line at a time. A discovered row puts its directory in
 // the queue; a cursor row puts its directory in the queue with the marker
 // its listing resumes from; a listed row — a page's start and end marker —
 // goes into the lister's table of listed pages (see Lister.AddListedPage).

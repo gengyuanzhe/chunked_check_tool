@@ -24,7 +24,7 @@ func main() {
 	checkFile := flag.String("check-file", "", "check file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); re-checks the failure files of a prior run (check_failed.txt / mp_check_failed.txt / mismatch.txt); requires is_check=true")
 	backupFile := flag.String("backup-file", "", "backup list file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); heads each object, validates the type against the HEAD ETag, and relays it into backup_bucket without probing")
 	resumeList := flag.String("resume-list", "", "resume file path: lines of prefix<US>marker (or prefix; US=\x1f, fields URL-escaped) from a prior run's list_failed.txt; re-enumerates from each failed page's cursor. Mutually exclusive with the other file flags")
-	resumeJournal := flag.String("resume-journal", "", "resume file path: journal.txt from a prior run killed by kill -9; seeds every directory that run had not finished (in-flight ones from their cursor). Mutually exclusive with the other file flags; -prefix must be empty (the journal defines the scope)")
+	resumeJournal := flag.String("resume-journal", "", "resume file path: check_checkpoint.txt from a prior run killed by kill -9; seeds every directory that run had not finished (in-flight ones from their cursor). Mutually exclusive with the other file flags; -prefix must be empty (the journal defines the scope)")
 	resumeBackup := flag.String("resume-backup", "", "resume a backup run: the result directory (backup_output_dir) of a -backup-file or -resume-backup run that was killed; backs up the rows of its list after its checkpoint. Mutually exclusive with the other file flags")
 	flag.Parse()
 
@@ -209,7 +209,7 @@ func preflightProbeEndpoint(cfg *Config, bucket, ep string) error {
 // run wires Output, Stats, Lister, and Checker workers together.
 //
 // The process installs no signal handler: a Ctrl-C or kill ends it at once,
-// and resuming is up to the periodic snapshot (journal.txt) or the result
+// and resuming is up to the periodic snapshot (check_checkpoint.txt) or the result
 // files (file-input modes) — see AGENTS §7.4 / §7.5.
 //
 // Seeding: the scan lists breadth-first with the "/" delimiter. The root
@@ -331,7 +331,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	// queue straight into the tracker the moment a worker takes it) and
 	// before the check workers (they report terminals). The checkpoint loop
 	// and the list workers start after seeding, see below.
-	journalPath := filepath.Join(cfg.OutputDir, "journal.txt")
+	journalPath := filepath.Join(cfg.OutputDir, "check_checkpoint.txt")
 	var journal *JournalTracker
 	var journalRun *JournalRunner
 	if fileInput == FileInputNone {
@@ -439,7 +439,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	// only when they succeeded. A -resume-journal run reads its seeds from
 	// the killed run's journal file, which is this run's journal path
 	// whenever the two runs share an output dir (output_dir_timestamp=false):
-	// journal.txt can be the very file that is being read, or that could not
+	// check_checkpoint.txt can be the very file that is being read, or that could not
 	// be read. The loop's first snapshot is synchronous and replaces that
 	// file whole — a loop started earlier would overwrite it while it is
 	// still being read, and one started after a failed read would replace

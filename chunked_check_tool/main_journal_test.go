@@ -264,11 +264,11 @@ func TestRunMode2CompletedScanLeavesAnEmptyJournal(t *testing.T) {
 	if err := run(listingConfig(f, dir), "srcbucket", "", "", "", "", "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if data, err := os.ReadFile(filepath.Join(dir, "journal.txt")); err != nil || len(data) != 0 {
+	if data, err := os.ReadFile(filepath.Join(dir, "check_checkpoint.txt")); err != nil || len(data) != 0 {
 		t.Errorf("journal after a completed scan = %q (err=%v), want empty", data, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "journal.txt.tmp")); !os.IsNotExist(err) {
-		t.Errorf("journal.txt.tmp left behind (err=%v)", err)
+	if _, err := os.Stat(filepath.Join(dir, "check_checkpoint.txt.tmp")); !os.IsNotExist(err) {
+		t.Errorf("check_checkpoint.txt.tmp left behind (err=%v)", err)
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "_unknown", "ok_objects.txt")); err != nil || strings.Count(string(data), "\n") != 2 {
 		t.Errorf("ok_objects.txt = %q (err=%v), want 2 rows", data, err)
@@ -431,7 +431,7 @@ func TestRunScanProgressLineNamesACheckerHeldOnARequest(t *testing.T) {
 // TestRunSummaryCountsFailedSnapshots — a run whose snapshots fail ends with
 // the count in its summary. The scan itself is unaffected and ends normally,
 // so nothing else in the output says that this run wrote no usable
-// journal.txt: without the line a disk that filled up hours ago looks like a
+// check_checkpoint.txt: without the line a disk that filled up hours ago looks like a
 // clean run.
 func TestRunSummaryCountsFailedSnapshots(t *testing.T) {
 	var logs bytes.Buffer
@@ -471,7 +471,7 @@ func TestRunResumeJournalBadFileScansNothingAndKeepsTheFile(t *testing.T) {
 	f.objs["a/x"] = "x body"
 	dir := t.TempDir()
 	const bad = "discovered\x1fa%2F\ndone\x1fb%2F\n" // the old append-only format
-	journal := filepath.Join(dir, "journal.txt")
+	journal := filepath.Join(dir, "check_checkpoint.txt")
 	if err := os.WriteFile(journal, []byte(bad), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +481,7 @@ func TestRunResumeJournalBadFileScansNothingAndKeepsTheFile(t *testing.T) {
 		t.Errorf("run error = %v, want one naming line 2", err)
 	}
 	if data, readErr := os.ReadFile(journal); readErr != nil || string(data) != bad {
-		t.Errorf("journal.txt = %q (err=%v), want it untouched", data, readErr)
+		t.Errorf("check_checkpoint.txt = %q (err=%v), want it untouched", data, readErr)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -539,7 +539,7 @@ func TestRunResumeJournalListsOnlyWhatTheSnapshotSays(t *testing.T) {
 	if want := map[string]int{"a/|": 1, "b/|B1": 1, "b/sub/|": 1}; !reflect.DeepEqual(got, want) {
 		t.Errorf("LIST requests = %v, want %v (b/sub/ exactly once)", got, want)
 	}
-	if data, err := os.ReadFile(filepath.Join(dir, "journal.txt")); err != nil || len(data) != 0 {
+	if data, err := os.ReadFile(filepath.Join(dir, "check_checkpoint.txt")); err != nil || len(data) != 0 {
 		t.Errorf("journal after the resumed scan finished = %q (err=%v), want empty", data, err)
 	}
 }
