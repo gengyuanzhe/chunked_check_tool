@@ -76,7 +76,7 @@ latency_window_sec: 60               # 进度行上耗时字段（list_avg_ms/li
 multipart_check_mode: 0             # 多段检查模式：0=关闭 1=offset 检查
 is_multipart_success_log: false     # 是否记录干净的多段对象到 <ownerID>/ok_mp.txt
 failure_threshold: 3                # 同一个 worker 连续失败多少次进入慢速模式（404 不算失败；不配或 0 用默认 3，负值报错）
-slow_mode_interval_sec: 60          # 慢速模式下每做一项之前等多少秒（不配或 0 用默认 60，负值报错）
+slow_mode_interval_sec: 60          # 慢速模式下两次请求之间至少隔多少秒；上一项没有发请求时下一项之前不等（不配或 0 用默认 60，负值报错）
 dial_timeout: 10                    # 单次 TCP 建连超时秒数（黑洞 IP 默认 10s 兜底；不配或 0 用默认 10，负值报错）
 response_header_timeout: 30          # 等服务端响应头超时秒数：LIST/HEAD/GET 共用的唯一超时，默认 30，0=不限时，负值报错
 journal_checkpoint_interval_sec: 3600 # journal 快照间隔秒数（扫描每隔这么久把所有未完成的目录整体重写一遍 journal.txt 并 fsync；默认 3600，即 1 小时，负值报错；间隔越小被杀后重做越少、写盘越多）
