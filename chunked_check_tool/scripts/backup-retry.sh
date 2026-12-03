@@ -49,6 +49,12 @@ if [ ! -d "$D" ]; then
     echo "错误: 目录不存在: $D" >&2
     exit 1
 fi
+# -backup-file 的运行在处理第一个对象之前就创建 backup_ok.txt。目录里没有这个文件，
+# 说明目录传错了，或者那一轮还没开始处理对象就退出了。
+if [ ! -f "$D/backup_ok.txt" ]; then
+    echo "错误: 目录里没有 backup_ok.txt: ${D}（请确认它是被杀那一轮的 backup_output_dir；那一轮如果还没开始处理对象就退出了，直接重跑原输入文件即可）" >&2
+    exit 1
+fi
 if [ ! -f "$IN" ]; then
     echo "错误: 输入文件不存在: $IN" >&2
     exit 1
@@ -60,7 +66,7 @@ trap 'rm -rf "$W"' EXIT
 export LC_ALL=C
 US=$(printf '\037')
 
-# 末行没换行符 = 被 kill 时写了一半，去掉这一行；文件不存在则不输出。
+# 末行没换行符 = 被 kill 时写了一半，去掉这一行。
 drop_torn() {
     { if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then sed '$d' "$1"; else cat "$1"; fi; } 2>/dev/null
 }
