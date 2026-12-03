@@ -226,6 +226,11 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 		return err
 	}
 
+	// The per-node slow-worker table, shared by every worker's slow mode and
+	// read by the progress line (nodes_ok=<not isolated>/<total>). Built from
+	// the same cfg.Endpoints the worker indexes are reduced against.
+	nodes := newNodeStatus(cfg.Endpoints)
+
 	// Journal checkpoint interval. LoadConfig defaults it and rejects
 	// negatives; a Config built without LoadConfig leaves it zero, and a
 	// zero interval would panic the ticker, so that falls back to the
@@ -254,6 +259,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	}
 	printer := NewProgressPrinter(stdout, mode)
 	printer.SetInflightAfter(inflightThreshold(cfg))
+	printer.SetNodeStatusProvider(nodes.Counts)
 	start := time.Now()
 
 	// One progress line every progress_interval_sec, with the share of
@@ -290,6 +296,9 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	objCh := make(chan VerifyTask, objChCap)
 	q := NewQueue()
 	lister := NewLister(q, out, stats, cfg)
+	// The listers' slow modes record into the shared node table; set before
+	// any list worker starts (each builds its own slow mode from it).
+	lister.SetNodeStatus(nodes)
 
 	// How much work waits in the two queues, for the end of each progress
 	// line. Queue.Len takes no lock, so a journal snapshot holding the
@@ -324,17 +333,20 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 		for i := 0; i < cfg.CheckConcurrency; i++ {
 			checkWg.Add(1)
 			workerS3 := newWorker(cfg, i+cfg.ListConcurrency, bucket, stats, checkBusy.slot(i), debugLogger, listLogger)
-			go func(w S3API, i int) {
+			// The slow mode is built here, in the starting loop, not inside
+			// the goroutine: one per worker, named check-i and bound to the
+			// same node its client is (i+ListConcurrency round-robin).
+			slow := newSlowMode(cfg, nodes, i+cfg.ListConcurrency, fmt.Sprintf("check-%d", i))
+			go func(w S3API, i int, slow *slowMode) {
 				defer checkWg.Done()
 				c := NewChecker(w, out, stats, cfg)
 				if journal != nil {
 					c.SetJournal(journal)
 				}
-				// runWorker owns the busy marking around each task and
-				// feeds Handle's error into the slow mode; the slow mode is
-				// not wired up yet, so slow is nil for now.
-				runWorker(objCh, c.Handle, checkBusy, i, nil)
-			}(workerS3, i)
+				// runWorker owns the busy marking around each task and feeds
+				// Handle's error into the slow mode.
+				runWorker(objCh, c.Handle, checkBusy, i, slow)
+			}(workerS3, i, slow)
 		}
 	}
 
@@ -506,6 +518,10 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 	if err := preflightCheck(cfg, bucket); err != nil {
 		return err
 	}
+	// The per-node slow-worker table, shared by the backup workers' slow modes
+	// and read by the progress line (nodes_ok=<not isolated>/<total>). Built
+	// from the same cfg.Endpoints the worker indexes are reduced against.
+	nodes := newNodeStatus(cfg.Endpoints)
 	out, err := NewBackupOutput(cfg, bucket)
 	if err != nil {
 		return fmt.Errorf("output: %w", err)
@@ -513,6 +529,7 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 	stats := NewStats()
 	printer := NewProgressPrinter(stdout, ModeBackup)
 	printer.SetInflightAfter(inflightThreshold(cfg))
+	printer.SetNodeStatusProvider(nodes.Counts)
 	start := time.Now()
 
 	// The list archive is the record of what this run intended to back up,
@@ -539,14 +556,17 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 	for i := 0; i < cfg.CheckConcurrency; i++ {
 		wg.Add(1)
 		workerS3 := newWorker(cfg, i, bucket, stats, backupBusy.slot(i), nil, out.ListLogger())
-		go func(w S3API, i int) {
+		// The slow mode is built here, in the starting loop, not inside the
+		// goroutine: one per worker, named backup-i and bound to the same
+		// node its client is (i round-robin).
+		slow := newSlowMode(cfg, nodes, i, fmt.Sprintf("backup-%d", i))
+		go func(w S3API, i int, slow *slowMode) {
 			defer wg.Done()
 			c := NewBackupChecker(w, out, stats, cfg)
 			// runWorker owns the busy marking around each task and feeds
-			// Handle's error into the slow mode; the slow mode is not
-			// wired up yet, so slow is nil for now.
-			runWorker(ch, c.Handle, backupBusy, i, nil)
-		}(workerS3, i)
+			// Handle's error into the slow mode.
+			runWorker(ch, c.Handle, backupBusy, i, slow)
+		}(workerS3, i, slow)
 	}
 
 	src := newFileSource[BackupTask](backupFile, bucket, out, stats, parseMixedLine)

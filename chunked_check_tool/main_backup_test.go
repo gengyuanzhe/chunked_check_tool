@@ -45,6 +45,10 @@ type fakeBackupS3Server struct {
 	heldKey   string
 	unblock   <-chan struct{}
 	isHolding bool
+	// headStatus, when non-zero, is the status code every object HEAD is
+	// answered with (a failing node). The bucket HEAD of the preflight
+	// probe stays 200.
+	headStatus int
 }
 
 func newFakeBackupS3Server(t *testing.T) *fakeBackupS3Server {
@@ -112,6 +116,10 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 		// HEAD on the bucket itself (preflight probe).
 		w.WriteHeader(200)
 	case r.Method == "HEAD":
+		if f.headStatus != 0 {
+			w.WriteHeader(f.headStatus)
+			return
+		}
 		obj, ok := f.objects[strings.TrimPrefix(path, "/srcbucket/")]
 		if !ok {
 			w.WriteHeader(404)

@@ -771,3 +771,139 @@ func TestListerRunA404RestartsTheFailureStreak(t *testing.T) {
 		t.Errorf("list_failed.txt holds %d lines, want 5 (every failed page, the 404 included); content:\n%s", n, data)
 	}
 }
+
+// TestRunScanReportsTheIsolatedNode — through the full run() wiring: four
+// prefixes in a row whose LIST fails with 507 put the one list worker in
+// slow mode (threshold 3), which isolates its node — the progress line
+// counts the node out of nodes_ok — and the isolated/recovered lines name
+// the node's address in run.log. The next prefix's success ends the slow
+// mode and recovers the node; the LIST after it (good/2) is held until a
+// progress line shows the recovered node, so the run cannot finish before
+// both states have been on a line.
+func TestRunScanReportsTheIsolatedNode(t *testing.T) {
+	f := newFakeListS3()
+	defer f.Close()
+	f.failList = func(prefix string) bool { return strings.HasPrefix(prefix, "bad/") }
+	f.pages["good/|"] = pageXML(nil)
+	f.pages["good/2|"] = pageXML(nil)
+	logs := captureLogs(t)
+	dir := t.TempDir()
+	resume := filepath.Join(dir, "list_failed.txt")
+	input := "bad/1\nbad/2\nbad/3\nbad/4\ngood/\ngood/2\n"
+	if err := os.WriteFile(resume, []byte(input), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gate := newProgressGate(f.holding)
+	f.holdLIST("good/2", gate.Released)
+	gate.releaseOn("nodes_ok=1/1")
+	cfg := listingConfig(f, dir)
+	cfg.ListConcurrency = 1
+	cfg.IsCheck = false
+	cfg.FailureThreshold = 3
+	cfg.SlowModeIntervalSec = 0.2
+	cfg.ProgressIntervalSec = 0.01
+	if err := run(cfg, "srcbucket", "", "", "", resume, "", gate); err != nil {
+		t.Fatalf("run: %v\n%s", err, gate.String())
+	}
+	assertProgressEnded(t, gate)
+	if !strings.Contains(gate.HeldLine(), "nodes_ok=1/1") {
+		t.Errorf("the line that released the gate does not show the recovered node (nodes_ok=1/1):\n%s", gate.HeldLine())
+	}
+	var sawIsolated bool
+	for _, line := range strings.Split(gate.String(), "\n") {
+		if !strings.Contains(line, "[progress]") {
+			continue
+		}
+		if strings.Contains(line, "nodes_ok=0/1") {
+			sawIsolated = true
+		}
+		if strings.Contains(line, host(f)) {
+			t.Errorf("a progress line names the node address %q: %q", host(f), line)
+		}
+	}
+	if !sawIsolated {
+		t.Errorf("no progress line showed the isolated node (nodes_ok=0/1):\n%s", gate.String())
+	}
+	wantIsolated := fmt.Sprintf("node %s isolated: worker list-0 failed 3 times in a row (last error: 507 InsufficientStorage)", host(f))
+	wantRecovered := fmt.Sprintf("node %s recovered: worker list-0 succeeded", host(f))
+	if !strings.Contains(logs.String(), wantIsolated) {
+		t.Errorf("run.log missing %q; logs:\n%s", wantIsolated, logs.String())
+	}
+	if !strings.Contains(logs.String(), wantRecovered) {
+		t.Errorf("run.log missing %q; logs:\n%s", wantRecovered, logs.String())
+	}
+	if i, j := strings.Index(logs.String(), wantIsolated), strings.Index(logs.String(), wantRecovered); i > j {
+		t.Errorf("the isolated line comes after the recovered one; logs:\n%s", logs.String())
+	}
+	if !strings.Contains(gate.String(), "list_failed: 4") {
+		t.Errorf("summary missing list_failed: 4 (the four bad/ prefixes)\n%s", gate.String())
+	}
+}
+
+// TestRunCheckFileEndsWhileItsWorkerIsInSlowMode — five input rows whose
+// every HEAD is answered 507: the third failure in a row puts the one
+// check worker in slow mode, which isolates its node, and each of the two
+// rows behind it waits the interval first. A worker waiting in slow mode
+// has no task in hand, so those lines count it as not busy — and the run
+// still ends on its own: the channel closes and the worker drains it, with
+// the node never recovering (every HEAD failed).
+func TestRunCheckFileEndsWhileItsWorkerIsInSlowMode(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	f.headStatus = 507
+	logs := captureLogs(t)
+	host := strings.TrimPrefix(f.srv.URL, "http://")
+	dir := t.TempDir()
+	cfg := &Config{
+		Endpoints:           []string{host},
+		Scheme:              "http",
+		AK:                  "t",
+		SK:                  "t",
+		OutputDir:           dir,
+		IsCheck:             true,
+		CheckConcurrency:    1,
+		ListConcurrency:     2,
+		FailureThreshold:    3,
+		SlowModeIntervalSec: 0.2,
+		ProgressIntervalSec: 0.01,
+	}
+	checkPath := filepath.Join(dir, "check.txt")
+	var input strings.Builder
+	for i := 1; i <= 5; i++ {
+		fmt.Fprintf(&input, "srcbucket\x1fk%d\x1f0123456789abcdef0123456789abcdef\n", i)
+	}
+	if err := os.WriteFile(checkPath, []byte(input.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	var runErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runErr = run(cfg, "srcbucket", "", checkPath, "", "", "", &buf)
+	}()
+	waitClosed(t, done, "the run to end")
+	if runErr != nil {
+		t.Fatalf("run: %v\n%s", runErr, buf.String())
+	}
+	var sawWaiting bool
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(line, "[progress]") &&
+			strings.Contains(line, "nodes_ok=0/1") &&
+			strings.Contains(line, "check_active=0/1") {
+			sawWaiting = true
+		}
+	}
+	if !sawWaiting {
+		t.Errorf("no progress line showed the isolated node with the waiting worker (nodes_ok=0/1 check_active=0/1):\n%s", buf.String())
+	}
+	wantIsolated := fmt.Sprintf("node %s isolated: worker check-0 failed 3 times in a row", host)
+	if !strings.Contains(logs.String(), wantIsolated) {
+		t.Errorf("run.log missing %q; logs:\n%s", wantIsolated, logs.String())
+	}
+	if strings.Contains(logs.String(), "recovered") {
+		t.Errorf("the node recovered although every HEAD failed; logs:\n%s", logs.String())
+	}
+	if !strings.Contains(buf.String(), "check_failed: 5") {
+		t.Errorf("summary missing check_failed: 5 (every row's HEAD failed)\n%s", buf.String())
+	}
+}

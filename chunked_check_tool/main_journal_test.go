@@ -38,6 +38,9 @@ type fakeListS3 struct {
 	hold      func(r *http.Request) bool
 	unblock   <-chan struct{}
 	isHolding bool
+	// failList, when set, makes the server answer the LIST of any prefix it
+	// returns true for with 507 InsufficientStorage instead of a page.
+	failList func(prefix string) bool
 }
 
 func newFakeListS3() *fakeListS3 {
@@ -73,6 +76,14 @@ func newFakeListS3() *fakeListS3 {
 			key := q.Get("prefix") + "|" + q.Get("marker")
 			f.lists = append(f.lists, key)
 			w.Header().Set("Content-Type", "application/xml")
+			// A failing node answers 507 — not one of the status codes the
+			// aws SDK retries on its own, so one request here is one LIST
+			// call by the tool's count.
+			if f.failList != nil && f.failList(q.Get("prefix")) {
+				w.WriteHeader(http.StatusInsufficientStorage)
+				io.WriteString(w, `<Error><Code>InsufficientStorage</Code><Message>node is bad</Message></Error>`)
+				return
+			}
 			io.WriteString(w, f.pages[key])
 			return
 		}
