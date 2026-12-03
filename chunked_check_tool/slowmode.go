@@ -231,11 +231,20 @@ func (v nodeVerdict) String() string {
 // settled without a request — does neither: the streak and slow mode stay
 // as they were. busy and slow may both be nil: no activity row, no counting,
 // no waiting.
+//
+// The wait comes before the receive, so a worker never holds a task it has
+// already taken while sleeping — and it paces requests, not tasks: a worker
+// in slow mode waits before its next task unless the last one sent no
+// request. Request-less tasks therefore pass at full speed, and the worker
+// learns whether its node is back at its very next request, instead of
+// waiting out an interval in front of every task that could not tell.
 func runWorker[T any](ch <-chan T, handle func(T) (nodeVerdict, error), busy *workerPool, i int, slow *slowMode) {
+	afterNoRequest := false
 	for {
-		// The wait comes before the receive: it paces the worker between
-		// items instead of holding a task it has already taken.
-		slow.wait()
+		if !afterNoRequest {
+			slow.wait()
+		}
+		afterNoRequest = false
 		task, ok := <-ch
 		if !ok {
 			return
@@ -252,6 +261,8 @@ func runWorker[T any](ch <-chan T, handle func(T) (nodeVerdict, error), busy *wo
 			slow.failed(err)
 		case nodeAnswered:
 			slow.succeeded()
+		case nodeUntested:
+			afterNoRequest = true
 		}
 	}
 }

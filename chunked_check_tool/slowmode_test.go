@@ -664,6 +664,53 @@ func TestRunCheckWorkerObjectsWithoutARequestDoNotRestartTheStreak(t *testing.T)
 	}
 }
 
+// TestRunCheckWorkerInSlowModeWaitsOnlyBeforeARequest — the wait of a slow
+// worker paces its requests, not its objects. A failure makes the next
+// object wait, but an object that sends no request does not start another
+// wait: request-less objects pass at full speed, and the worker learns
+// whether its node is back at its very next request. (A worker that also
+// waited before every request-less object could take a long time to find a
+// node that is back, and on a bucket where such objects crowd the head of
+// the queue it would not find it at all.) After three failing objects,
+// which put the worker in slow mode, come an empty one and then a regular
+// one: the fourth GET follows the third after one interval, not two,
+// whichever way the fourth goes.
+func TestRunCheckWorkerInSlowModeWaitsOnlyBeforeARequest(t *testing.T) {
+	regular := func(i int) VerifyTask {
+		return VerifyTask{Key: fmt.Sprintf("obj-%d", i), ETag: "0123456789abcdef0123456789abcdef", Size: 1}
+	}
+	empty := VerifyTask{Key: "empty-0", ETag: "0123456789abcdef0123456789abcdef", Size: 0}
+	tasks := []VerifyTask{regular(0), regular(1), regular(2), empty, regular(3), regular(4)}
+	for _, tc := range []struct {
+		name     string
+		errs     []error
+		wantGaps []string
+		wantSlow bool
+	}{
+		{"the node is back", err503s(3), []string{"short", "short", "wait", "short"}, false},
+		{"the node is still down", err503s(5), []string{"short", "short", "wait", "wait"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{OutputDir: t.TempDir(), IsCheck: true}
+			slow := &slowMode{threshold: 3, interval: 200 * time.Millisecond}
+			reqs, _ := runCheckWorkerOver(t, cfg, tc.errs, slow, tasks)
+			times := reqs.recorded()
+			if len(times) != 5 {
+				t.Fatalf("requests = %d, want 5 (the empty object sends none)", len(times))
+			}
+			if gap := times[3].Sub(times[2]); gap >= 3*slow.interval/2 {
+				t.Errorf("the fourth GET came %v after the third: the empty object must not add a wait of its own (interval %v)", gap, slow.interval)
+			}
+			if got := gapsBetween(times, slow.interval); !slices.Equal(got, tc.wantGaps) {
+				t.Errorf("gaps between requests = %v, want %v", got, tc.wantGaps)
+			}
+			if slow.inSlow != tc.wantSlow {
+				t.Errorf("in slow mode afterwards = %t, want %t", slow.inSlow, tc.wantSlow)
+			}
+		})
+	}
+}
+
 // TestRunCheckWorkerCountsAFailedMultipartObjectOnce — a multipart object
 // whose first part probe fails is settled by that one request (the object
 // goes to mp_check_failed.txt), and that failure counts toward the streak
