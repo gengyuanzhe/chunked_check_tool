@@ -178,6 +178,71 @@ func TestS3ClientReturnsAFailedRequestAsItCame(t *testing.T) {
 	}
 }
 
+// TestS3ClientReturnsAFailedUploadRequestAsItCame is the same pin for the
+// functions that send the other kinds of request: the relay's ranged GET,
+// the create of a multipart upload and the archive's PUT. Each sends its
+// request once: when the node answers 507 the error is returned and nothing
+// is retried, although a retry would have been served.
+func TestS3ClientReturnsAFailedUploadRequestAsItCame(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "list.txt")
+	if err := os.WriteFile(path, []byte("mybucket|k|2|0|5242880\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		call   func(ctx context.Context, c *S3Client) error
+		isMine func(r *http.Request) bool
+	}{
+		{"relay GET", func(ctx context.Context, c *S3Client) error {
+			rc, err := c.DownloadRange(ctx, "k", 0, 4)
+			if err == nil {
+				rc.Close()
+			}
+			return err
+		}, func(r *http.Request) bool { return r.Method == "GET" && r.URL.Path == "/bkt/k" }},
+		{"create multipart upload", func(ctx context.Context, c *S3Client) error {
+			_, err := c.CreateMultipart(ctx, "dst", "k")
+			return err
+		}, func(r *http.Request) bool { return r.Method == "POST" && r.URL.Query().Has("uploads") }},
+		{"archive PUT", func(ctx context.Context, c *S3Client) error {
+			_, err := c.PutObjectLocal(ctx, "dst", ".backup_lists/list.txt", path)
+			return err
+		}, func(r *http.Request) bool { return r.Method == "PUT" && !r.URL.Query().Has("partNumber") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mine int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Drain the body, so that the client can finish writing its request.
+				io.Copy(io.Discard, r.Body)
+				if !tc.isMine(r) {
+					w.WriteHeader(404)
+					return
+				}
+				if atomic.AddInt64(&mine, 1) == 1 {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(507)
+					w.Write([]byte(`<Error><Code>InsufficientStorage</Code><Message>node is bad</Message></Error>`))
+					return
+				}
+				w.Header().Set("ETag", `"0123456789abcdef0123456789abcdef"`)
+				w.WriteHeader(200)
+			}))
+			t.Cleanup(srv.Close)
+			client, err := NewAWSClient(strings.TrimPrefix(srv.URL, "http://"), "ak", "sk", false, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := NewS3Client(client, "bkt", NewStats(), &Config{})
+			if err := tc.call(context.Background(), c); err == nil {
+				t.Fatal("a failed request was retried: the worker must stay on its node and return the error")
+			}
+			if got := atomic.LoadInt64(&mine); got != 1 {
+				t.Errorf("the node saw %d requests of this kind, want 1", got)
+			}
+		})
+	}
+}
+
 // --- HeadObject / CopyObject / PutObject (backup-mode S3 ops) ---
 
 // newOpsTestClient builds an S3Client bound to an httptest server that

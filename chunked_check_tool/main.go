@@ -595,8 +595,12 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 // disk — the corrupted-objects list is the disaster artifact and can be
 // gigabytes, so it must never be fully buffered in memory.
 func uploadBackupList(ctx context.Context, cfg *Config, bucket, backupFile string) error {
-	// Worker index past the backup worker pool (0..check_concurrency-1) so
-	// the node binding does not collide with the first backup worker.
+	// Worker index just past the backup worker pool (0..check_concurrency-1),
+	// so the archive upload is bound to endpoints[check_concurrency % number
+	// of endpoints] (the design's pick). That can be the same node as the
+	// first backup worker's — when check_concurrency is a multiple of the
+	// endpoint count — which is fine: this one upload is done before the
+	// workers start.
 	w := newWorker(cfg, cfg.CheckConcurrency, bucket, NewStats(), nil, nil, nil)
 	base := strings.TrimSuffix(filepath.Base(backupFile), ".txt")
 	listKey := fmt.Sprintf(".backup_lists/%s_%s.txt", base, time.Now().Format("20060102_150405"))
