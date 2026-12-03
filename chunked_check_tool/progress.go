@@ -86,6 +86,7 @@ type ProgressPrinter struct {
 	w     io.Writer
 	mode  RunMode
 	queue func() QueueSnapshot
+	nodes func() NodeStatus
 	// inflightAfter is how long a worker's request must be open before the
 	// line names the worker.
 	inflightAfter time.Duration
@@ -122,14 +123,28 @@ func (p *ProgressPrinter) SetQueueSnapshotProvider(fn func() QueueSnapshot) {
 	p.queue = fn
 }
 
+// SetNodeStatusProvider injects a callback returning the current NodeStatus;
+// the progress line calls it once per line and prints it as
+// nodes_ok=<not isolated>/<total>. nil = the line has no nodes_ok. Set it
+// before the ticker starts: the callback must not block (it reads a table
+// of atomic counters). The answer is counts only — the line never names a
+// node's address.
+func (p *ProgressPrinter) SetNodeStatusProvider(fn func() NodeStatus) {
+	p.nodes = fn
+}
+
 // Print writes one progress line: the run's counters, the rate since the
 // previous line, each pool's share of busy workers (`check_active=14/16`:
 // 14 of 16 check workers have an object in hand, the rest wait for one),
-// and how much work waits in the queues (`q=pfx:42 obj:128`: directories to
-// list, objects to check; the file-input modes have no directory queue and
-// print `obj` alone). A worker whose request has been open for the
-// printer's inflight threshold is named on a second line. The output is one Write,
-// so nothing else writing to w can land in the middle of it.
+// how many nodes are not isolated (`nodes_ok=2/3`: 2 of the 3 endpoints
+// have no worker in slow mode on them; counts only, never a node address;
+// printed in every mode, and only when a node status provider is
+// installed), and how much work waits in the queues (`q=pfx:42 obj:128`:
+// directories to list, objects to check; the file-input modes have no
+// directory queue and print `obj` alone). A worker whose request has been
+// open for the printer's inflight threshold is named on a second line. The
+// output is one Write, so nothing else writing to w can land in the middle
+// of it.
 //
 // The line opens with the time it is printed (`2026/12/02 14:29:12
 // [progress] …`), in the form the log package gives the other lines of
@@ -139,7 +154,7 @@ func (p *ProgressPrinter) SetQueueSnapshotProvider(fn func() QueueSnapshot) {
 // metrics, -check-file prints input consumption plus the check outcomes,
 // -backup-file input consumption plus the relay outcomes. A nil pool is one
 // the run does not have (no checkers in list-only mode); no queue provider
-// means no `q=`.
+// means no `q=`, and no node status provider means no `nodes_ok`.
 //
 // The latency figures — list_avg_ms/list_max_ms, get_avg_ms/get_max_ms —
 // are those of the current period (latency_window_sec, 60s by default) in
@@ -187,6 +202,10 @@ func (p *ProgressPrinter) Print(snap StatsSnapshot, rate float64, pools ...*work
 		active, names := pool.activity(p.inflightAfter)
 		fmt.Fprintf(&b, " %s_active=%d/%d", pool.name, active, len(pool.slots))
 		inflight = append(inflight, names...)
+	}
+	if p.nodes != nil {
+		st := p.nodes()
+		fmt.Fprintf(&b, " nodes_ok=%d/%d", st.OK, st.Total)
 	}
 	if p.queue != nil {
 		q := p.queue()

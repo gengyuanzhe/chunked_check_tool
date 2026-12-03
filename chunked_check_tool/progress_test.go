@@ -305,6 +305,37 @@ func TestProgressPrinterNamesTheQueuesWorkWaitsIn(t *testing.T) {
 	}
 }
 
+// TestProgressLineNamesTheNodesThatAreNotIsolated — with a node status
+// provider installed, every mode's line carries nodes_ok=<not isolated>/
+// <total> between the pools' activity counts and the queue field. Without a
+// provider the line has no nodes_ok at all.
+func TestProgressLineNamesTheNodesThatAreNotIsolated(t *testing.T) {
+	print := func(mode RunMode) string {
+		var buf bytes.Buffer
+		pp := NewProgressPrinter(&buf, mode)
+		pp.SetNodeStatusProvider(func() NodeStatus { return NodeStatus{OK: 2, Total: 3} })
+		pp.SetQueueSnapshotProvider(func() QueueSnapshot { return QueueSnapshot{} })
+		pp.Print(NewStats().Snapshot(), 0, newWorkerPool("check", 2))
+		return buf.String()
+	}
+	t.Run("scan", func(t *testing.T) {
+		// The field sits after the _active= counts and before q=.
+		requireFields(t, print(ModeListCheck),
+			[]string{" check_active=0/2 nodes_ok=2/3 q=pfx:0 obj:0"}, nil)
+	})
+	t.Run("check-file", func(t *testing.T) {
+		requireFields(t, print(ModeCheckFile),
+			[]string{" check_active=0/2 nodes_ok=2/3 q=obj:0"}, nil)
+	})
+	t.Run("no provider", func(t *testing.T) {
+		var buf bytes.Buffer
+		pp := NewProgressPrinter(&buf, ModeListCheck)
+		pp.SetQueueSnapshotProvider(func() QueueSnapshot { return QueueSnapshot{} })
+		pp.Print(NewStats().Snapshot(), 0, newWorkerPool("check", 2))
+		requireFields(t, buf.String(), nil, []string{"nodes_ok="})
+	})
+}
+
 // TestProgressPrinterInflightThreshold — a request is named once it has
 // been open for the printer's threshold: 10 seconds unless the run's config
 // says otherwise.
