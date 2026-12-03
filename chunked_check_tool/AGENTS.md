@@ -271,6 +271,8 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
 
 run.log 是进程运行日志，路径为`<output_dir>/run.log`。`output_dir_timestamp=true`（默认）时 `LoadConfig` 已先把 `output_dir` 改写为 `<output_dir>_<YYYYMMDD_HHMMSS>`，下述路径均落在该带后缀目录内。`main` 启动时：先 `MkdirAll(output_dir)`，再 append 打开 `<output_dir>/run.log`，构造 `mwOut=MultiWriter(os.Stdout, runLog)` 与 `mwErr=MultiWriter(os.Stderr, runLog)`，`log.SetOutput(mwErr)`（nodepool 告警 / `log.Fatalf` 进 run.log），进度行与 summary 走 `mwOut`。随后打印完整配置快照（ak/sk 屏蔽为 `***`，含 `output_dir_timestamp`）到 `mwOut`；2026-12-02 起快照里也有 `dial_timeout` 和 `response_header_timeout`（此前这两项不在快照里，run.log 看不到读请求实际用的超时；回归钉 `TestPrintConfigNamesTheTimeouts`、`TestPrintConfigNamesTheProgressSettings`）。run.log 全程 append，断点续跑不覆盖。
 
+**这三处输出的第一行都带时间**（2026-12-02 用户指出进度行没有日志时间，随后要求配置快照和汇总也加上）：配置快照的第一行是 `<时间> === config ===`，进度行是 `<时间> [progress] …`，汇总的第一行是 `<时间> === summary ===`。时间来自 `logTime()`（`main.go`）：`log` 包默认的本地时间写法 `2026/12/02 14:29:12`，精确到秒，和 `log.Printf` 写进 run.log 的其他行（`journal: snapshot`、节点隔离）相同。一个块里后面的行属于同一时刻，不另带时间：配置快照一直到 `=== end config ===`，紧跟进度行的 `inflight` 行同理。run.log 是追加写的，续跑时前后几轮的内容连在一个文件里，靠这些时间分清哪一段属于哪一轮。回归钉：`TestPrintConfigOpensWithTheTime`、`TestProgressLineStartsWithTheTime`、`TestSummaryOpensWithTheTime`，判断「一行以时间开头」共用测试辅助函数 `requireLogTime`。在输出里找这些行时按「包含 `=== summary ===`」这类方式匹配，不能假设行首就是它。
+
 ## 7. 编译与测试
 
 ```bash

@@ -64,6 +64,23 @@ func TestStatsIncrAndSnapshot(t *testing.T) {
 	}
 }
 
+// TestSummaryOpensWithTheTime — the summary opens with the time it was
+// printed, like a progress line: run.log is appended to across runs, and
+// the time says which run each summary belongs to. The lines after it are
+// the same moment.
+func TestSummaryOpensWithTheTime(t *testing.T) {
+	for i, mode := range []RunMode{ModeListCheck, ModeListOnly, ModeCheckFile, ModeBackup} {
+		var buf strings.Builder
+		before := time.Now()
+		NewStats().PrintSummary(&buf, mode)
+		after := time.Now()
+		line, _, _ := strings.Cut(buf.String(), "\n")
+		if rest := requireLogTime(t, line, before, after); rest != "=== summary ===" {
+			t.Errorf("mode %d: first line = %q, want the time followed by === summary ===", i, line)
+		}
+	}
+}
+
 func TestStatsPrintSummaryCheckMode(t *testing.T) {
 	s := NewStats()
 	s.IncrListedObject()

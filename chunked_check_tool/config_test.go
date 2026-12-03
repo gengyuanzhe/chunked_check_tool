@@ -884,6 +884,20 @@ func TestLoadConfig_ResponseHeaderTimeout(t *testing.T) {
 // timeouts as they are in effect. response_header_timeout is the only
 // timeout LIST, HEAD and GET have, so run.log has to say which value the
 // run went with: the default, the file's, or an explicit 0.
+// TestPrintConfigOpensWithTheTime — the config snapshot opens with the time
+// it was printed: it is the first thing a run writes to run.log, so the
+// time says when the run started.
+func TestPrintConfigOpensWithTheTime(t *testing.T) {
+	var buf bytes.Buffer
+	before := time.Now()
+	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "", "")
+	after := time.Now()
+	line, _, _ := strings.Cut(buf.String(), "\n")
+	if rest := requireLogTime(t, line, before, after); rest != "=== config ===" {
+		t.Errorf("first line = %q, want the time followed by === config ===", line)
+	}
+}
+
 func TestPrintConfigNamesTheTimeouts(t *testing.T) {
 	var buf bytes.Buffer
 	printConfig(&buf, "cfg.yaml", &Config{DialTimeout: 10, ResponseHeaderTimeout: 30}, "bkt", "", "", "", "", "", "")

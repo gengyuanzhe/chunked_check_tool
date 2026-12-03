@@ -83,27 +83,38 @@ func activeOf(t *testing.T, line, pool string) int {
 	return n
 }
 
+// requireLogTime fails the test unless line opens with a time in the form
+// the log package gives the other lines of run.log (2026/12/02 14:29:12)
+// that lies between before and after, and returns what follows the time.
+func requireLogTime(t *testing.T, line string, before, after time.Time) string {
+	t.Helper()
+	words := strings.SplitN(line, " ", 3)
+	if len(words) != 3 {
+		t.Fatalf("line does not open with a date and a time: %q", line)
+	}
+	stamp, err := time.ParseInLocation("2006/01/02 15:04:05", words[0]+" "+words[1], time.Local)
+	if err != nil {
+		t.Fatalf("time at the start of the line is not in the log package's form: %q", words[0]+" "+words[1])
+	}
+	// The stamp has no fractions of a second, so it can be up to just under
+	// a second before the print; it is not from any other moment.
+	if stamp.Before(before.Add(-time.Second)) || stamp.After(after) {
+		t.Errorf("time on the line = %s, want between %s and %s", stamp.Format(time.RFC3339Nano), before.Format(time.RFC3339Nano), after.Format(time.RFC3339Nano))
+	}
+	return words[2]
+}
+
 // TestProgressLineStartsWithTheTime — a progress line opens with the time
-// it was printed, in the form the log package gives the other lines of
-// run.log (2026/12/02 14:29:12), so that a line can be matched to a moment.
+// it was printed, so that a line can be matched to a moment.
 func TestProgressLineStartsWithTheTime(t *testing.T) {
 	var buf bytes.Buffer
 	pp := NewProgressPrinter(&buf, ModeListCheck)
 	before := time.Now()
 	pp.Print(NewStats().Snapshot(), 0)
 	after := time.Now()
-	fields := strings.Fields(buf.String())
-	if len(fields) < 3 || fields[2] != "[progress]" {
-		t.Fatalf("line does not open with a date, a time and [progress]: %q", buf.String())
-	}
-	stamp, err := time.ParseInLocation("2006/01/02 15:04:05", fields[0]+" "+fields[1], time.Local)
-	if err != nil {
-		t.Fatalf("time on the line is not in the log package's form: %q", fields[0]+" "+fields[1])
-	}
-	// The stamp has no fractions of a second, so it can be up to just under
-	// a second before the print; it is not from any other moment.
-	if stamp.Before(before.Add(-time.Second)) || stamp.After(after) {
-		t.Errorf("time on the line = %s, want between %s and %s", stamp.Format(time.RFC3339Nano), before.Format(time.RFC3339Nano), after.Format(time.RFC3339Nano))
+	line, _, _ := strings.Cut(buf.String(), "\n")
+	if rest := requireLogTime(t, line, before, after); !strings.HasPrefix(rest, "[progress] ") {
+		t.Errorf("line = %q, want the time followed by [progress]", line)
 	}
 }
 

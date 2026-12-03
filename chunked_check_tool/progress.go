@@ -148,10 +148,8 @@ func (p *ProgressPrinter) SetQueueSnapshotProvider(fn func() QueueSnapshot) {
 // behaves now.
 func (p *ProgressPrinter) Print(snap StatsSnapshot, rate float64, pools ...*workerPool) {
 	var b strings.Builder
-	// progressTimeFormat is the log package's default date and time, so
-	// that a progress line reads like its neighbours in run.log.
-	const progressTimeFormat = "2006/01/02 15:04:05"
-	b.WriteString(time.Now().Format(progressTimeFormat))
+	// It opens with the time it is printed, like its neighbours in run.log.
+	b.WriteString(logTime())
 	b.WriteByte(' ')
 	switch p.mode {
 	case ModeCheckFile:

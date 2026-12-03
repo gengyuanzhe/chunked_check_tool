@@ -188,7 +188,9 @@ func (s *Stats) Snapshot() StatsSnapshot {
 // and that is on the progress lines.
 func (s *Stats) PrintSummary(w io.Writer, mode RunMode) {
 	snap := s.Snapshot()
-	fmt.Fprintf(w, "=== summary ===\n")
+	// The time says which run the summary belongs to: run.log is appended
+	// to across runs. The lines after it are the same moment.
+	fmt.Fprintf(w, "%s === summary ===\n", logTime())
 	switch mode {
 	case ModeCheckFile, ModeBackup:
 		fmt.Fprintf(w, "read: %d total_sec: %.2f\n", snap.ReadLines, snap.TotalSec)

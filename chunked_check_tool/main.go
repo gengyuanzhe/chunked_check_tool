@@ -99,12 +99,23 @@ func main() {
 	}
 }
 
+// logTimeFormat is the log package's default date and time. What this
+// program writes to run.log itself — the config snapshot, each progress
+// line, the summary — opens with it, so that it reads like the lines the
+// log package writes there and can be matched to a moment.
+const logTimeFormat = "2006/01/02 15:04:05"
+
+// logTime is the time now, in that form.
+func logTime() string { return time.Now().Format(logTimeFormat) }
+
 // printConfig writes a config snapshot to w at startup. sk is masked so the
 // run.log (which persists) doesn't leak the secret; ak is shown in clear.
 // Each line is indented 4 spaces for readability against the progress/summary
-// lines that surround it in run.log.
+// lines that surround it in run.log. The block opens with the time it is
+// printed: it is the first thing a run writes, so that time is when the run
+// started.
 func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJournal, runLogPath string) {
-	fmt.Fprintf(w, "=== config ===\n")
+	fmt.Fprintf(w, "%s === config ===\n", logTime())
 	fmt.Fprintf(w, "    config: %s\n", cfgPath)
 	fmt.Fprintf(w, "    bucket: %s\n", bucket)
 	fmt.Fprintf(w, "    prefix: %s\n", orEmpty(prefix))
