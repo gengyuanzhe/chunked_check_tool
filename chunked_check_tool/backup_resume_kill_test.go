@@ -346,17 +346,17 @@ func TestBackupRunSurvivesKillAndResumesToEnd(t *testing.T) {
 	// colleague was held — and the resumed run does each of them anyway.
 	downloads := f.downloads()
 	for n := 1; n <= backupKillRows; n++ {
-		want := 1
+		min, max := 1, 1
 		switch {
 		case n == backupKillMissingRow:
-			want = 0 // its HEAD is a 404: there is nothing to download
+			min, max = 0, 0 // its HEAD is a 404: there is nothing to download
 		case n == backupKillHeldRow:
-			want = 2
+			min, max = 2, 2
 		case n > done:
-			want = -1 // once or twice: a matter of timing
+			min, max = 1, 2
 		}
-		if got := downloads[backupKillKey(n)]; want >= 0 && got != want {
-			t.Errorf("%s was downloaded %d times; want %d", backupKillKey(n), got, want)
+		if got := downloads[backupKillKey(n)]; got < min || got > max {
+			t.Errorf("%s was downloaded %d times; want between %d and %d", backupKillKey(n), got, min, max)
 		}
 	}
 
