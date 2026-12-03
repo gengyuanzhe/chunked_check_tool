@@ -137,8 +137,6 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, check
 	fmt.Fprintf(w, "    is_success_log: %t\n", cfg.IsSuccessLog)
 	fmt.Fprintf(w, "    multipart_check_mode: %d\n", cfg.MultipartCheckMode)
 	fmt.Fprintf(w, "    is_multipart_success_log: %t\n", cfg.IsMultipartSuccessLog)
-	fmt.Fprintf(w, "    node_isolate_threshold: %d\n", cfg.NodeIsolateThreshold)
-	fmt.Fprintf(w, "    node_recover_probe_interval: %d\n", cfg.NodeRecoverProbeInterval)
 	fmt.Fprintf(w, "    dial_timeout: %d\n", cfg.DialTimeout)
 	fmt.Fprintf(w, "    response_header_timeout: %d\n", cfg.ResponseHeaderTimeout)
 	fmt.Fprintf(w, "    progress_interval_sec: %g\n", cfg.ProgressIntervalSec)
@@ -193,7 +191,7 @@ func preflightProbeEndpoint(cfg *Config, bucket, ep string) error {
 	return nil
 }
 
-// run wires NodePool, Output, Stats, Lister, and Checker workers together.
+// run wires Output, Stats, Lister, and Checker workers together.
 //
 // The process installs no signal handler: a Ctrl-C or kill ends it at once,
 // and resuming is up to the periodic snapshot (journal.txt) or the result
@@ -225,9 +223,6 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	if err := preflightCheck(cfg, bucket); err != nil {
 		return err
 	}
-
-	pool := NewNodePool(cfg)
-	startNodeRecovery(context.Background(), pool, cfg, bucket)
 
 	// Journal checkpoint interval. LoadConfig defaults it and rejects
 	// negatives; a Config built without LoadConfig leaves it zero, and a
@@ -326,7 +321,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	if cfg.IsCheck {
 		for i := 0; i < cfg.CheckConcurrency; i++ {
 			checkWg.Add(1)
-			workerS3 := newWorker(pool, i+cfg.ListConcurrency, cfg, bucket, stats, checkBusy.slot(i), debugLogger, listLogger)
+			workerS3 := newWorker(cfg, i+cfg.ListConcurrency, bucket, stats, checkBusy.slot(i), debugLogger, listLogger)
 			go func(w S3API, i int) {
 				defer checkWg.Done()
 				c := NewChecker(w, out, stats, cfg)
@@ -374,7 +369,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	startListWorkers := func() {
 		for i := 0; i < cfg.ListConcurrency; i++ {
 			listWg.Add(1)
-			workerS3 := newWorker(pool, i, cfg, bucket, stats, listBusy.slot(i), debugLogger, listLogger)
+			workerS3 := newWorker(cfg, i, bucket, stats, listBusy.slot(i), debugLogger, listLogger)
 			go lister.Run(&listWg, objCh, i, workerS3, listBusy)
 		}
 	}
@@ -485,22 +480,20 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJ
 	return seedErr
 }
 
-// newWorker builds a per-worker S3API bound to a single node via NodePool
-// round-robin assignment. If every node is failed, Assign returns -1 and we
-// fatal — the tool cannot run without at least one reachable endpoint.
-// act is the worker's row in the progress line's activity table, nil for a
-// client that belongs to no worker.
-func newWorker(pool *NodePool, workerIdx int, cfg *Config, bucket string, stats *Stats, act *workerSlot, debugLogger, listLogger *slog.Logger) S3API {
-	nodeIdx := pool.Assign(workerIdx)
-	if nodeIdx < 0 {
-		log.Fatalf("no available nodes for worker %d", workerIdx)
-	}
-	client, err := NewAWSClient(pool.Endpoint(nodeIdx), cfg.AK, cfg.SK, cfg.Scheme == "https",
+// newWorker builds a per-worker S3API bound to one node, chosen by
+// workerIdx round-robin: cfg.Endpoints[workerIdx % len(cfg.Endpoints)].
+// The binding is fixed for the worker's whole run; a failed request is
+// returned to the caller as it came. act is the worker's row in the
+// progress line's activity table, nil for a client that belongs to no
+// worker.
+func newWorker(cfg *Config, workerIdx int, bucket string, stats *Stats, act *workerSlot, debugLogger, listLogger *slog.Logger) S3API {
+	node := cfg.Endpoints[workerIdx%len(cfg.Endpoints)]
+	client, err := NewAWSClient(node, cfg.AK, cfg.SK, cfg.Scheme == "https",
 		time.Duration(cfg.DialTimeout)*time.Second, time.Duration(cfg.ResponseHeaderTimeout)*time.Second)
 	if err != nil {
-		log.Fatalf("s3 client (worker %d): %v", workerIdx, err)
+		log.Fatalf("s3 client (worker %d, node %s): %v", workerIdx, node, err)
 	}
-	w := NewS3Client(client, bucket, stats, pool, nodeIdx, cfg)
+	w := NewS3Client(client, bucket, stats, cfg)
 	w.SetLoggers(debugLogger, listLogger)
 	w.SetActivity(act)
 	return w
@@ -514,8 +507,6 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 	if err := preflightCheck(cfg, bucket); err != nil {
 		return err
 	}
-	pool := NewNodePool(cfg)
-	startNodeRecovery(context.Background(), pool, cfg, bucket)
 	out, err := NewBackupOutput(cfg, bucket)
 	if err != nil {
 		return fmt.Errorf("output: %w", err)
@@ -528,7 +519,7 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 	// The list archive is the record of what this run intended to back up,
 	// so it goes up FIRST — a run that dies mid-way still leaves its input
 	// archived. Abort before touching any object if this fails.
-	if err := uploadBackupList(context.Background(), pool, cfg, bucket, backupFile); err != nil {
+	if err := uploadBackupList(context.Background(), cfg, bucket, backupFile); err != nil {
 		out.Close()
 		return err
 	}
@@ -548,7 +539,7 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 	var wg sync.WaitGroup
 	for i := 0; i < cfg.CheckConcurrency; i++ {
 		wg.Add(1)
-		workerS3 := newWorker(pool, i, cfg, bucket, stats, backupBusy.slot(i), nil, out.ListLogger())
+		workerS3 := newWorker(cfg, i, bucket, stats, backupBusy.slot(i), nil, out.ListLogger())
 		go func(w S3API, i int) {
 			defer wg.Done()
 			c := NewBackupChecker(w, out, stats, cfg)
@@ -587,10 +578,10 @@ func runBackup(cfg *Config, bucket, backupFile string, stdout io.Writer) error {
 // .backup_lists/<basename>_<YYYYMMDD_HHMMSS>.txt. The file is STREAMED from
 // disk — the corrupted-objects list is the disaster artifact and can be
 // gigabytes, so it must never be fully buffered in memory.
-func uploadBackupList(ctx context.Context, pool *NodePool, cfg *Config, bucket, backupFile string) error {
+func uploadBackupList(ctx context.Context, cfg *Config, bucket, backupFile string) error {
 	// Worker index past the backup worker pool (0..check_concurrency-1) so
-	// node assignment does not collide.
-	w := newWorker(pool, cfg.CheckConcurrency, cfg, bucket, NewStats(), nil, nil, nil)
+	// the node binding does not collide with the first backup worker.
+	w := newWorker(cfg, cfg.CheckConcurrency, bucket, NewStats(), nil, nil, nil)
 	base := strings.TrimSuffix(filepath.Base(backupFile), ".txt")
 	listKey := fmt.Sprintf(".backup_lists/%s_%s.txt", base, time.Now().Format("20060102_150405"))
 	if _, err := w.PutObjectLocal(ctx, cfg.BackupBucket, listKey, backupFile); err != nil {

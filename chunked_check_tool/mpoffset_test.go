@@ -116,7 +116,7 @@ func TestMpOffsetHeaderListOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	// mode=offset + is_check → LISTs carry the header.
-	c := NewS3Client(client, "bkt", NewStats(), nil, -1,
+	c := NewS3Client(client, "bkt", NewStats(),
 		&Config{IsCheck: true, MultipartCheckMode: MultipartCheckModeOffset})
 	if _, _, _, err := c.ListPage(context.Background(), "", "", false, 1000); err != nil {
 		t.Fatalf("ListPage: %v", err)
@@ -125,7 +125,7 @@ func TestMpOffsetHeaderListOnly(t *testing.T) {
 		t.Fatalf("HeadObject: %v", err)
 	}
 	// The same bucket through a client without mode=offset: no header.
-	c2 := NewS3Client(client, "bkt", NewStats(), nil, -1, &Config{})
+	c2 := NewS3Client(client, "bkt", NewStats(), &Config{})
 	if _, _, _, err := c2.ListPage(context.Background(), "", "", false, 1000); err != nil {
 		t.Fatalf("ListPage (no mp-offset): %v", err)
 	}

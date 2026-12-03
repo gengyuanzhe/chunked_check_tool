@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,7 +15,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -79,9 +77,8 @@ func trimETagQuotes(s string) string {
 //
 // DownloadRange opens a streaming ranged GET of `length` bytes starting at
 // `start` — the backup relay pipes this reader straight into an upload
-// without buffering. Node failover applies only to the initial request;
-// once the reader is returned, a mid-read failure surfaces as a read error
-// from the relay (the stream cannot be replayed).
+// without buffering. Once the reader is returned, a mid-read failure
+// surfaces as a read error from the relay (the stream cannot be replayed).
 //
 // PutObjectLocal streams the local file at path into bucket/key and returns
 // the destination ETag (quotes stripped) — the backup list archive. Nothing
@@ -89,17 +86,17 @@ func trimETagQuotes(s string) string {
 // gigabytes, so memory stays bounded by one multipart part regardless of
 // file size. Files above putLocalPartSize are split into multipart parts
 // (the archive's ETag has no verifier, so the single-PUT pinning
-// PutObjectStream needs for ETag faithfulness does not apply). Node-fault
-// retry re-runs the whole upload — a local file is replayable by re-reading
-// it from disk.
+// PutObjectStream needs for ETag faithfulness does not apply). A failed
+// request is returned to the caller as it came: the worker stays on its
+// node for the whole run.
 //
 // PutObjectStream is the relay variant for large bodies: it never buffers
-// r, so a node fault mid-upload is NOT retried (the live download stream
-// cannot be replayed — unlike PutObjectLocal's local file) and surfaces as
-// an error to the caller. A single PUT (the aws SDK's PutObject never
-// auto-splits into multipart, which would break the plain-MD5 ETag
-// verification: the md5-of-part-md5s-N ETag of a multipart upload could
-// never match the source regular object's plain MD5).
+// r, so a failure mid-upload (a dead node among them) surfaces as an error
+// to the caller — the live download stream cannot be replayed. A single PUT
+// (the aws SDK's PutObject never auto-splits into multipart, which would
+// break the plain-MD5 ETag verification: the md5-of-part-md5s-N ETag of a
+// multipart upload could never match the source regular object's plain
+// MD5).
 //
 // CreateMultipart/UploadPart/CompleteMultipart/AbortMultipart are the
 // multipart lifecycle used by the multipart relay: parts are re-uploaded
@@ -282,20 +279,16 @@ func (t *tracedAPI) AbortMultipartUpload(ctx context.Context, params *s3.AbortMu
 
 // S3Client wraps one aws-sdk-go-v2 client for a single bucket.
 //
-// Node failover (spec §7/§14): when a list/get call returns a node-fault
-// error (connection refused, timeout, HTTP 5xx — NOT 4xx business errors
-// like 404/403), the client marks its bound node failed in the pool,
-// rebuilds its s3 client on the next alive node, and retries the call
-// exactly once. If the retry also fails the original error is returned so
-// the caller records list_failed/check_failed. Each worker owns its own
-// S3Client so no synchronization is needed on the mutable fields.
+// The client is bound to one node for the worker's whole run: a failed
+// request is returned to the caller as it came (no retry, no moving to
+// another node), so the caller records list_failed/check_failed. Each
+// worker owns its own S3Client so no synchronization is needed on the
+// mutable fields.
 type S3Client struct {
-	api     awsS3API
-	bucket  string
-	stats   *Stats
-	pool    *NodePool
-	nodeIdx int
-	cfg     *Config
+	api    awsS3API
+	bucket string
+	stats  *Stats
+	cfg    *Config
 	// debugLogger receives per-LIST-request diagnostic lines (marker
 	// req/resp/err) at Debug level when cfg.debug_log is on; nil = silent.
 	debugLogger *slog.Logger
@@ -339,17 +332,15 @@ func (c *S3Client) SetLoggers(debug, list *slog.Logger) {
 
 // NewS3Client builds an S3Client from an existing s3.Client and a bucket.
 // stats records each call (list_calls / get_calls and the latency of the
-// current period on progress lines).
-// pool/nodeIdx/cfg enable node-failover rebuild (nil pool disables it —
-// used by tests that inject a pre-built client).
-func NewS3Client(client *s3.Client, bucket string, stats *Stats, pool *NodePool, nodeIdx int, cfg *Config) *S3Client {
+// current period on progress lines). cfg is the per-run settings the client
+// consults (encoding_type_url, the mp-offset LIST header); nil is treated
+// as all-off (used by tests that inject a pre-built client).
+func NewS3Client(client *s3.Client, bucket string, stats *Stats, cfg *Config) *S3Client {
 	return &S3Client{
-		api:     client,
-		bucket:  bucket,
-		stats:   stats,
-		pool:    pool,
-		nodeIdx: nodeIdx,
-		cfg:     cfg,
+		api:    client,
+		bucket: bucket,
+		stats:  stats,
+		cfg:    cfg,
 	}
 }
 
@@ -407,18 +398,14 @@ func (d *wireDecoder) decode(raw string) string {
 }
 
 // ListPage lists one page of objects under prefix, starting at marker.
+// A failed request is returned as it came: the worker stays on its node
+// for the whole run.
 func (c *S3Client) ListPage(ctx context.Context, prefix, marker string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
 	delimiter := ""
 	if delim {
 		delimiter = "/"
 	}
 	result, err := c.listPageOnce(ctx, prefix, marker, delimiter, maxKeys)
-	if err != nil && isNodeFaultErr(err) && c.handleNodeFault() {
-		// Node fault: the retry goes to another node — a fresh draw from
-		// the pool once this one is isolated, otherwise the next live one.
-		// handleNodeFault says when there is none.
-		result, err = c.listPageOnce(ctx, prefix, marker, delimiter, maxKeys)
-	}
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -548,65 +535,10 @@ func (c *S3Client) mpOffsetList() bool {
 	return c.cfg != nil && c.cfg.IsCheck && c.cfg.MultipartCheckMode == MultipartCheckModeOffset
 }
 
-// handleNodeFault is the shared node-fault leg of every S3 call: it records
-// the fault against the bound node and rebinds the client for the single
-// retry. The retry ALWAYS moves off the faulting node when another one is
-// available:
-//
-//   - node reached the isolate threshold (or was already isolated by another
-//     worker) → rebind via Assign (rotation skipping isolated nodes). False
-//     when no live node remains: callers skip the retry and propagate the
-//     original error.
-//   - below threshold → transient-fault hypothesis, but the retry still goes
-//     to a DIFFERENT node via AssignOther: if the node is actually down, a
-//     same-node retry would burn another retry round and surface a business
-//     failure for a work item a healthy node could have served. Falls back
-//     to the same node when it is the only one alive.
-//
-// Returns false when there is no pool (test-injected clients): no retry.
-func (c *S3Client) handleNodeFault() bool {
-	if c.pool == nil {
-		return false
-	}
-	if c.pool.RecordFault(c.nodeIdx) {
-		return c.rebuild()
-	}
-	other := c.pool.AssignOther(c.nodeIdx)
-	if other < 0 {
-		return false
-	}
-	return c.rebuildOn(other)
-}
-
-// rebuild swaps the bound s3 client to the next alive node. Returns true
-// when a new node was assigned and the client was successfully rebuilt.
-func (c *S3Client) rebuild() bool {
-	if c.pool == nil || c.cfg == nil {
-		return false
-	}
-	newIdx := c.pool.Assign(c.nodeIdx)
-	if newIdx < 0 {
-		return false
-	}
-	return c.rebuildOn(newIdx)
-}
-
-// rebuildOn rebinds the client to the given node index.
-func (c *S3Client) rebuildOn(newIdx int) bool {
-	client, err := NewAWSClient(c.pool.Endpoint(newIdx), c.cfg.AK, c.cfg.SK, c.cfg.Scheme == "https",
-		time.Duration(c.cfg.DialTimeout)*time.Second, time.Duration(c.cfg.ResponseHeaderTimeout)*time.Second)
-	if err != nil {
-		return false
-	}
-	c.api = c.traced(client)
-	c.nodeIdx = newIdx
-	return true
-}
-
 // RangeGet returns the first 128 bytes of an object, used to inspect the
-// chunked-upload streaming signature header. The call is timed once for
-// stats.AddGetCall — covers the initial attempt plus any node-fault retry,
-// so getCalls == per-object GET count.
+// chunked-upload streaming signature header. A failed request is returned
+// as it came: the worker stays on its node for the whole run. The call is
+// timed once for stats.AddGetCall — one sample per public call.
 func (c *S3Client) RangeGet(ctx context.Context, key string) ([]byte, error) {
 	start := time.Now()
 	defer func() {
@@ -614,17 +546,14 @@ func (c *S3Client) RangeGet(ctx context.Context, key string) ([]byte, error) {
 			c.stats.AddGetCall(time.Since(start))
 		}
 	}()
-	body, err := c.rangeGetAtOnce(ctx, key, 0, 128)
-	if err != nil && isNodeFaultErr(err) && c.handleNodeFault() {
-		body, err = c.rangeGetAtOnce(ctx, key, 0, 128)
-	}
-	return body, err
+	return c.rangeGetAtOnce(ctx, key, 0, 128)
 }
 
 // RangeGetAt fetches `length` bytes starting at byte `offset` of an object,
 // used by the multipart part check (each part's first 128 bytes are
-// inspected for the chunked-upload signature). Same node-failover retry
-// semantics as RangeGet; AddGetCall is bumped once per public call.
+// inspected for the chunked-upload signature). A failed request is returned
+// as it came: the worker stays on its node for the whole run. AddGetCall is
+// bumped once per public call.
 func (c *S3Client) RangeGetAt(ctx context.Context, key string, offset, length int64) ([]byte, error) {
 	start := time.Now()
 	defer func() {
@@ -632,11 +561,7 @@ func (c *S3Client) RangeGetAt(ctx context.Context, key string, offset, length in
 			c.stats.AddGetCall(time.Since(start))
 		}
 	}()
-	body, err := c.rangeGetAtOnce(ctx, key, offset, length)
-	if err != nil && isNodeFaultErr(err) && c.handleNodeFault() {
-		body, err = c.rangeGetAtOnce(ctx, key, offset, length)
-	}
-	return body, err
+	return c.rangeGetAtOnce(ctx, key, offset, length)
 }
 
 // rangeGetAtOnce carries no timeout of its own: like every read it is
@@ -660,13 +585,10 @@ func (c *S3Client) rangeGetAtOnce(ctx context.Context, key string, offset, lengt
 
 // HeadObject returns the object's ETag (quotes stripped) and size.
 // Used by backup mode: isNormalETag on the etag decides regular vs
-// multipart, and the size bounds the relay's last part. Same node-failover
-// retry semantics as RangeGet.
+// multipart, and the size bounds the relay's last part. A failed request
+// is returned as it came: the worker stays on its node for the whole run.
 func (c *S3Client) HeadObject(ctx context.Context, key string) (string, int64, error) {
 	etag, size, err := c.headObjectOnce(ctx, key)
-	if err != nil && isNodeFaultErr(err) && c.handleNodeFault() {
-		etag, size, err = c.headObjectOnce(ctx, key)
-	}
 	if err != nil {
 		return "", 0, err
 	}
@@ -690,20 +612,13 @@ func (c *S3Client) headObjectOnce(ctx context.Context, key string) (string, int6
 // start from the client's bound bucket. The caller must Close the reader.
 // A 404/5xx surfaces at call time (the SDK issues the GET eagerly), so it
 // does not hide inside the reader — mid-read failures after this point
-// surface as read errors (the stream cannot be replayed). Node failover
-// applies only to this initial request.
+// surface as read errors (the stream cannot be replayed). A failed request
+// is returned as it came: the worker stays on its node for the whole run.
 func (c *S3Client) DownloadRange(ctx context.Context, key string, start, length int64) (io.ReadCloser, error) {
 	if length <= 0 {
 		return io.NopCloser(strings.NewReader("")), nil
 	}
-	obj, err := c.downloadRangeOnce(ctx, key, start, length)
-	if err != nil && isNodeFaultErr(err) && c.handleNodeFault() {
-		obj, err = c.downloadRangeOnce(ctx, key, start, length)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return obj, nil
+	return c.downloadRangeOnce(ctx, key, start, length)
 }
 
 func (c *S3Client) downloadRangeOnce(ctx context.Context, key string, start, length int64) (io.ReadCloser, error) {
@@ -754,32 +669,25 @@ const putLocalPartSize = int64(16 << 20)
 // file size. Files above putLocalPartSize are re-uploaded as multipart
 // parts (bounded to 10000 parts by growing the part size for absurd
 // archive sizes) — the archive's ETag has no verifier, so the single-PUT
-// pinning PutObjectStream needs does not apply. Node-fault retry re-opens
-// the file and re-runs the whole upload: a local file is replayable from
-// disk.
+// pinning PutObjectStream needs does not apply. A failed request is
+// returned as it came: the worker stays on its node for the whole run, so
+// the upload runs once.
 func (c *S3Client) PutObjectLocal(ctx context.Context, bucket, key, path string) (string, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return "", err
 	}
-	upload := func() (string, error) {
-		f, err := os.Open(path)
-		if err != nil {
-			return "", err
-		}
-		defer f.Close()
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-		defer cancel()
-		if fi.Size() <= putLocalPartSize {
-			return c.putOnce(ctx, bucket, key, f, fi.Size())
-		}
-		return c.putLocalMultipart(ctx, bucket, key, f, fi.Size())
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
 	}
-	etag, err := upload()
-	if err != nil && isNodeFaultErr(err) && c.handleNodeFault() {
-		etag, err = upload()
+	defer f.Close()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+	if fi.Size() <= putLocalPartSize {
+		return c.putOnce(ctx, bucket, key, f, fi.Size())
 	}
-	return etag, err
+	return c.putLocalMultipart(ctx, bucket, key, f, fi.Size())
 }
 
 // putOnce streams one single PUT of the whole file. f is seekable, so the
@@ -828,10 +736,9 @@ func (c *S3Client) putLocalMultipart(ctx context.Context, bucket, key string, f 
 }
 
 // PutObjectStream uploads r to bucket/key without buffering it in memory.
-// Unlike PutObjectLocal there is no node-fault retry: the caller's reader is
-// a live download stream that cannot be replayed (a local file can be
-// re-opened), so any failure (including mid-upload node faults) is returned
-// to the caller.
+// The caller's reader is a live download stream that cannot be replayed, so
+// any failure — a dead node among them — is returned to the caller as it
+// came.
 //
 // The aws SDK's PutObject is always a single PUT (no auto multipart), which
 // is exactly the relay's requirement: a multipart destination ETag
@@ -862,9 +769,6 @@ func (c *S3Client) CreateMultipart(ctx context.Context, bucket, key string) (str
 		Key:    aws.String(key),
 	}
 	out, err := c.api.CreateMultipartUpload(ctx, input)
-	if err != nil && isNodeFaultErr(err) && c.handleNodeFault() {
-		out, err = c.api.CreateMultipartUpload(ctx, input)
-	}
 	if err != nil {
 		return "", err
 	}
@@ -925,91 +829,4 @@ func (c *S3Client) AbortMultipart(ctx context.Context, bucket, key, uploadID str
 	return err
 }
 
-// isNodeFaultErr reports whether err is a transient node-fault error that
-// should count toward isolating the bound node: connection-level failures,
-// timeouts, and server-trouble 5xx responses. Business-level rejections
-// (404 Not Found, 403 Forbidden, 400 Bad Request) are NOT node faults and
-// propagate to the caller unchanged.
-//
-// Classification order matters:
-//
-//  1. *awshttp.ResponseError with a real HTTP response (StatusCode != 0)
-//     FIRST, decided by status code alone. The type check must run before
-//     the substring heuristics — a 4xx Message is server-written text and
-//     may contain transport-flavored words ("request body read timeout",
-//     "unexpected EOF"); letting string matching see it would misclassify
-//     a business rejection as a node fault and burn healthy nodes. 501/505
-//     are excluded even though they are 5xx: they are capability/protocol
-//     gaps every node shares, so failover can never help.
-//
-//     StatusCode == 0 is NOT a real response: the SDK wraps transport-level
-//     send failures (dial refused, RST, ...) in an awshttp.ResponseError
-//     with a synthesized empty response — "https response error StatusCode:
-//     0 ... request send failed, dial tcp ... connection refused". Those
-//     must fall through to the heuristics below, or every dead-node dial
-//     would classify as a business error and recovery/failover would
-//     silently stop working.
-//  2. context.DeadlineExceeded (AbortMultipart's 30s limit; the reads carry
-//     no timeout of their own — response_header_timeout bounds them).
-//  3. Substring heuristics over err.Error() — transport-layer failures
-//     from the Go net stack, whether raw or wrapped by the SDK.
-func isNodeFaultErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	var re *awshttp.ResponseError
-	if errors.As(err, &re) && re.Response != nil && re.Response.StatusCode != 0 {
-		switch re.Response.StatusCode {
-		case http.StatusNotImplemented, http.StatusHTTPVersionNotSupported:
-			return false
-		}
-		return re.Response.StatusCode >= 500 && re.Response.StatusCode < 600
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	msg := err.Error()
-	for _, sig := range nodeFaultSigs {
-		if strings.Contains(msg, sig) {
-			return true
-		}
-	}
-	return false
-}
-
-// nodeFaultSigs are the substring signatures of transport-layer (non-S3)
-// errors from the Go net stack. These only run for errors that are NOT a
-// *awshttp.ResponseError, so their breadth cannot leak business errors into
-// the failover path. Real error shapes, per signature:
-//
-//   - dial-phase failures on every platform start with "dial tcp <addr>:"
-//     ("connect: connection refused", "connect: connection timed out",
-//     "connectex: ..." on Windows, "no route to host", ...).
-//   - established-connection failures: RST ("connection reset"), write on a
-//     closed socket ("broken pipe"), socket deadline ("i/o timeout").
-//   - "timeout" (lowercase) covers "net/http: TLS handshake timeout" and
-//     friends; the capital-T form ("Client.Timeout exceeded while awaiting
-//     headers") is wrapped in context.DeadlineExceeded and caught by the
-//     errors.Is check above.
-//   - "EOF" matches io.EOF ("EOF") and "unexpected EOF" — the peer closed
-//     the connection mid-stream (idle-timeout kills in front of the node).
-//   - "no such host" is DNS resolution failure.
-//   - "transport" covers http2 transport internals.
-//
-// "connect: " was dropped: every Go error containing it is a dial error
-// already caught by "dial tcp".
-var nodeFaultSigs = []string{
-	"dial tcp",
-	"connection refused",
-	"connection reset",
-	"broken pipe",
-	"i/o timeout",
-	"timeout",
-	"EOF",
-	"no such host",
-	"transport",
-}
-
 var _ S3API = (*S3Client)(nil)
-
-var ErrNodeDown = errors.New("node down")

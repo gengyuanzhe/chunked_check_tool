@@ -70,8 +70,6 @@ type Config struct {
 	// fills it in, so the fast-path is always on. A negative value is
 	// rejected.
 	WholeObjectProbeThreshold int   `yaml:"whole_object_probe_threshold"`
-	NodeIsolateThreshold      int64 `yaml:"node_isolate_threshold"`
-	NodeRecoverProbeInterval  int64 `yaml:"node_recover_probe_interval"`
 	DialTimeout               int64 `yaml:"dial_timeout"`
 	// ResponseHeaderTimeout is how long a request waits for the server's
 	// response headers before it is given up. It bounds every request, and
@@ -211,23 +209,6 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.WholeObjectProbeThreshold < 0 {
 		return nil, fmt.Errorf("whole_object_probe_threshold must be >= 0 (got %d)", cfg.WholeObjectProbeThreshold)
-	}
-	// Node isolation threshold: how many process-wide node-fault errors a
-	// node must accumulate before it is isolated. 0 (absent) defaults to 3;
-	// 1 restores the legacy isolate-on-first-fault behavior.
-	if cfg.NodeIsolateThreshold == 0 {
-		cfg.NodeIsolateThreshold = 3
-	}
-	if cfg.NodeIsolateThreshold < 0 {
-		return nil, fmt.Errorf("node_isolate_threshold must be >= 1 (got %d)", cfg.NodeIsolateThreshold)
-	}
-	// Node recovery probe interval in seconds. 0 and an absent field both
-	// take the default, 60.
-	if cfg.NodeRecoverProbeInterval == 0 {
-		cfg.NodeRecoverProbeInterval = 60
-	}
-	if cfg.NodeRecoverProbeInterval < 0 {
-		return nil, fmt.Errorf("node_recover_probe_interval must be >= 0 seconds (got %d)", cfg.NodeRecoverProbeInterval)
 	}
 	// DialTimeout caps a single TCP dial attempt against an endpoint. Default
 	// 10s, and 0 in the config file is the same as leaving it out: without a

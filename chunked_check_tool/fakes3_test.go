@@ -53,9 +53,8 @@ type FakeS3 struct {
 	Body           []byte
 	Err            error
 	// FailNext, when non-nil, causes the next ListPage call to return
-	// this error and then clears it — used to exercise the node-failover
-	// retry path of callers (the caller, not FakeS3, decides whether to
-	// retry).
+	// this error and then clears it — a switch that makes exactly the
+	// next call fail.
 	FailNext error
 	// Calls counts ListPage invocations.
 	Calls int

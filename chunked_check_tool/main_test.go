@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -420,7 +421,7 @@ func TestNewWorkerReportsOpenRequestsToItsSlot(t *testing.T) {
 		SK:        "t",
 	}
 	slot := &workerSlot{}
-	w := newWorker(NewNodePool(cfg), 0, cfg, "bkt", NewStats(), slot, nil, nil)
+	w := newWorker(cfg, 0, "bkt", NewStats(), slot, nil, nil)
 
 	done := make(chan struct{})
 	go func() {
@@ -435,5 +436,35 @@ func TestNewWorkerReportsOpenRequestsToItsSlot(t *testing.T) {
 	waitClosed(t, done, "the request to come back")
 	if slot.req.Load() != 0 {
 		t.Error("the request returned, the slot should be cleared")
+	}
+}
+
+// TestNewWorkerBindsEachWorkerToTheNextNode — worker i is bound to
+// endpoints[i % len(endpoints)] for the whole run. With three nodes,
+// workers 0..4 land on nodes 0,1,2,0,1, so node 0 and node 1 each see two
+// HEAD requests and node 2 sees one.
+func TestNewWorkerBindsEachWorkerToTheNextNode(t *testing.T) {
+	var hits [3]int64
+	eps := make([]string, 3)
+	for i := range eps {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt64(&hits[i], 1)
+			w.WriteHeader(404)
+		}))
+		t.Cleanup(srv.Close)
+		eps[i] = strings.TrimPrefix(srv.URL, "http://")
+	}
+	cfg := &Config{Endpoints: eps, Scheme: "http", AK: "t", SK: "t"}
+	for i := 0; i < 5; i++ {
+		w := newWorker(cfg, i, "bkt", NewStats(), nil, nil, nil)
+		if _, _, err := w.HeadObject(context.Background(), "k"); err == nil {
+			t.Fatalf("worker %d: a HEAD against a 404-only node must fail", i)
+		}
+	}
+	want := []int64{2, 2, 1} // worker 0→node 0, 1→1, 2→2, 3→0, 4→1
+	for i := range want {
+		if got := atomic.LoadInt64(&hits[i]); got != want[i] {
+			t.Errorf("node %d saw %d HEAD requests, want %d", i, got, want[i])
+		}
 	}
 }

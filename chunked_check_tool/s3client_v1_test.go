@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"io"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -468,49 +465,5 @@ func TestS3ClientReportsEveryKindOfRequestOpenToTheWorkersSlot(t *testing.T) {
 				t.Error("the request came back, the slot should be cleared")
 			}
 		})
-	}
-}
-
-// TestS3ClientRequestTracingSurvivesRebind — a node fault moves a worker's
-// client to another node, which is just when the worker needs to be seen.
-// Node A answers every request with 507 (a node fault the SDK does not
-// retry by itself); the retry goes to node B, which holds it: the request
-// on the new node must still be reported open on the worker's slot.
-func TestS3ClientRequestTracingSurvivesRebind(t *testing.T) {
-	entered, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	nodeB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		once.Do(func() { close(entered) })
-		<-release
-		w.Header().Set("Content-Type", "application/xml")
-		io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bkt</Name><IsTruncated>false</IsTruncated></ListBucketResult>`)
-	}))
-	t.Cleanup(nodeB.Close)
-	nodeA := newFailoverSrv(t, true)
-	pool := NewNodePool(&Config{Endpoints: []string{nodeA.host(), strings.TrimPrefix(nodeB.URL, "http://")}, Scheme: "http"})
-	client, err := NewAWSClient(nodeA.host(), "ak", "sk", false, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{AK: "ak", SK: "sk"})
-	slot := &workerSlot{}
-	w.SetActivity(slot)
-
-	done := make(chan struct{})
-	go func() {
-		w.ListPage(context.Background(), "p", "", true, 10)
-		close(done)
-	}()
-	waitClosed(t, entered, "the retry to reach node B")
-	if w.nodeIdx != 1 {
-		t.Errorf("the client was not moved to node B: nodeIdx = %d", w.nodeIdx)
-	}
-	if slot.req.Load() == 0 {
-		t.Error("the retried request is open on the new node, the slot should say so")
-	}
-	close(release)
-	waitClosed(t, done, "ListPage to return")
-	if slot.req.Load() != 0 {
-		t.Error("the request returned, the slot should be cleared")
 	}
 }

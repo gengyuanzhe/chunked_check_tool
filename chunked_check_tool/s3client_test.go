@@ -67,8 +67,8 @@ func TestFakeS3ListError(t *testing.T) {
 }
 
 // TestFakeS3FailNextRetry exercises the FailNext hook: the first call
-// returns an error and clears the hook; the second call succeeds. This
-// models the retry-once path a real S3Client takes on node faults.
+// returns an error and clears the hook; the second call succeeds. FailNext
+// is just a switch that makes exactly the next call fail.
 func TestFakeS3FailNextRetry(t *testing.T) {
 	f := &FakeS3{
 		Objects:    []ObjectInfo{{Key: "k", ETag: "0123456789abcdef0123456789abcdef"}},
@@ -91,47 +91,6 @@ func TestFakeS3FailNextRetry(t *testing.T) {
 	}
 	if f.Calls != 2 {
 		t.Errorf("calls = %d want 2", f.Calls)
-	}
-}
-
-func TestIsNodeFaultErr(t *testing.T) {
-	cases := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"nil error", nil, false},
-		{"deadline exceeded", context.DeadlineExceeded, true},
-		{"dial refused", errors.New(`Get "http://1.2.3.4:9000/bucket": dial tcp 1.2.3.4:9000: connect: connection refused`), true},
-		{"io timeout", errors.New("read tcp 10.0.0.1:1->10.0.0.2:9000: i/o timeout"), true},
-		{"no such host", errors.New("no such host"), true},
-		{"conn reset", errors.New("read tcp 10.0.0.1:1->10.0.0.2:9000: connection reset by peer"), true},
-		{"EOF", errors.New("unexpected EOF"), true},
-		// The two timeouts the transport imposes itself. Their text alone
-		// must be enough to make them node faults, so that the retry moves
-		// to another node whatever the error type underneath.
-		{"TLS handshake timeout", errors.New(`Get "https://10.0.0.2:9000/bkt": net/http: TLS handshake timeout`), true},
-		{"response header timeout", errors.New(`Get "http://10.0.0.2:9000/bkt": net/http: timeout awaiting response headers`), true},
-		{"5xx InternalError", fakeS3Err(500, "InternalError", "", ""), true},
-		{"5xx SlowDown", fakeS3Err(503, "SlowDown", "", ""), true},
-		{"4xx NoSuchKey", fakeS3Err(404, "NoSuchKey", "", ""), false},
-		{"4xx AccessDenied", fakeS3Err(403, "AccessDenied", "", ""), false},
-		// A 4xx whose server-written Message contains transport-flavored
-		// words must stay a business error: the ResponseError type check
-		// runs BEFORE the substring heuristics.
-		{"4xx message says timeout", fakeS3Err(400, "BadRequest", "request body read timeout", ""), false},
-		{"4xx message says EOF", fakeS3Err(404, "NoSuchKey", "unexpected EOF while reading", ""), false},
-		{"4xx message says transport", fakeS3Err(400, "BadRequest", "transport layer rejected the request", ""), false},
-		// 501/505 are capability/protocol gaps every node shares — never
-		// isolate on them.
-		{"501 NotImplemented", fakeS3Err(501, "NotImplemented", "", ""), false},
-		{"505 VersionNotSupported", fakeS3Err(505, "HttpVersionNotSupported", "", ""), false},
-		{"random business error", errors.New("random business error"), false},
-	}
-	for _, c := range cases {
-		if got := isNodeFaultErr(c.err); got != c.want {
-			t.Errorf("isNodeFaultErr(%s: %v)=%v want %v", c.name, c.err, got, c.want)
-		}
 	}
 }
 
@@ -182,25 +141,15 @@ func TestListPagePopulatesOwnerID(t *testing.T) {
 	}
 }
 
-// --- Node-fault failover (threshold isolation) ---
-
-// failoverSrv is a one-page S3 LIST stub: serves one object per LIST.
-// failList makes every (or the first N) LIST calls fail with HTTP 507 —
-// a 5xx code the aws SDK's standard retryer does NOT internally retry
-// (its retryable status set is 500/502/503/504), so each ListPage surfaces
-// exactly one fault to S3Client's failover logic.
-type failoverSrv struct {
-	srv       *httptest.Server
-	failFirst int64 // atomic: >0 → fail this many LIST calls, then serve
-	failAll   bool
-	listCalls int64
-}
-
-func newFailoverSrv(t *testing.T, failAll bool) *failoverSrv {
-	f := &failoverSrv{failAll: failAll}
-	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if f.failAll || atomic.AddInt64(&f.failFirst, -1) >= 0 {
-			atomic.AddInt64(&f.listCalls, 1)
+// TestS3ClientReturnsAFailedRequestAsItCame — a worker stays on its node for
+// the whole run, so a failed request is returned to the caller as it came
+// instead of being retried. The first LIST answers 507 (a 5xx the aws SDK's
+// standard retryer does not internally retry, so exactly one request reaches
+// the node) and the ones after would succeed — they must never happen.
+func TestS3ClientReturnsAFailedRequestAsItCame(t *testing.T) {
+	var listCalls int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt64(&listCalls, 1) == 1 {
 			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(507)
 			w.Write([]byte(`<Error><Code>InsufficientStorage</Code><Message>node is bad</Message></Error>`))
@@ -213,111 +162,19 @@ func newFailoverSrv(t *testing.T, failAll bool) *failoverSrv {
 <Contents><Key>k1</Key><LastModified>2026-09-13T00:00:00.000Z</LastModified><ETag>"0123456789abcdef0123456789abcdef"</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>
 </ListBucketResult>`))
 	}))
-	t.Cleanup(f.srv.Close)
-	return f
-}
-
-func (f *failoverSrv) host() string {
-	return strings.TrimPrefix(f.srv.URL, "http://")
-}
-
-// TestS3ClientFailoverIsolateAfterThreshold — node A hard-down, node B
-// healthy. Every retry moves off A (even below the threshold), so NO call
-// surfaces an error — no work item is lost to *_failed while the fault
-// count accumulates. Isolation happens only when the count crosses the
-// threshold.
-func TestS3ClientFailoverIsolateAfterThreshold(t *testing.T) {
-	nodeA := newFailoverSrv(t, true)
-	nodeB := newFailoverSrv(t, false)
-	pool := NewNodePool(&Config{Endpoints: []string{nodeA.host(), nodeB.host()}, Scheme: "http", NodeIsolateThreshold: 2})
-
-	// Two workers, both initially bound to node A.
-	mk := func() *S3Client {
-		client, err := NewAWSClient(nodeA.host(), "ak", "sk", false, 0, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{AK: "ak", SK: "sk"})
-	}
-	w1, w2 := mk(), mk()
-
-	// Worker 1: fault on A (count 1, below threshold) → retry rebinds to B
-	// and succeeds. No error, node A not isolated yet.
-	if _, _, _, err := w1.ListPage(context.Background(), "p", "", false, 100); err != nil {
-		t.Fatalf("below-threshold fault must retry on another node: %v", err)
-	}
-	if pool.IsFailed(0) {
-		t.Error("node A must not be isolated below threshold")
-	}
-	if w1.nodeIdx != 1 {
-		t.Errorf("worker 1 rebind = node %d, want 1", w1.nodeIdx)
-	}
-
-	// Worker 2 (still bound to A): fault crosses the threshold → A
-	// isolated, retry succeeds on B. Still no error surfaced.
-	if _, _, _, err := w2.ListPage(context.Background(), "p", "", false, 100); err != nil {
-		t.Fatalf("threshold-crossing fault must fail over: %v", err)
-	}
-	if !pool.IsFailed(0) {
-		t.Error("node A should be isolated at threshold")
-	}
-	if w2.nodeIdx != 1 {
-		t.Errorf("worker 2 rebind = node %d, want 1", w2.nodeIdx)
-	}
-}
-
-// TestS3ClientTransientFaultRetriesOnOtherNode — a single fault below the
-// threshold rebinds the retry to a DIFFERENT node: the retry succeeds there
-// while the flaky node keeps serving everyone else.
-func TestS3ClientTransientFaultRetriesOnOtherNode(t *testing.T) {
-	nodeA := newFailoverSrv(t, false)
-	atomic.StoreInt64(&nodeA.failFirst, 1) // first LIST on A fails, then A is healthy
-	nodeB := newFailoverSrv(t, false)
-	pool := NewNodePool(&Config{Endpoints: []string{nodeA.host(), nodeB.host()}, Scheme: "http", NodeIsolateThreshold: 3})
-	client, err := NewAWSClient(nodeA.host(), "ak", "sk", false, 0, 0)
+	t.Cleanup(srv.Close)
+	host := strings.TrimPrefix(srv.URL, "http://")
+	client, err := NewAWSClient(host, "ak", "sk", false, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{AK: "ak", SK: "sk"})
-
-	objs, _, _, err := c.ListPage(context.Background(), "p", "", false, 100)
-	if err != nil {
-		t.Fatalf("cross-node retry should absorb the transient fault: %v", err)
+	c := NewS3Client(client, "bkt", NewStats(), &Config{})
+	_, _, _, err = c.ListPage(context.Background(), "p", "", false, 100)
+	if err == nil {
+		t.Fatal("a failed request was retried: the worker must stay on its node and return the error")
 	}
-	if len(objs) != 1 || objs[0].Key != "k1" {
-		t.Errorf("objs = %v, want k1", objs)
-	}
-	if pool.IsFailed(0) {
-		t.Error("one transient fault must not isolate the node")
-	}
-	if c.nodeIdx != 1 {
-		t.Errorf("rebind = node %d, want 1 (retry moved off the faulting node)", c.nodeIdx)
-	}
-	if got := atomic.LoadInt64(&nodeA.listCalls); got != 1 {
-		t.Errorf("node A failed LIST calls = %d, want 1", got)
-	}
-}
-
-// TestS3ClientTransientFaultSingleNodeSameNode — with a single endpoint
-// AssignOther degrades to the same node: the retry still runs.
-func TestS3ClientTransientFaultSingleNodeSameNode(t *testing.T) {
-	nodeA := newFailoverSrv(t, false)
-	atomic.StoreInt64(&nodeA.failFirst, 1) // first LIST fails, then healthy
-	pool := NewNodePool(&Config{Endpoints: []string{nodeA.host()}, Scheme: "http", NodeIsolateThreshold: 3})
-	client, err := NewAWSClient(nodeA.host(), "ak", "sk", false, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{AK: "ak", SK: "sk"})
-
-	if _, _, _, err := c.ListPage(context.Background(), "p", "", false, 100); err != nil {
-		t.Fatalf("sole-node fallback should retry on the same node: %v", err)
-	}
-	if pool.IsFailed(0) {
-		t.Error("one transient fault must not isolate the node")
-	}
-	if c.nodeIdx != 0 {
-		t.Errorf("binding = node %d, want 0 (only node)", c.nodeIdx)
+	if got := atomic.LoadInt64(&listCalls); got != 1 {
+		t.Errorf("the node saw %d LIST requests, want 1", got)
 	}
 }
 
@@ -335,7 +192,7 @@ func newOpsTestClient(t *testing.T, h http.HandlerFunc) *S3Client {
 	if err != nil {
 		t.Fatalf("NewAWSClient: %v", err)
 	}
-	return NewS3Client(client, "srcbucket", NewStats(), nil, -1, &Config{})
+	return NewS3Client(client, "srcbucket", NewStats(), &Config{})
 }
 
 func TestS3ClientHeadObject(t *testing.T) {
@@ -552,78 +409,6 @@ func TestS3ClientPutObjectLocalError(t *testing.T) {
 	}
 }
 
-// TestS3ClientPutObjectLocalNodeFaultReopen — a node fault on the archive
-// PUT re-opens the file and retries: a local file is replayable from disk,
-// no in-memory buffering needed. The retried PUT must carry the FULL body.
-func TestS3ClientPutObjectLocalNodeFaultReopen(t *testing.T) {
-	var mu sync.Mutex
-	var putCalls int
-	var bodies []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPut {
-			w.WriteHeader(404)
-			return
-		}
-		b, _ := io.ReadAll(r.Body)
-		// Decode by Content-Encoding: a non-seekable stream PUT over plain
-		// HTTP arrives aws-chunked framed (the SDK's only streaming wire
-		// form); a seekable file PUT arrives raw. The conditional keeps the
-		// stub correct under either.
-		var content string
-		if r.Header.Get("Content-Encoding") == "aws-chunked" {
-			content = decodeAwsChunked(b)
-		} else {
-			content = string(b)
-		}
-		mu.Lock()
-		putCalls++
-		n := putCalls
-		bodies = append(bodies, content)
-		mu.Unlock()
-		if n == 1 {
-			// 507: a 5xx outside the aws SDK's internally-retried status set
-			// (500/502/503/504), so the fault surfaces to S3Client's
-			// failover leg exactly once.
-			w.WriteHeader(507)
-			w.Write([]byte(`<Error><Code>InsufficientStorage</Code><Message>node is bad</Message></Error>`))
-			return
-		}
-		w.Header().Set("ETag", `"0123456789abcdef0123456789abcdef"`)
-		w.WriteHeader(200)
-	}))
-	defer srv.Close()
-	host := strings.TrimPrefix(srv.URL, "http://")
-
-	pool := NewNodePool(&Config{Endpoints: []string{host}, Scheme: "http", NodeIsolateThreshold: 3})
-	client, err := NewAWSClient(host, "ak", "sk", false, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := NewS3Client(client, "srcbucket", NewStats(), pool, 0, &Config{AK: "ak", SK: "sk"})
-
-	content := strings.Repeat("mybucket|k|2|0|5242880\n", 1000)
-	path := filepath.Join(t.TempDir(), "list.txt")
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
-	etag, err := c.PutObjectLocal(context.Background(), "dstbucket", ".backup_lists/list.txt", path)
-	if err != nil {
-		t.Fatalf("reopen retry should absorb the node fault: %v", err)
-	}
-	if etag != "0123456789abcdef0123456789abcdef" {
-		t.Errorf("etag = %q", etag)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if putCalls != 2 {
-		t.Errorf("PUT calls = %d, want 2 (fault + reopened retry)", putCalls)
-	}
-	if len(bodies) != 2 || bodies[0] != content || bodies[1] != content {
-		t.Errorf("reopened retry must carry the full body; got %d bodies, b0=%dB b1=%dB want %dB",
-			len(bodies), len(bodies[0]), len(bodies[1]), len(content))
-	}
-}
-
 // decodeAwsChunked strips the streaming-chunked framing that minio-go's
 // SigV4 signer wraps around PUT bodies:
 //
@@ -793,7 +578,7 @@ func TestListPageSendsOnlyTheV1Request(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := NewS3Client(client, "bkt", NewStats(), nil, -1, &Config{})
+	c := NewS3Client(client, "bkt", NewStats(), &Config{})
 
 	_, _, next, err := c.ListPage(context.Background(), "p/", "", true, 1000)
 	if err != nil {
@@ -856,7 +641,7 @@ func TestListPageShortBucketName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := NewS3Client(client, "ab", NewStats(), nil, -1, &Config{})
+	c := NewS3Client(client, "ab", NewStats(), &Config{})
 	objs, _, _, err := c.ListPage(context.Background(), "", "", false, 1000)
 	if err != nil {
 		t.Fatalf("short bucket name must reach the wire instead of being rejected client-side: %v", err)
@@ -884,7 +669,7 @@ func TestHeadObjectShortBucketName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := NewS3Client(client, "ab", NewStats(), nil, -1, &Config{})
+	c := NewS3Client(client, "ab", NewStats(), &Config{})
 	etag, size, err := c.HeadObject(context.Background(), "k1")
 	if err != nil {
 		t.Fatalf("HEAD with 2-char bucket must reach the wire: %v", err)
@@ -939,8 +724,8 @@ func TestNewAWSClientCapsTheTLSHandshake(t *testing.T) {
 
 // TestListPageTimesOutOnANodeThatNeverAnswers — response_header_timeout is
 // what bounds a LIST. A node that accepts the request and never answers is
-// cut off once the timeout has passed, the failure counts as a node fault,
-// and the retry is served by another node.
+// cut off once the timeout has passed, and the error is returned to the
+// caller as it came.
 func TestListPageTimesOutOnANodeThatNeverAnswers(t *testing.T) {
 	hung := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done() // never answer; return once the client gives up
@@ -949,12 +734,11 @@ func TestListPageTimesOutOnANodeThatNeverAnswers(t *testing.T) {
 	hungHost := strings.TrimPrefix(hung.URL, "http://")
 	const timeout = 200 * time.Millisecond
 
-	// Alone: the call fails once the timeout has passed, as a node fault.
 	client, err := NewAWSClient(hungHost, "ak", "sk", false, 0, timeout)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := NewS3Client(client, "bkt", NewStats(), nil, -1, &Config{})
+	w := NewS3Client(client, "bkt", NewStats(), &Config{})
 	// The deadline is only a backstop: it keeps a broken timeout from
 	// hanging the test. The cut must come from response_header_timeout,
 	// long before it.
@@ -967,27 +751,5 @@ func TestListPageTimesOutOnANodeThatNeverAnswers(t *testing.T) {
 	}
 	if d := time.Since(start); d > 8*time.Second {
 		t.Errorf("the LIST took %v to fail: it was not cut off by response_header_timeout (%v), only by the test's backstop", d, timeout)
-	}
-	if !isNodeFaultErr(err) {
-		t.Errorf("a node that never answers is a node fault, so that the retry moves to another one; got: %v", err)
-	}
-
-	// With a healthy node next to it: the retry is served by that node.
-	good := newFailoverSrv(t, false)
-	pool := NewNodePool(&Config{Endpoints: []string{hungHost, good.host()}, Scheme: "http"})
-	client, err = NewAWSClient(hungHost, "ak", "sk", false, 0, timeout)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w = NewS3Client(client, "bkt", NewStats(), pool, 0, &Config{AK: "ak", SK: "sk"})
-	objs, _, _, err := w.ListPage(ctx, "p", "", false, 100)
-	if err != nil {
-		t.Fatalf("the LIST was not retried on the healthy node: %v", err)
-	}
-	if w.nodeIdx != 1 {
-		t.Errorf("the client stayed on the hung node: nodeIdx = %d", w.nodeIdx)
-	}
-	if len(objs) != 1 {
-		t.Errorf("objs = %v, want the one key the healthy node lists", objs)
 	}
 }

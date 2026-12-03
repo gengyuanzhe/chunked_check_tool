@@ -62,21 +62,13 @@ func TestReadsCarryNoTimeoutOfTheirOwn(t *testing.T) {
 // TestHeadAndRangeGetTimeOutOnANodeThatNeverAnswers — HEAD and the range
 // GET of a check are bounded by response_header_timeout, like LIST: on a
 // node that accepts the request and never answers they are cut off once it
-// has passed, that counts as a node fault, and the retry is served by
-// another node.
+// has passed, and the error is returned to the caller as it came.
 func TestHeadAndRangeGetTimeOutOnANodeThatNeverAnswers(t *testing.T) {
 	hung := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done() // never answer; return once the client gives up
 	}))
 	t.Cleanup(hung.Close)
-	good := newFakeBackupS3Server(t)
-	body := []byte("a body long enough for a 128 byte range not to matter")
-	good.objects["k"] = fakeBackupObject{ETag: md5Hex(body), Content: body}
 	const timeout = 200 * time.Millisecond
-	pool := NewNodePool(&Config{
-		Endpoints: []string{strings.TrimPrefix(hung.URL, "http://"), strings.TrimPrefix(good.srv.URL, "http://")},
-		Scheme:    "http",
-	})
 	// A client bound to the hung node. Each read gets a fresh one, bound
 	// there again.
 	onHung := func() *S3Client {
@@ -84,7 +76,7 @@ func TestHeadAndRangeGetTimeOutOnANodeThatNeverAnswers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return NewS3Client(client, "srcbucket", NewStats(), pool, 0, &Config{AK: "ak", SK: "sk"})
+		return NewS3Client(client, "srcbucket", NewStats(), &Config{})
 	}
 
 	// The deadline is only a backstop against a broken timeout hanging the
@@ -94,12 +86,8 @@ func TestHeadAndRangeGetTimeOutOnANodeThatNeverAnswers(t *testing.T) {
 
 	w := onHung()
 	start := time.Now()
-	etag, _, err := w.HeadObject(ctx, "k")
-	if err != nil || etag != md5Hex(body) {
-		t.Fatalf("HEAD was not retried on the healthy node: etag=%q err=%v", etag, err)
-	}
-	if w.nodeIdx != 1 {
-		t.Errorf("HEAD stayed on the hung node: nodeIdx = %d", w.nodeIdx)
+	if _, _, err := w.HeadObject(ctx, "k"); err == nil {
+		t.Fatal("the HEAD was answered by a node that never answers: it must be cut off")
 	}
 	if d := time.Since(start); d > 8*time.Second {
 		t.Errorf("HEAD took %v: it was not cut off by response_header_timeout (%v), only by the test's backstop", d, timeout)
@@ -107,12 +95,8 @@ func TestHeadAndRangeGetTimeOutOnANodeThatNeverAnswers(t *testing.T) {
 
 	w = onHung()
 	start = time.Now()
-	got, err := w.RangeGetAt(ctx, "k", 0, 128)
-	if err != nil || len(got) != len(body) {
-		t.Fatalf("the range GET was not retried on the healthy node: got %d bytes, err=%v", len(got), err)
-	}
-	if w.nodeIdx != 1 {
-		t.Errorf("the range GET stayed on the hung node: nodeIdx = %d", w.nodeIdx)
+	if _, err := w.RangeGetAt(ctx, "k", 0, 128); err == nil {
+		t.Fatal("the range GET was answered by a node that never answers: it must be cut off")
 	}
 	if d := time.Since(start); d > 8*time.Second {
 		t.Errorf("the range GET took %v: it was not cut off by response_header_timeout (%v), only by the test's backstop", d, timeout)
