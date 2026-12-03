@@ -92,7 +92,7 @@ func main() {
 	mwErr := io.MultiWriter(os.Stderr, runLog)
 	log.SetOutput(mwErr)
 
-	printConfig(mwOut, *cfgPath, cfg, *bucket, *prefix, *checkFile, *backupFile, *resumeList, *resumeJournal, runLogPath)
+	printConfig(mwOut, *cfgPath, cfg, *bucket, *prefix, *checkFile, *backupFile, "", *resumeList, *resumeJournal, runLogPath)
 
 	if err := run(cfg, *bucket, *prefix, *checkFile, *backupFile, *resumeList, *resumeJournal, mwOut); err != nil {
 		log.Fatalf("run: %v", err)
@@ -114,13 +114,14 @@ func logTime() string { return time.Now().Format(logTimeFormat) }
 // lines that surround it in run.log. The block opens with the time it is
 // printed: it is the first thing a run writes, so that time is when the run
 // started.
-func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, checkFile, backupFile, resumeList, resumeJournal, runLogPath string) {
+func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, checkFile, backupFile, resumeBackup, resumeList, resumeJournal, runLogPath string) {
 	fmt.Fprintf(w, "%s === config ===\n", logTime())
 	fmt.Fprintf(w, "    config: %s\n", cfgPath)
 	fmt.Fprintf(w, "    bucket: %s\n", bucket)
 	fmt.Fprintf(w, "    prefix: %s\n", orEmpty(prefix))
 	fmt.Fprintf(w, "    check_file: %s\n", orEmpty(checkFile))
 	fmt.Fprintf(w, "    backup_file: %s\n", orEmpty(backupFile))
+	fmt.Fprintf(w, "    resume_backup: %s\n", orEmpty(resumeBackup))
 	fmt.Fprintf(w, "    resume_list: %s\n", orEmpty(resumeList))
 	fmt.Fprintf(w, "    resume_journal: %s\n", orEmpty(resumeJournal))
 	fmt.Fprintf(w, "    backup_bucket: %s\n", orEmpty(cfg.BackupBucket))
@@ -148,6 +149,7 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, check
 	fmt.Fprintf(w, "    debug_log: %t\n", cfg.DebugLog)
 	fmt.Fprintf(w, "    latency_window_sec: %d\n", cfg.LatencyWindowSec)
 	fmt.Fprintf(w, "    journal_checkpoint_interval_sec: %d\n", cfg.JournalCheckpointIntervalSec)
+	fmt.Fprintf(w, "    backup_checkpoint_interval_sec: %d\n", cfg.BackupCheckpointIntervalSec)
 	fmt.Fprintf(w, "    obj_ch_capacity: %d\n", cfg.ObjChCapacity)
 	fmt.Fprintf(w, "    output_ch_capacity: %d\n", cfg.OutputChCapacity)
 	fmt.Fprintf(w, "    run_log: %s\n", runLogPath)

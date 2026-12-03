@@ -109,6 +109,12 @@ latency_window_sec: 60
 # 对不上的页子目录会多重复一遍（不会漏检）。
 journal_checkpoint_interval_sec: 3600
 
+# 备份模式（-backup-file / -resume-backup）写 checkpoint 的间隔（秒），默认 60。
+# 备份运行每隔这么久，在结果目录里把「清单里这个行号之前的行都已处理完」记一次
+# （backup_checkpoint.txt）；进程被 kill -9 后，-resume-backup 从这个行号之后接着备份，
+# 最多重做一个间隔里处理的行。间隔越短，重做的越少。负值启动报错。
+backup_checkpoint_interval_sec: 60
+
 # lister→checker channel 容量；0 走默认 max(check_concurrency*4, 2000)
 obj_ch_capacity: 0
 

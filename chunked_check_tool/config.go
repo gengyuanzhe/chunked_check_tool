@@ -28,6 +28,11 @@ const (
 // when the config leaves it out: 1 hour.
 const defaultJournalCheckpointIntervalSec = 3600
 
+// defaultBackupCheckpointIntervalSec is backup_checkpoint_interval_sec when
+// the config leaves it out: one checkpoint a minute. Each one costs a flush
+// of the result files, and a kill costs up to one interval of redone work.
+const defaultBackupCheckpointIntervalSec = 60
+
 // defaultProgressIntervalSec is progress_interval_sec when the config
 // leaves it out: one progress line every 10 seconds.
 const defaultProgressIntervalSec = 10
@@ -130,6 +135,11 @@ type Config struct {
 	// of scan progress. Default 3600 (1 hour); 0 (absent) = default,
 	// negative rejected.
 	JournalCheckpointIntervalSec int64 `yaml:"journal_checkpoint_interval_sec"`
+	// BackupCheckpointIntervalSec is the time between two checkpoints of a
+	// backup run: each records the last row of the run's list before which
+	// every row is handled, so a kill -9 loses at most one interval of
+	// work. Default 60; 0 (absent) = default, negative rejected.
+	BackupCheckpointIntervalSec int64 `yaml:"backup_checkpoint_interval_sec"`
 	// FailureThreshold is how many consecutive failures a worker allows
 	// before it switches to slow mode (waiting between requests instead of
 	// carrying the failure to the result files). Default 3; 0 (absent) =
@@ -267,6 +277,14 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.JournalCheckpointIntervalSec < 0 {
 		return nil, fmt.Errorf("journal_checkpoint_interval_sec must be >= 1 seconds (got %d)", cfg.JournalCheckpointIntervalSec)
+	}
+	// Backup checkpoint interval in seconds; absent (0) = the default.
+	// Negative is meaningless and rejected.
+	if cfg.BackupCheckpointIntervalSec == 0 {
+		cfg.BackupCheckpointIntervalSec = defaultBackupCheckpointIntervalSec
+	}
+	if cfg.BackupCheckpointIntervalSec < 0 {
+		return nil, fmt.Errorf("backup_checkpoint_interval_sec must be >= 1 seconds (got %d)", cfg.BackupCheckpointIntervalSec)
 	}
 	// Slow mode. failure_threshold: how many consecutive failures before a
 	// worker slows down; absent (0) = 3, negative rejected.

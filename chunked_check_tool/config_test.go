@@ -772,7 +772,7 @@ debug_log: true
 // says how often progress lines come and when a worker is named inflight.
 func TestPrintConfigNamesTheProgressSettings(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{ProgressIntervalSec: 5, InflightThresholdSec: 20}, "bkt", "", "", "", "", "", "")
+	printConfig(&buf, "cfg.yaml", &Config{ProgressIntervalSec: 5, InflightThresholdSec: 20}, "bkt", "", "", "", "", "", "", "")
 	for _, want := range []string{"\n    progress_interval_sec: 5\n", "\n    inflight_threshold_sec: 20\n"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
@@ -853,7 +853,7 @@ func TestLoadConfig_ResponseHeaderTimeout(t *testing.T) {
 func TestPrintConfigOpensWithTheTime(t *testing.T) {
 	var buf bytes.Buffer
 	before := time.Now()
-	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "", "")
+	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "", "", "")
 	after := time.Now()
 	line, _, _ := strings.Cut(buf.String(), "\n")
 	if rest := requireLogTime(t, line, before, after); rest != "=== config ===" {
@@ -863,7 +863,7 @@ func TestPrintConfigOpensWithTheTime(t *testing.T) {
 
 func TestPrintConfigNamesTheTimeouts(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{DialTimeout: 10, ResponseHeaderTimeout: 30}, "bkt", "", "", "", "", "", "")
+	printConfig(&buf, "cfg.yaml", &Config{DialTimeout: 10, ResponseHeaderTimeout: 30}, "bkt", "", "", "", "", "", "", "")
 	for _, want := range []string{"\n    dial_timeout: 10\n", "\n    response_header_timeout: 30\n"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
@@ -917,13 +917,58 @@ func TestLoadConfig_SlowMode(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_BackupCheckpointIntervalSec(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want int64
+		err  string
+	}{
+		{"default", "", 60, ""},
+		{"explicit", "backup_checkpoint_interval_sec: 5\n", 5, ""},
+		{"negative", "backup_checkpoint_interval_sec: -1\n", 0, "backup_checkpoint_interval_sec"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "cfg.yaml")
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			if err := os.WriteFile(path, content, 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("expected %q error, got %v", tc.err, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.BackupCheckpointIntervalSec != tc.want {
+				t.Errorf("BackupCheckpointIntervalSec = %d, want %d", cfg.BackupCheckpointIntervalSec, tc.want)
+			}
+		})
+	}
+}
+
+func TestPrintConfigNamesTheBackupCheckpointSettings(t *testing.T) {
+	var buf bytes.Buffer
+	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "/prev", "", "", "run.log")
+	for _, want := range []string{"\n    resume_backup: /prev\n", "\n    backup_checkpoint_interval_sec: 0\n"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
+		}
+	}
+}
+
 // TestPrintConfigNamesTheSlowModeSettings — the snapshot shows the two
 // slow-mode settings as they are in effect, so run.log says after a run both
 // when a worker went slow (failure_threshold) and how slow it went
 // (slow_mode_interval_sec).
 func TestPrintConfigNamesTheSlowModeSettings(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{FailureThreshold: 3, SlowModeIntervalSec: 60}, "bkt", "", "", "", "", "", "")
+	printConfig(&buf, "cfg.yaml", &Config{FailureThreshold: 3, SlowModeIntervalSec: 60}, "bkt", "", "", "", "", "", "", "")
 	for _, want := range []string{"\n    failure_threshold: 3\n", "\n    slow_mode_interval_sec: 60\n"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
