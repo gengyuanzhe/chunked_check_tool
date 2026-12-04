@@ -32,8 +32,16 @@ type runFiles struct {
 
 var backupRunFiles = runFiles{"backup", backupListName, backupCheckpointName}
 
+// checkListName and checkCheckpointName are the check-file mode's
+// counterparts of the two files above: the list a -check-file run works
+// through, and its checkpoint.
+const (
+	checkListName       = "check_list.txt"
+	checkCheckpointName = "check_checkpoint.txt"
+)
+
 // checkRunFiles belongs to the -check-file mode (see runCheckFile).
-var checkRunFiles = runFiles{"check", "check_list.txt", "check_checkpoint.txt"}
+var checkRunFiles = runFiles{"check", checkListName, checkCheckpointName}
 
 // putRunList makes <dir>/<files.list> hold what write writes, whole or not
 // at all. The new list is written under a temporary name and synced before
