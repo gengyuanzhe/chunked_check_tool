@@ -617,7 +617,7 @@ func TestSnapshotAlwaysHoldsEveryUnfinishedDirectory(t *testing.T) {
 	}
 	l.inflight.Add(n)
 	fake := &slowEmptyPageS3{scriptedS3: &scriptedS3{}, pause: 300 * time.Microsecond, answered: map[string]struct{}{}}
-	path := filepath.Join(t.TempDir(), "check_checkpoint.txt")
+	path := filepath.Join(t.TempDir(), "list_checkpoint.txt")
 
 	// writeJournalSnapshot logs one line per snapshot; keep them out of the
 	// test output.
@@ -786,7 +786,7 @@ func (c *perPrefixCountingS3) ListPage(ctx context.Context, prefix, marker strin
 
 // TestJournalNotCreatedForFileInput — the journal records the progress of
 // an S3 listing; the file-input modes read no listing, so they must not
-// create check_checkpoint.txt.
+// create list_checkpoint.txt.
 func TestJournalNotCreatedForFileInput(t *testing.T) {
 	// -check-file: file input, no journal.
 	f := newFakeBackupS3Server(t)
@@ -810,8 +810,8 @@ func TestJournalNotCreatedForFileInput(t *testing.T) {
 	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(cfg.OutputDir, "check_checkpoint.txt")); !os.IsNotExist(err) {
-		t.Errorf("check-file mode created check_checkpoint.txt (err=%v), want none", err)
+	if _, err := os.Stat(filepath.Join(cfg.OutputDir, "list_checkpoint.txt")); !os.IsNotExist(err) {
+		t.Errorf("check-file mode created list_checkpoint.txt (err=%v), want none", err)
 	}
 }
 
@@ -859,7 +859,7 @@ func TestSnapshotEmitsCursorWithPipeOrNewlineMarker(t *testing.T) {
 func TestRunJournalZeroIntervalUsesDefault(t *testing.T) {
 	dir := t.TempDir()
 	// Use a real fake server so preflight passes; the listing itself produces
-	// no objects so check_checkpoint.txt is written empty.
+	// no objects so list_checkpoint.txt is written empty.
 	f := newFakeBackupS3Server(t)
 	host := strings.TrimPrefix(f.srv.URL, "http://")
 	cfg := &Config{
@@ -874,8 +874,8 @@ func TestRunJournalZeroIntervalUsesDefault(t *testing.T) {
 	if err := run(cfg, "srcbucket", "", "", "", "", "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "check_checkpoint.txt")); err != nil {
-		t.Errorf("check_checkpoint.txt missing after the run: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "list_checkpoint.txt")); err != nil {
+		t.Errorf("list_checkpoint.txt missing after the run: %v", err)
 	}
 }
 

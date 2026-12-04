@@ -31,7 +31,7 @@ func TestCommandLineNamesTheRetryAndResumeFlags(t *testing.T) {
 
 	for _, tc := range []struct{ flag, file, setting string }{
 		{"-list-file", "list_failed.txt", "list_file"},
-		{"-resume-list", "check_checkpoint.txt", "resume_list"},
+		{"-resume-list", "list_checkpoint.txt", "resume_list"},
 	} {
 		file := filepath.Join(work, tc.file)
 		r := startKillRound(t, work, tc.flag, "-c", cfgPath, "-bkt", "bkt", tc.flag, file)
@@ -48,7 +48,7 @@ func TestCommandLineNamesTheRetryAndResumeFlags(t *testing.T) {
 	}
 
 	old := startKillRound(t, work, "resume-journal", "-c", cfgPath, "-bkt", "bkt",
-		"-resume-journal", filepath.Join(work, "check_checkpoint.txt"))
+		"-resume-journal", filepath.Join(work, "list_checkpoint.txt"))
 	waitExit(t, old)
 	if code := old.state.ExitCode(); code != 2 {
 		t.Errorf("-resume-journal: exit code %d, want 2 (an unknown flag). Output:\n%s", code, old.output())

@@ -442,7 +442,7 @@ func lastSnapshot(t *testing.T, runLog string) (queued, inFlight, bytes int) {
 	return queued, inFlight, bytes
 }
 
-// readJournalRows reads check_checkpoint.txt as the last snapshot left it and checks
+// readJournalRows reads list_checkpoint.txt as the last snapshot left it and checks
 // that it is one whole snapshot.
 func readJournalRows(t *testing.T, path string) []journalEvent {
 	t.Helper()
@@ -637,13 +637,13 @@ func checkKilledRound(t *testing.T, b *killBucket, r *killRound, reqs []killRequ
 	// What is on disk is what the last snapshot line says was written.
 	queued, inFlight, bytes := lastSnapshot(t, runLog)
 	if n := len(snap.dirRows); n != queued+inFlight {
-		t.Errorf("check_checkpoint.txt holds %d directory rows; the last snapshot line says queued=%d in_flight=%d", n, queued, inFlight)
+		t.Errorf("list_checkpoint.txt holds %d directory rows; the last snapshot line says queued=%d in_flight=%d", n, queued, inFlight)
 	}
 	if size := fileSize(t, journalPath); size != bytes {
-		t.Errorf("check_checkpoint.txt is %d bytes; the last snapshot line says %d", size, bytes)
+		t.Errorf("list_checkpoint.txt is %d bytes; the last snapshot line says %d", size, bytes)
 	}
 	if _, err := os.Stat(journalPath + ".tmp"); !os.IsNotExist(err) {
-		t.Errorf("check_checkpoint.txt.tmp is there after the kill (err=%v); the kill does not land in a snapshot", err)
+		t.Errorf("list_checkpoint.txt.tmp is there after the kill (err=%v); the kill does not land in a snapshot", err)
 	}
 
 	rootPages, dirs := checkRequests(t, b, reqs)
@@ -727,10 +727,10 @@ func checkFinalRound(t *testing.T, b *killBucket, r *killRound, reqs []killReque
 		t.Errorf("%s ended with %s; want exit code 0. Its output:\n%s", r.name, r.exitDescription(), r.output())
 	}
 	if size := fileSize(t, journalPath); size != 0 {
-		t.Errorf("check_checkpoint.txt is %d bytes after a finished scan; want 0", size)
+		t.Errorf("list_checkpoint.txt is %d bytes after a finished scan; want 0", size)
 	}
 	if _, err := os.Stat(journalPath + ".tmp"); !os.IsNotExist(err) {
-		t.Errorf("check_checkpoint.txt.tmp is there after a finished scan (err=%v)", err)
+		t.Errorf("list_checkpoint.txt.tmp is there after a finished scan (err=%v)", err)
 	}
 	out := r.output()
 	if !strings.Contains(out, "=== summary ===") {
@@ -853,7 +853,7 @@ func TestJournalScanSurvivesKillAndResumesToEnd(t *testing.T) {
 
 	work := t.TempDir()
 	outDir := filepath.Join(work, "out")
-	journalPath, runLog := filepath.Join(outDir, "check_checkpoint.txt"), filepath.Join(outDir, "run.log")
+	journalPath, runLog := filepath.Join(outDir, "list_checkpoint.txt"), filepath.Join(outDir, "run.log")
 
 	const maxKeys = 7
 	b := newKillBucket(500, maxKeys)

@@ -8,10 +8,10 @@ import (
 	"testing"
 )
 
-// writeJournal writes content verbatim to a check_checkpoint.txt in a temp dir.
+// writeJournal writes content verbatim to a list_checkpoint.txt in a temp dir.
 func writeJournal(t *testing.T, content string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "check_checkpoint.txt")
+	path := filepath.Join(t.TempDir(), "list_checkpoint.txt")
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestJournalResumeRoundTrip(t *testing.T) {
 	tr.RegisterPage("root/", "", 1, "tok2")     // page 0
 	tr.Terminal("root/", 0)                     // page 0 complete
 	tr.RegisterPage("root/", "tok2", 2, "tok3") // page 1: listed, objects not checked
-	path := filepath.Join(t.TempDir(), "check_checkpoint.txt")
+	path := filepath.Join(t.TempDir(), "list_checkpoint.txt")
 	if err := writeJournalSnapshot(path, q, tr, noopFlusher{}); err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +201,7 @@ func TestJournalResumeSecondKillStillSkips(t *testing.T) {
 		return l, tr
 	}
 	l, tr := resumeAndKill(t, journal)
-	path := filepath.Join(t.TempDir(), "check_checkpoint.txt")
+	path := filepath.Join(t.TempDir(), "list_checkpoint.txt")
 	if err := writeJournalSnapshot(path, l.queue, tr, noopFlusher{}); err != nil {
 		t.Fatal(err)
 	}

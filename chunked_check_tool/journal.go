@@ -18,7 +18,7 @@ import (
 // journal.go — kill -9 resumable scan progress of an S3 listing: the progress
 // table, the file format and the snapshot loop.
 //
-// check_checkpoint.txt is a full snapshot of what is not finished yet: every
+// list_checkpoint.txt is a full snapshot of what is not finished yet: every
 // directory still in the queue, and every directory a worker has taken but
 // not finished, with the pages it listed that the cursor has not passed
 // yet: their objects are not all checked, or a page before them is not.
@@ -35,6 +35,11 @@ import (
 // docs/superpowers/specs/2026-11-28-overwrite-journal-snapshot-design.md
 // (§2 lists what counts as failure, §5.6 the three orderings that prevent
 // it).
+
+// listCheckpointName is the file a scan keeps in its result directory: the
+// snapshot of what is not finished yet. A -resume-list run reads it from the
+// result directory of the scan it goes on from.
+const listCheckpointName = "list_checkpoint.txt"
 
 type journalEventKind int
 
@@ -401,7 +406,7 @@ func (t *JournalTracker) trackedPrefixes() int {
 // production, a stand-in in tests of the journal file alone.
 type resultFlusher interface{ FlushAndSync() error }
 
-// journalFileSync fsyncs the temp file that is about to become check_checkpoint.txt.
+// journalFileSync fsyncs the temp file that is about to become list_checkpoint.txt.
 // journalDirSync fsyncs the directory after the rename, so that the new
 // file is what the name points to after a power loss too. Both are vars so
 // tests can observe the calls and fail them (the outputFlushInterval
