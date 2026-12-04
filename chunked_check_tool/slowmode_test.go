@@ -1045,7 +1045,7 @@ func TestRunScanReportsTheIsolatedNode(t *testing.T) {
 	cfg.FailureThreshold = 3
 	cfg.SlowModeIntervalSec = 0.2
 	cfg.ProgressIntervalSec = 0.01
-	if err := run(cfg, "srcbucket", "", "", "", resume, "", gate); err != nil {
+	if err := run(cfg, "srcbucket", "", resume, "", "", "", gate); err != nil {
 		t.Fatalf("run: %v\n%s", err, gate.String())
 	}
 	assertProgressEnded(t, gate)
@@ -1122,7 +1122,7 @@ func TestRunCheckFileEndsWhileItsWorkerIsInSlowMode(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runErr = run(cfg, "srcbucket", "", checkPath, "", "", "", &buf)
+		runErr = run(cfg, "srcbucket", "", "", checkPath, "", "", &buf)
 	}()
 	waitClosed(t, done, "the run to end")
 	if runErr != nil {

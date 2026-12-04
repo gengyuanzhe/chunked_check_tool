@@ -557,8 +557,8 @@ func TestLoadConfig_LatencyWindowSec(t *testing.T) {
 }
 
 // TestLoadConfig_ListCheckpointIntervalSec — absent falls back to 3600s
-// (1 hour: a kill -9 loses at most one interval of scan progress); a positive
-// explicit value is kept; negative is rejected.
+// (1 hour: a kill -9 loses at most one interval of scan progress); a
+// positive explicit value is kept; negative is rejected.
 func TestLoadConfig_ListCheckpointIntervalSec(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -965,7 +965,7 @@ func TestLoadConfig_BackupCheckpointIntervalSec(t *testing.T) {
 
 func TestPrintConfigNamesTheBackupCheckpointSettings(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "/prev", "", "", "run.log")
+	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "", "", "/prev", "run.log")
 	for _, want := range []string{"\n    resume_backup: /prev\n", "\n    backup_checkpoint_interval_sec: 0\n"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
@@ -979,7 +979,7 @@ func TestPrintConfigNamesTheBackupCheckpointSettings(t *testing.T) {
 // a round was seeded from.
 func TestPrintConfigNamesTheListFlags(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "", "/prev/list_failed.txt", "/prev/out_20261203_210000", "run.log")
+	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "/prev/list_failed.txt", "", "", "/prev/out_20261203_210000", "", "", "run.log")
 	for _, want := range []string{"\n    list_file: /prev/list_failed.txt\n", "\n    resume_list: /prev/out_20261203_210000\n"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())

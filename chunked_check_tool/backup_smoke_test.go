@@ -88,7 +88,7 @@ func TestBackupRelayRealS3(t *testing.T) {
 	cfg := env.config()
 	cfg.OutputDir, cfg.BackupOutputDir, cfg.BackupBucket = dir, dir, dstBkt
 	var buf bytes.Buffer
-	if err := run(cfg, srcBkt, "", "", backupPath, "", "", &buf); err != nil {
+	if err := run(cfg, srcBkt, "", "", "", backupPath, "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 

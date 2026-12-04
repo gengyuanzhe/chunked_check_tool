@@ -216,16 +216,6 @@ func parseBackupJob(line, bucket string, lineNum int) (backupJob, error) {
 	return backupJob{task: task, row: int64(lineNum)}, err
 }
 
-// backupCheckpointInterval is how often a backup run writes its checkpoint.
-// A Config built without LoadConfig leaves the field at 0; that takes the
-// default, as 0 in a config file does.
-func backupCheckpointInterval(cfg *Config) time.Duration {
-	if cfg.BackupCheckpointIntervalSec > 0 {
-		return time.Duration(cfg.BackupCheckpointIntervalSec) * time.Second
-	}
-	return defaultBackupCheckpointIntervalSec * time.Second
-}
-
 // checkCheckpointInterval is how often a -check-file run writes its
 // checkpoint. A Config built without LoadConfig leaves the field at 0; that
 // takes the default, as 0 in a config file does.
@@ -234,4 +224,14 @@ func checkCheckpointInterval(cfg *Config) time.Duration {
 		return time.Duration(cfg.CheckCheckpointIntervalSec) * time.Second
 	}
 	return defaultCheckCheckpointIntervalSec * time.Second
+}
+
+// backupCheckpointInterval is how often a backup run writes its checkpoint.
+// A Config built without LoadConfig leaves the field at 0; that takes the
+// default, as 0 in a config file does.
+func backupCheckpointInterval(cfg *Config) time.Duration {
+	if cfg.BackupCheckpointIntervalSec > 0 {
+		return time.Duration(cfg.BackupCheckpointIntervalSec) * time.Second
+	}
+	return defaultBackupCheckpointIntervalSec * time.Second
 }

@@ -459,7 +459,7 @@ func TestRowsFeedBackRealS3(t *testing.T) {
 	cfg = env.config()
 	cfg.OutputDir, cfg.IsCheck = checkDir, true
 	buf.Reset()
-	if err := run(cfg, srcBkt, "", writeList(input...), "", "", "", &buf); err != nil {
+	if err := run(cfg, srcBkt, "", "", writeList(input...), "", "", &buf); err != nil {
 		t.Fatalf("-check-file: %v\n%s", err, buf.String())
 	}
 	if out := buf.String(); !strings.Contains(out, "ok_obj: 1 corrupt_obj: 2 ok_mp: 1 corrupt_mp: 1 check_failed: 0 mp_check_failed: 0 parse_failed: 0") {
@@ -484,7 +484,7 @@ func TestRowsFeedBackRealS3(t *testing.T) {
 	cfg = env.config()
 	cfg.OutputDir, cfg.BackupOutputDir, cfg.BackupBucket = backupDir, backupDir, dstBkt
 	buf.Reset()
-	if err := run(cfg, srcBkt, "", "", list, "", "", &buf); err != nil {
+	if err := run(cfg, srcBkt, "", "", "", list, "", &buf); err != nil {
 		t.Fatalf("-backup-file: %v\n%s", err, buf.String())
 	}
 	if out := buf.String(); !strings.Contains(out, "backup_ok: 3 backup_failed: 0 backup_mismatch: 1 parse_failed: 0") {

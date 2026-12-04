@@ -86,7 +86,7 @@ func TestRunCheckFileDispatch(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	err = run(cfg, "srcbucket", "", checkPath, "", "", "", &buf)
+	err = run(cfg, "srcbucket", "", "", checkPath, "", "", &buf)
 	if err != nil {
 		t.Fatalf("run returned err: %v (want nil)", err)
 	}
@@ -161,7 +161,7 @@ func TestRunCheckFileOffsetsBeyondSize(t *testing.T) {
 				t.Fatal(err)
 			}
 			var buf bytes.Buffer
-			if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
+			if err := run(cfg, "srcbucket", "", "", checkPath, "", "", &buf); err != nil {
 				t.Fatalf("run: %v\n%s", err, buf.String())
 			}
 			if out := buf.String(); !strings.Contains(out, "ok_obj: 0 corrupt_obj: 0 ok_mp: 0 corrupt_mp: "+tc.corrupt+" check_failed: 0 mp_check_failed: 0 parse_failed: 0") {
@@ -232,7 +232,7 @@ func TestRunCheckFileEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
+	if err := run(cfg, "srcbucket", "", "", checkPath, "", "", &buf); err != nil {
 		t.Fatalf("run returned err: %v", err)
 	}
 
@@ -289,7 +289,7 @@ func TestRunCheckFileUnreadableInputFailsTheRun(t *testing.T) {
 	cfg := &Config{Endpoints: []string{host}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir, IsCheck: true,
 		CheckConcurrency: 1, ListConcurrency: 1}
 	var buf bytes.Buffer
-	err := run(cfg, "srcbucket", "", filepath.Join(dir, "no-such-file.txt"), "", "", "", &buf)
+	err := run(cfg, "srcbucket", "", "", filepath.Join(dir, "no-such-file.txt"), "", "", &buf)
 	if err == nil {
 		t.Fatal("run returned nil for an input file that does not exist, want an error")
 	}
@@ -342,7 +342,7 @@ func TestRunCheckFileKeepsItsListAndCheckpoint(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(oldWriter); log.SetFlags(oldFlags) })
 
 	var buf bytes.Buffer
-	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
+	if err := run(cfg, "srcbucket", "", "", checkPath, "", "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	assertFileContent(t, dir, checkRunFiles.list, rows)
@@ -372,7 +372,7 @@ func TestRunCheckFileAMalformedRowIsHandled(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
+	if err := run(cfg, "srcbucket", "", "", checkPath, "", "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	assertFileContent(t, dir, checkRunFiles.checkpoint, "3\n")
@@ -400,7 +400,7 @@ func TestRunCheckFileInputReadErrorFailsTheRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf)
+	err := run(cfg, "srcbucket", "", "", checkPath, "", "", &buf)
 	if err == nil || !strings.Contains(err.Error(), "line 2") {
 		t.Fatalf("run error = %v, want a read error naming line 2", err)
 	}
@@ -651,7 +651,7 @@ func TestRunListFileRelistsOnlyTheFailedPages(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	if err := run(listingConfig(f, dir), "srcbucket", "", "", "", listFile, "", &buf); err != nil {
+	if err := run(listingConfig(f, dir), "srcbucket", "", listFile, "", "", "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	f.mu.Lock()
@@ -692,7 +692,7 @@ func TestRunListFileUnreadableInputFailsTheRun(t *testing.T) {
 		CheckConcurrency: 1, ListConcurrency: 1}
 	missing := filepath.Join(dir, "no-such-list_failed.txt")
 	var buf bytes.Buffer
-	err := run(cfg, "srcbucket", "", "", "", missing, "", &buf)
+	err := run(cfg, "srcbucket", "", missing, "", "", "", &buf)
 	if err == nil {
 		t.Fatal("run returned nil for a list file that does not exist, want an error")
 	}
@@ -748,7 +748,7 @@ func TestRunCheckFileProgressLine(t *testing.T) {
 	if err := os.WriteFile(checkPath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", gate); err != nil {
+	if err := run(cfg, "srcbucket", "", "", checkPath, "", "", gate); err != nil {
 		t.Fatalf("run returned err: %v", err)
 	}
 	assertProgressEnded(t, gate)

@@ -807,7 +807,7 @@ func TestJournalNotCreatedForFileInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
+	if err := run(cfg, "srcbucket", "", "", checkPath, "", "", &buf); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(cfg.OutputDir, "list_checkpoint.txt")); !os.IsNotExist(err) {
