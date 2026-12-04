@@ -231,6 +231,11 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeLis
 	if backupFile != "" {
 		return runBackup(cfg, bucket, backupFile, "", stdout)
 	}
+	// The -check-file mode has a pipeline of its own too, one that works
+	// through a list and keeps a checkpoint of it; see runCheckFile.
+	if checkFile != "" {
+		return runCheckFile(cfg, bucket, checkFile, "", stdout)
+	}
 
 	// Preflight: verify every endpoint and the bucket before starting. Catches
 	// wrong AK/SK (403), wrong endpoint (connection refused / 5xx), and
@@ -254,21 +259,14 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeLis
 		journalInterval = time.Duration(defaultListCheckpointIntervalSec) * time.Second
 	}
 
-	fileInput := FileInputNone
-	if checkFile != "" {
-		fileInput = FileInputCheckFile
-	}
-	out, err := NewOutput(cfg, bucket, fileInput)
+	out, err := NewOutput(cfg, bucket, FileInputNone)
 	if err != nil {
 		return fmt.Errorf("output: %w", err)
 	}
 	stats := NewStats()
 	stats.SetLatencyWindow(time.Duration(cfg.LatencyWindowSec) * time.Second)
 	mode := ModeListCheck
-	switch {
-	case fileInput == FileInputCheckFile:
-		mode = ModeCheckFile
-	case !cfg.IsCheck:
+	if !cfg.IsCheck {
 		mode = ModeListOnly
 	}
 	printer := NewProgressPrinter(stdout, mode)
@@ -278,12 +276,9 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeLis
 
 	// One progress line every progress_interval_sec, with the share of
 	// busy workers per pool: that needs a row per worker, a pool for each
-	// kind the run has (no listers in -check-file, no checkers in
-	// list-only mode).
+	// kind the run has (no checkers in list-only mode).
 	var listBusy, checkBusy *workerPool
-	if fileInput == FileInputNone {
-		listBusy = newWorkerPool("list", cfg.ListConcurrency)
-	}
+	listBusy = newWorkerPool("list", cfg.ListConcurrency)
 	if cfg.IsCheck {
 		checkBusy = newWorkerPool("check", cfg.CheckConcurrency)
 	}
@@ -299,15 +294,7 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeLis
 	}
 	listLogger := out.ListLogger()
 
-	objChCap := cfg.ObjChCapacity
-	if objChCap <= 0 {
-		// default: 4× check workers, floored at 2000
-		objChCap = cfg.CheckConcurrency * 4
-		if objChCap < 2000 {
-			objChCap = 2000
-		}
-	}
-	objCh := make(chan VerifyTask, objChCap)
+	objCh := make(chan VerifyTask, objChCapacity(cfg))
 	q := NewQueue()
 	lister := NewLister(q, out, stats, cfg)
 	// The listers' slow modes record into the shared node table; set before
@@ -327,18 +314,16 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeLis
 
 	// Journal: kill -9 resumability for every S3-listing run (fresh scans,
 	// -list-file recovery, -resume-list recovery alike — a -list-file
-	// run is just as long and just as killable). File inputs do not journal:
-	// they read no listing. Created before seeding (a seed goes from the
+	// run is just as long and just as killable). A -check-file run is not a
+	// scan and keeps a checkpoint of its own instead (see runCheckFile).
+	// Created before seeding (a seed goes from the
 	// queue straight into the tracker the moment a worker takes it) and
 	// before the check workers (they report terminals). The checkpoint loop
 	// and the list workers start after seeding, see below.
 	journalPath := filepath.Join(cfg.OutputDir, listCheckpointName)
-	var journal *JournalTracker
+	journal := NewJournalTracker()
 	var journalRun *JournalRunner
-	if fileInput == FileInputNone {
-		journal = NewJournalTracker()
-		lister.SetJournal(journal)
-	}
+	lister.SetJournal(journal)
 
 	// Spawn check workers first so they drain objCh while the list workers
 	// fill it.
@@ -354,38 +339,12 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeLis
 			go func(w S3API, i int, slow *slowMode) {
 				defer checkWg.Done()
 				c := NewChecker(w, out, stats, cfg)
-				if journal != nil {
-					c.SetJournal(journal)
-				}
+				c.SetJournal(journal)
 				// runWorker owns the busy marking around each task and feeds
 				// Handle's node verdict into the slow mode.
 				runWorker(objCh, c.Handle, checkBusy, i, slow)
 			}(workerS3, i, slow)
 		}
-	}
-
-	// File-input source (-check-file): bypasses S3 listing entirely. Read
-	// the file line-by-line, push tasks to objCh. No list workers, no
-	// queue, no Lister. is_check must be true (validated in main).
-	if fileInput != FileInputNone {
-		src := newFileSource[VerifyTask](checkFile, bucket, out, stats, parseCheckFileLine)
-		// srcErr is the input read error, if any. The lines that were read
-		// are still processed and the summary is still printed; the error is
-		// returned after that, so the process exits non-zero instead of
-		// looking like a completed run.
-		var srcErr error
-		go func() {
-			srcErr = src.Run(objCh)
-			close(objCh)
-		}()
-		checkWg.Wait()
-		progress.Stop()
-		if err := out.Close(); err != nil {
-			log.Printf("output close: %v", err)
-		}
-		stats.SetTotalDuration(time.Since(start))
-		stats.PrintSummary(stdout, mode)
-		return srcErr
 	}
 
 	// List workers. They block on the queue until seeds arrive, and are
@@ -591,14 +550,7 @@ func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.W
 		return err
 	}
 
-	objChCap := cfg.ObjChCapacity
-	if objChCap <= 0 {
-		objChCap = cfg.CheckConcurrency * 4
-		if objChCap < 2000 {
-			objChCap = 2000
-		}
-	}
-	ch := make(chan backupJob, objChCap)
+	ch := make(chan backupJob, objChCapacity(cfg))
 	backupBusy := newWorkerPool("backup", cfg.CheckConcurrency)
 	printer.SetQueueSnapshotProvider(func() QueueSnapshot { return QueueSnapshot{ObjCh: len(ch)} })
 	progress := StartProgress(secondsFromConfig(cfg.ProgressIntervalSec, defaultProgressIntervalSec), stats, printer, backupBusy)
@@ -654,6 +606,113 @@ func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.W
 	}
 	stats.SetTotalDuration(time.Since(start))
 	stats.PrintSummary(stdout, ModeBackup)
+	return srcErr
+}
+
+// objChCapacity is the capacity of the channel the tasks of a run wait in:
+// the configured one, or 4 per check worker, floored at 2000.
+func objChCapacity(cfg *Config) int {
+	if cfg.ObjChCapacity > 0 {
+		return cfg.ObjChCapacity
+	}
+	n := cfg.CheckConcurrency * 4
+	if n < 2000 {
+		return 2000
+	}
+	return n
+}
+
+// runCheckFile drives the -check-file mode: check_concurrency workers
+// consume checkJobs (a HEAD, the ETag comparison, then the probes; see
+// Checker). The run works through a list and keeps a checkpoint of it, the
+// way a backup run does (see runBackup).
+//
+// The run's list is <OutputDir>/check_list.txt: a copy of the input. With
+// the checkpoint the result directory then holds everything a later run
+// needs to go on from where this one was killed.
+func runCheckFile(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.Writer) error {
+	if err := preflightCheck(cfg, bucket); err != nil {
+		return err
+	}
+	// The per-node slow-worker table, shared by the check workers' slow modes
+	// and read by the progress line (nodes_ok=<not isolated>/<total>). Built
+	// from the same cfg.Endpoints the worker indexes are reduced against.
+	nodes := newNodeStatus(cfg.Endpoints)
+	out, err := NewOutput(cfg, bucket, FileInputCheckFile)
+	if err != nil {
+		return fmt.Errorf("output: %w", err)
+	}
+	stats := NewStats()
+	stats.SetLatencyWindow(time.Duration(cfg.LatencyWindowSec) * time.Second)
+	printer := NewProgressPrinter(stdout, ModeCheckFile)
+	printer.SetInflightAfter(inflightThreshold(cfg))
+	printer.SetNodeStatusProvider(nodes.Counts)
+	start := time.Now()
+
+	// The run's list. A failure here ends the run before any object is
+	// touched.
+	listPath := filepath.Join(cfg.OutputDir, checkRunFiles.list)
+	if err := copyRunList(checkFile, cfg.OutputDir, checkRunFiles); err != nil {
+		out.Close()
+		return fmt.Errorf("copy the check list to %s: %w", listPath, err)
+	}
+
+	ch := make(chan checkJob, objChCapacity(cfg))
+	checkBusy := newWorkerPool("check", cfg.CheckConcurrency)
+	printer.SetQueueSnapshotProvider(func() QueueSnapshot { return QueueSnapshot{ObjCh: len(ch)} })
+	progress := StartProgress(secondsFromConfig(cfg.ProgressIntervalSec, defaultProgressIntervalSec), stats, printer, checkBusy)
+
+	// rows tells the checkpoint how far the list is handled (see rowTracker).
+	rows := newRowTracker()
+	var wg sync.WaitGroup
+	for i := 0; i < cfg.CheckConcurrency; i++ {
+		wg.Add(1)
+		workerS3 := newWorker(cfg, i, bucket, stats, checkBusy.slot(i), nil, out.ListLogger())
+		// The slow mode is built here, in the starting loop, not inside the
+		// goroutine: one per worker, named check-i and bound to the same
+		// node its client is (i round-robin).
+		slow := newSlowMode(cfg, nodes, i, fmt.Sprintf("check-%d", i))
+		go func(w S3API, i int, slow *slowMode) {
+			defer wg.Done()
+			c := NewChecker(w, out, stats, cfg)
+			// runWorker owns the busy marking around each task and feeds
+			// Handle's node verdict into the slow mode. The row is reported
+			// to the checkpoint once Handle has returned: by then the row's
+			// result is handed to the output, so the checkpoint may pass it.
+			runWorker(ch, func(job checkJob) (nodeVerdict, error) {
+				verdict, err := c.Handle(job.task)
+				rows.handled(job.row)
+				return verdict, err
+			}, checkBusy, i, slow)
+		}(workerS3, i, slow)
+	}
+	checkpoints := newCheckpoints(filepath.Join(cfg.OutputDir, checkRunFiles.checkpoint), checkCheckpointInterval(cfg), rows, out, checkRunFiles.who)
+	checkpoints.Start()
+
+	src := newFileSource[checkJob](listPath, bucket, out, stats, parseCheckJob)
+	// A malformed row is over as soon as its line is handed to parse_failed.
+	src.onMalformed = rows.handled
+	// srcErr is the input read error, if any: the lines that were read are
+	// checked and the summary printed, then the error is returned and the
+	// process exits non-zero.
+	var srcErr error
+	go func() {
+		srcErr = src.Run(ch)
+		close(ch)
+	}()
+
+	wg.Wait()
+	// The last checkpoint has the result files written first, so it needs
+	// the output's writers still running: it comes before the output is
+	// closed.
+	checkpoints.Stop()
+	// No progress line after this point: the summary follows.
+	progress.Stop()
+	if err := out.Close(); err != nil {
+		log.Printf("output close: %v", err)
+	}
+	stats.SetTotalDuration(time.Since(start))
+	stats.PrintSummary(stdout, ModeCheckFile)
 	return srcErr
 }
 

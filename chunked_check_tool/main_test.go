@@ -276,7 +276,10 @@ func TestRunCheckFileEndToEnd(t *testing.T) {
 // opened must fail the run. The file source runs in a goroutine that used to
 // only log the error, so the run finished with exit code 0, an empty summary
 // and empty failure files — which under "failure files empty = converged"
-// reads as a completed retry.
+// reads as a completed retry. The run copies its input into the result
+// directory before it checks anything, so an input that cannot be opened
+// ends the run at that copy: the error names the input, nothing is checked
+// and no summary is printed.
 func TestRunCheckFileUnreadableInputFailsTheRun(t *testing.T) {
 	dir := t.TempDir()
 	// Use a real fake server so preflight passes; the run must still fail
@@ -293,9 +296,88 @@ func TestRunCheckFileUnreadableInputFailsTheRun(t *testing.T) {
 	if !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("run error = %v, want one that wraps fs.ErrNotExist", err)
 	}
-	// The summary is still printed before the error is returned.
-	if !strings.Contains(buf.String(), "read: 0") {
-		t.Errorf("summary missing read: 0\nfull:\n%s", buf.String())
+	if !strings.Contains(err.Error(), "no-such-file.txt") {
+		t.Errorf("run error = %v, want it to name the input file", err)
+	}
+	// No list is left behind: a directory without check_list.txt is not one a
+	// -resume-check run can go on from.
+	if _, err := os.Stat(filepath.Join(dir, checkRunFiles.list)); !os.IsNotExist(err) {
+		t.Errorf("the failed run left a %s behind (err=%v); want none", checkRunFiles.list, err)
+	}
+}
+
+// checkFileRows writes a -check-file input of clean regular objects named
+// one, two, ... into dir and adds the objects to f. It returns the input's
+// path and its content.
+func checkFileRows(t *testing.T, f *fakeBackupS3Server, dir string, names ...string) (string, string) {
+	t.Helper()
+	var rows strings.Builder
+	for _, name := range names {
+		f.objects[name] = fakeBackupObject{ETag: md5Hex([]byte("clean")), Content: []byte("clean")}
+		rows.WriteString("srcbucket\x1f" + name + "\x1f" + md5Hex([]byte("clean")) + "\n")
+	}
+	path := filepath.Join(dir, "check.txt")
+	if err := os.WriteFile(path, []byte(rows.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path, rows.String()
+}
+
+// TestRunCheckFileKeepsItsListAndCheckpoint — a -check-file run leaves in its
+// result directory what a -resume-check run needs: a copy of the list it
+// worked through, and a checkpoint naming its last row once the run has
+// handled every row. Each checkpoint written says so in the log, naming its
+// row.
+func TestRunCheckFileKeepsItsListAndCheckpoint(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	host := strings.TrimPrefix(f.srv.URL, "http://")
+	dir := t.TempDir()
+	cfg := &Config{Endpoints: []string{host}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir, IsCheck: true,
+		CheckConcurrency: 2, ListConcurrency: 1}
+	checkPath, rows := checkFileRows(t, f, dir, "one", "two", "three")
+	var logs bytes.Buffer
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(oldWriter); log.SetFlags(oldFlags) })
+
+	var buf bytes.Buffer
+	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	assertFileContent(t, dir, checkRunFiles.list, rows)
+	assertFileContent(t, dir, checkRunFiles.checkpoint, "3\n")
+	if want := "check: checkpoint " + filepath.Join(dir, checkRunFiles.checkpoint) + ": row 3\n"; !strings.Contains(logs.String(), want) {
+		t.Errorf("log has no line %q\nfull:\n%s", want, logs.String())
+	}
+	if !strings.Contains(buf.String(), "read: 3") || !strings.Contains(buf.String(), "ok_obj: 3") {
+		t.Errorf("summary does not count three rows read and three objects ok\nfull:\n%s", buf.String())
+	}
+}
+
+// TestRunCheckFileAMalformedRowIsHandled — a malformed row is over once its
+// line is in parse_failed.txt: it does not hold the checkpoint back, so the
+// checkpoint of a finished run names the list's last row whoever the rows
+// were.
+func TestRunCheckFileAMalformedRowIsHandled(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	host := strings.TrimPrefix(f.srv.URL, "http://")
+	dir := t.TempDir()
+	cfg := &Config{Endpoints: []string{host}, Scheme: "http", AK: "t", SK: "t", OutputDir: dir, IsCheck: true,
+		CheckConcurrency: 2, ListConcurrency: 1}
+	checkPath, rows := checkFileRows(t, f, dir, "one", "two")
+	// The bad row is the first of the list, the row before two good ones.
+	const bad = "wrongbucket\x1fk\x1f\n" // the bucket is not the run's
+	if err := os.WriteFile(checkPath, []byte(bad+rows), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := run(cfg, "srcbucket", "", checkPath, "", "", "", &buf); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	assertFileContent(t, dir, checkRunFiles.checkpoint, "3\n")
+	if !strings.Contains(buf.String(), "parse_failed: 1") || !strings.Contains(buf.String(), "ok_obj: 2") {
+		t.Errorf("summary does not count one malformed row and two objects ok\nfull:\n%s", buf.String())
 	}
 }
 
