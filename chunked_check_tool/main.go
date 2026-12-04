@@ -217,8 +217,8 @@ func preflightProbeEndpoint(cfg *Config, bucket, ep string) error {
 // run wires Output, Stats, Lister, and Checker workers together.
 //
 // The process installs no signal handler: a Ctrl-C or kill ends it at once,
-// and resuming is up to the periodic snapshot (list_checkpoint.txt) or the result
-// files (file-input modes) — see AGENTS §7.4 / §7.5.
+// and resuming is up to the checkpoints each mode keeps in its result
+// directory — see AGENTS §7.4 / §7.5.
 //
 // Seeding: the scan lists breadth-first with the "/" delimiter. The root
 // prefix (or the entries of -list-file / -resume-list) goes into the

@@ -162,7 +162,7 @@ check-file 有一条是它特有的：对象在两轮之间被改写的话，第
 -resume-list <目录>      # 以前指定快照文件，现在指定上一轮扫描运行的结果目录；工具读其中的 list_checkpoint.txt
 ```
 
-**`-resume-list` 改成指定目录。** 以前的写法是 `-resume-list <目录>/check_checkpoint.txt`，现在是 `-resume-list <目录>`。目录里没有 `list_checkpoint.txt`、或者它读不了、有坏行，行为和现在快照读不了时一样：什么都不扫，打印汇总，退出码 1，run.log 里有一行说明。报错里有文件的完整路径，所以目录传错了一眼能看出来。改名之前被杀的扫描留下的快照叫 `journal.txt` 或 `check_checkpoint.txt`，要续跑它，先把文件改名成 `list_checkpoint.txt`。
+**`-resume-list` 改成指定目录。** 以前的写法是 `-resume-list <目录>/check_checkpoint.txt`，现在是 `-resume-list <目录>`。目录里没有 `list_checkpoint.txt`、或者它读不了、有坏行，行为和现在快照读不了时一样：什么都不扫，打印汇总，退出码 1，run.log 里有一行说明。报错里有文件的完整路径，所以目录传错了一眼能看出来。
 
 `-resume-check` 的规则和 `-check-file` 相同：需要 `is_check=true`，和其他五个文件参数互斥。互斥的那六个是 `-check-file`、`-backup-file`、`-resume-check`、`-resume-backup`、`-list-file`、`-resume-list`。
 
@@ -187,8 +187,6 @@ check-file 有一条是它特有的：对象在两轮之间被改写的话，第
 | `check_checkpoint.txt` | `list_checkpoint.txt` |
 | `check_checkpoint.txt.tmp` | `list_checkpoint.txt.tmp` |
 
-旧名字的快照文件格式没有变。但 `-resume-list` 现在只认目录里的 `list_checkpoint.txt`，旧文件要先用这个名字才能续跑。
-
 **run.log 配置快照里新增一行**：`resume_check: <目录>`，和 `resume_backup:`、`resume_list:` 并列。
 
 ## 9. 代码怎么组织（实现者的决定）
@@ -199,7 +197,7 @@ check-file 有一条是它特有的：对象在两轮之间被改写的话，第
 - **行号跟着任务走。** 现在检查 worker 从通道里拿到的是任务，不知道它来自第几行。check-file 改成传「任务加行号」，worker 在处理函数返回之后报告行号；扫描那条路不变。
 - **备份的代码整理成两种模式共用。** 行号记录器、写 checkpoint 的循环、换清单的三个函数、读 checkpoint，原来名字里带 backup 的，改成通用的名字，多带几个参数：清单叫什么、checkpoint 叫什么、日志用哪个前缀（`check:` 或 `backup:`）。两个源文件的名字（`backup_checkpoint.go`、`backup_list.go`）不改。
 - **check-file 的清单不归档。** 备份归档清单是因为它是「备份了哪些对象」的记录；check-file 的结果文件本身就是记录。
-- **README 里求差集的做法保留，降为备用。** 它对没有 checkpoint 的运行仍然是正确的做法（这次改动之前被杀的那些）。README 和 `AGENTS.md` 里说明：有 checkpoint 的运行用 `-resume-check`。
+- **README 里「按 key 求差集」的做法删除。** 它只用于这次改动之前被杀的 `-check-file` 运行。用户 2026-12-04 定：工具不考虑历史兼容，文档也不写旧运行、旧文件该怎么处理。
 - **用法提示里加 `-resume-check` 一行**，和 `-resume-backup` 那一行并列。
 - **checkpoint 的行号是本轮清单的行号。** 续跑那一轮的清单是上一轮剩下的行，行号从 1 重新数。和备份一样。
 
@@ -230,4 +228,4 @@ B（checkpoint 和续跑）：
 
 ## 11. 文档
 
-`AGENTS.md`（新的不变量、模块表、配置表、文件表、§7.4 和一节新的操作步骤）、`README.md`（参数表、配置表、新的一节「check-file 被中断后的续跑」）、`config.yaml`（新的配置项和它的注释）。
+`AGENTS.md`（新的不变量、模块表、配置表、文件表、一节新的操作步骤）、`README.md`（参数表、配置表、新的一节「check-file 被中断后的续跑」）、`config.yaml`（新的配置项和它的注释）。

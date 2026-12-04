@@ -249,44 +249,6 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 - **被杀那一轮的目录里没有 `check_list.txt`**、只有 `check_list.txt.tmp`：那一轮在复制完清单之前就被杀了。用原始清单重新运行 `-check-file`。
 - **`check_checkpoint.txt` 的内容不是行号**（例如整机断电之后它成了空文件）：报错退出。删掉这个文件再续跑，会从清单的第 1 行重做，不会漏。
 
-#### 没有 checkpoint 的旧运行：按 key 求差集
-
-2026-12-04 之前被杀的 `-check-file` 运行没有 checkpoint，也不记录输入读到哪一行。对它们，用"原输入减去已有定论的对象"得到重跑输入：
-
-- **按 key 过滤**：只比每行的第 2 个字段（同一个桶内，key 唯一确定对象）。
-- **只有有定论的结果算完成**，其余的行留在重跑输入里：算完成的是 `_unknown/` 下的 `ok_objects.txt`、`ok_mp.txt`、`corrupted_objects.txt`、`corrupted_mp.txt`；不算完成的是 `mp.txt`、`check_failed.txt`、`mp_check_failed.txt`、`parse_failed.txt`。
-D=<被杀那一轮的输出目录>              # output_dir（默认带 <时间戳> 后缀）
-IN=<那一轮的原始输入文件>
-OUT=retry.txt                         # 生成的重跑输入
-W=$(mktemp -d)                        # 中间文件目录
-export LC_ALL=C                      # sort 和 join 必须用同一套字典序
-US=$(printf '\037')                  # 字段分隔符 \x1f
-
-# 结果文件末行没有换行符 = 被 kill 时写了一半，去掉这一行；文件不存在则不输出
-drop_torn() { { if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then sed '$d' "$1"; else cat "$1"; fi; } 2>/dev/null; }
-
-# 1) 有定论的对象，按 key 排序（mp.txt 不算：它表示"没法验证"，不是定论）
-for f in ok_objects ok_mp corrupted_objects corrupted_mp; do
-  drop_torn "$D/_unknown/$f.txt"
-done | sort -t "$US" -k2,2 > "$W/done.bykey"
-# 2) 原输入按 key 排序
-sort -t "$US" -k2,2 "$IN" > "$W/input.bykey"
-# 3) 关联，只留没有定论的行。关联字段 key 会被放到行首，所以把前两个字段换回来
-join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
-  | awk -F "$US" -v OFS="$US" '{ k = $1; $1 = $2; $2 = k; print }' > "$OUT"
-
-# 续跑（落新的时间戳目录）：
-# ./chunked_check_tool -c config.yaml -bkt <bucket> -check-file retry.txt
-```
-
-几点说明：
-
-- **为什么按 key 而不按整行**：`-check-file` 的结果行是按字段重新拼的。对象在两轮之间被改写成普通对象后，结果行没有分段边界，按整行比永远对不上。
-- **`mp.txt` 为什么不算完成**：它表示"这一行处理不了"，不是定论。同一个 key 可能在输入里有两行（一行写普通对象、一行写多段对象）；算完成会跳过另一行，对象就得不到处理。
-- `LC_ALL=C` 必须设。被杀那一轮的结果文件末行可能只写了一半，`drop_torn` 会去掉它，这个对象因此留在重跑输入里。
-- 速度：全程只用外部排序和顺序关联，内存不随输入增长。macOS 上实测 500 万行（180 MB）约 4 秒，是整行比的 1.7 倍。
-- 详细原因和验证记录见 `AGENTS.md` §7.4。
-
 ## 输出
 
 全部以 append 模式打开。目录结构（`output_dir_timestamp=true`（默认）时目录名为 `<output_dir>_<YYYYMMDD_HHMMSS>`，如 `./out` → `./out_20260908_175201`；`false` 时即 `output_dir` 本身）：

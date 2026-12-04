@@ -135,7 +135,7 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
 
 17. **文件检查模式（-check-file）的 HeadFirst：HEAD 之后先比 ETag**：输入行带 ETag 但不带 Size，而且行里的 ETag 是写这一行时对象的（`parseCheckFileLine` 把它放进 `VerifyTask.LineETag`）；`parseCheckFileLine` 返回 `HeadFirst=true`，`Checker.Handle` 检测 `HeadFirst` 先 `HeadObject(c.ctx)` 填充 ETag/Size，**拿到的 ETag 先和行里的比**（2026-11-30 用户要求；行描述的是写它时的对象，此后对象可能被改写）。**一样**：对象还是行写的那个，行里的 offsets 就是它的分段边界，逐段探测——前提是它们放得进 HEAD 给的对象大小（每个 offset 都小于大小，一段至少 1 字节）。放不进（2026-12-01 起核对；`mp.txt`、`list_parse_failed.txt` 的行靠人工补 offsets，会填错）：不探测，和下面「不一样、现在是多段对象」一样记 `mp.txt` 不认干净，run.log 记一行（`check-file: the row's offsets do not fit the object …`，带 key、大小和行里的 offsets）；此前会按放得进的 offsets 探测，第一段干净就把损坏的对象写进 `ok_mp.txt`（`TestRunCheckFileOffsetsBeyondSize` 钉住）。大小为 0 的对象不核对。**这个核对只抓得住「超出大小」**：offsets 填错了位置但在大小以内，工具分不出来，照它们探测。**不一样**：对象被改写过，按它现在的样子处理，行里的 offsets 不再用——现在是普通对象 → 按 head+tail 探测（结果路由到普通对象文件）；现在是多段对象 → 没有属于它的 offsets，`verify()` 路由 `mp.txt` 不认干净（无边界无法逐段验证），任何 `multipart_check_mode` 下都如此——`verify()` 按 `Output` 是否开了 `list_parse_failed.txt` 分流，该文件只在主扫描的 offset 模式开启。被改写的对象都在 run.log 记一行（`check-file: rewritten since its row was written …`，带 key 和两个 ETag）。行里的类型和 HEAD 对不上时 ETag 必然也不一样，所以原来按类型分流的「漂移」规则被这一条包含。**HEAD 失败按行声明的类型分流**（HEAD 失败时行是唯一信息源）：普通行 → `check_failed`，多段行 → `mp_check_failed`（保留 offsets）。**若不 HEAD**：`buildProbesStatic` 的 `if task.Size > 0` 门会跳掉 tail 探测，段尾 trailer marker 静默漏判（历史 bug）。list-check 模式不设 `HeadFirst`：S3 LIST 已带 ETag/Size，无需再 HEAD。-check-file 是 mixed 格式（`parseCheckFileLine` 委托 `parseMixedLine`，与 -backup-file 同一解析器）。**成功与失败都记录**：`ok_objects.txt` / `ok_mp.txt` 恒写，不受 `is_success_log` / `is_multipart_success_log` 控制（两个开关只管主扫描）——每一行输入都要留下结果行，与失败文件、备份模式一致。门控在 `Output`：`Checker` 无条件调用 `WriteSuccess` / `WriteMultipartOk`，由 Output 按模式和开关决定是否落盘。**输入读不出来即失败**（`-backup-file` 同）：输入文件打不开或读取中途出错不是坏行，不进 `parse_failed`；已读入的行照常处理、汇总照常打印，然后 `run` 返回该错误，进程退出码为 1。没有这一条时，一轮 `read: 0`、失败文件全空的运行会被「失败文件为空即收敛」读成已完成。
 
-18. **backup 模式不探测损坏**（`-backup-file`）：`BackupChecker.Handle` = HEAD → ETag 门（mismatch）→ 中转 → ETag 终验。**不调用 runProbes**——输入列表是检查阶段的产物（corrupted_objects/corrupted_mp 跨轮并集），是否损坏已判定，备份只保字节（不因"干净"跳过；`backup_skipped_clean` 全链路不存在，勿加回）。ETag 门（2026-11-30 用户要求，从「类型一致」加严为「HEAD 的 ETag 必须等于行里的」）：行里的 ETag 是检查时那个对象的，HEAD 给出别的 ETag 就是对象在写这一行之后被改写过，现在的不是检查判为损坏的那个，不能以它的名义备份（类型对不上只是其中一种，ETag 必然不同）。`mismatch.log` 记 `line_etag`、`head_etag` 和原因。mismatch.txt 行可直喂 `-check-file` 重查当前状态。HEAD 保留是必须的：中转需要 Size，ETag 终验需要源 ETag。`BackupChecker` 不持 ctx，中转不可中止：进程被杀时（Ctrl-C / kill 与 kill -9 相同），未完成的 multipart upload 会遗留在备份桶，见 §7.4。
+18. **backup 模式不探测损坏**（`-backup-file`）：`BackupChecker.Handle` = HEAD → ETag 门（mismatch）→ 中转 → ETag 终验。**不调用 runProbes**——输入列表是检查阶段的产物（corrupted_objects/corrupted_mp 跨轮并集），是否损坏已判定，备份只保字节（不因"干净"跳过；`backup_skipped_clean` 全链路不存在，勿加回）。ETag 门（2026-11-30 用户要求，从「类型一致」加严为「HEAD 的 ETag 必须等于行里的」）：行里的 ETag 是检查时那个对象的，HEAD 给出别的 ETag 就是对象在写这一行之后被改写过，现在的不是检查判为损坏的那个，不能以它的名义备份（类型对不上只是其中一种，ETag 必然不同）。`mismatch.log` 记 `line_etag`、`head_etag` 和原因。mismatch.txt 行可直喂 `-check-file` 重查当前状态。HEAD 保留是必须的：中转需要 Size，ETag 终验需要源 ETag。`BackupChecker` 不持 ctx，中转不可中止：进程被杀时（Ctrl-C / kill 与 kill -9 相同），未完成的 multipart upload 会遗留在备份桶，见 §7.6。
 
 19. **失败文件即断点，不拦截信号**（断点续传的总体设计；设计文档 `docs/superpowers/specs/2026-11-27-remove-signal-handling-design.md`）：
   - **架构原则**：不做 per-object done-set（十亿级对象的逐对象记账是写放大灾难；probe 幂等；LIST 天然带 marker；append-only 文件 + 每轮新时间戳目录构成检查点。例外是三个 checkpoint：`list_checkpoint.txt`，每个未完成的目录一行，见不变量 20；check-file 模式和备份模式各一个行号，见不变量 30、29）。**每个失败文件有且仅有一个补跑入口**：`list_failed.txt` → `-list-file`；`check_failed.txt`/`mp_check_failed.txt`/`mismatch.txt` → `-check-file`（循环喂回至收敛）；`list_parse_failed.txt` → 人工补 offsets（行里有 key 和服务端返回的原始 ETag，没有 offsets；不补就直接喂 `-check-file` 会进 `parse_failed.txt`）；`backup_failed.txt` → `-backup-file` 自喂；`parse_failed.txt` → 人工；`mp.txt` → 人工补 offsets（同上：不补 offsets，行读不回来）。跨轮逻辑结果 = 各 run 目录并集（`sort -u` 去重），收敛判据 = 最新一轮失败文件为空。check-file 和备份的续跑是例外：续跑不会重试 checkpoint 之前的失败行，所以被杀过几次，就有几个目录的 `check_failed.txt`、`mp_check_failed.txt` 或 `backup_failed.txt` 要各自重试（不变量 30、29）。
@@ -213,7 +213,7 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
   - **续跑的流程**（`runCheckFile`，`resumeCheck` 非空）：预检 → 检查上一轮的目录里有 `check_list.txt`，没有就报错退出（这一步在打开本轮的结果文件之前）→ `writeResumeList(prev, dir, checkRunFiles)` → run.log 记一行 `check: resume from …` → 检查。`-check-file` 和 `-resume-check` 都走 `runCheckFile`：`run()` 开头把 `-check-file` 转给它，`run()` 的签名不变；`main` 对 `-resume-check` 直接调用 `runCheckFile(cfg, bucket, "", dir, stdout)`。check-file 的清单不归档（备份归档清单是因为它是「备份了哪些对象」的记录）。
   - **会重复处理什么**：同不变量 29。续跑不替 checkpoint 之前的失败行重试，所以被杀过几次，就有几个目录的 `check_failed.txt` / `mp_check_failed.txt` 要各自重试。对象在两轮之间被改写的话，第二轮按它现在的样子查（HEAD 之后先比 ETag，不变量 17），结果和把这一行重新跑一遍相同。
   - **输入清单打不开**：`-check-file` 在复制清单那一步就结束——报错、不处理任何对象、不打印汇总、不留 `check_list.txt`，退出码 1。读到一半出错时照旧：先处理已读入的行、打印汇总，再以退出码 1 结束。
-  - **回归钉**：共用的代码由不变量 29 列的那组测试覆盖。check-file 这边：`TestRunCheckFileKeepsItsListAndCheckpoint`、`TestRunCheckFileAMalformedRowIsHandled`、`TestRunCheckFileUnreadableInputFailsTheRun`、`TestRunCheckFileResumeChecksOnlyTheRowsAfterTheCheckpoint`、`TestRunCheckFileResumeRefusesADirectoryWithoutAList`、`TestRunCheckFileResumeRefusesACheckpointThatIsNotARow`、`TestRunCheckFileResumeRefusesACheckpointPastTheList`、`TestRunCheckFileWithAnEmptyList`、`TestScanAndCheckFileShareAnOutputDirectory`、`TestLoadConfig_CheckCheckpointIntervalSec`、`TestPrintConfigNamesTheCheckCheckpointInterval`；真实进程 `TestCheckFileRunSurvivesKillAndResumesToEnd`（§7.7 末尾）；命令行 `TestCommandLineNamesTheRetryAndResumeFlags`（`command_line_test.go`：`-resume-check` 被接受、与 `-check-file` 互斥）。
+  - **回归钉**：共用的代码由不变量 29 列的那组测试覆盖。check-file 这边：`TestRunCheckFileKeepsItsListAndCheckpoint`、`TestRunCheckFileAMalformedRowIsHandled`、`TestRunCheckFileUnreadableInputFailsTheRun`、`TestRunCheckFileResumeChecksOnlyTheRowsAfterTheCheckpoint`、`TestRunCheckFileResumeRefusesADirectoryWithoutAList`、`TestRunCheckFileResumeRefusesACheckpointThatIsNotARow`、`TestRunCheckFileResumeRefusesACheckpointPastTheList`、`TestRunCheckFileWithAnEmptyList`、`TestScanAndCheckFileShareAnOutputDirectory`、`TestLoadConfig_CheckCheckpointIntervalSec`、`TestPrintConfigNamesTheCheckCheckpointInterval`；真实进程 `TestCheckFileRunSurvivesKillAndResumesToEnd`（§7.4 末尾）；命令行 `TestCommandLineNamesTheRetryAndResumeFlags`（`command_line_test.go`：`-resume-check` 被接受、与 `-check-file` 互斥）。
 
 ## 5. CLI 与配置
 
@@ -607,67 +607,30 @@ wait $PID; echo "exit=$?"
 - summary 里 `list_failed` 非 0；`list_failed.txt` 每行 `prefix\x1f<marker>`，marker 是失败那一页的 marker，即上一页的 `NextMarker`（第一页失败的 prefix 为单字段）
 - **闭环验证**：`/tmp/chunked_check_tool -c cfg -bkt testbucket -list-file <该轮目录>/list_failed.txt` 跑完 `list_failed: 0`，且两轮 `list_all` 之和 == `mc ls --recursive local/testbucket | wc -l`（无丢失无重复的完备性证明）
 
-### 7.4 没有 checkpoint 的 `-check-file` 运行被杀之后：按 key 求差集
+### 7.4 check-file 被中断后的续跑（`-resume-check`）
 
-场景：一轮 `-check-file` 被 kill -9 / OOM 打断，而它的结果目录里没有 checkpoint（2026-12-04 之前被杀的运行都是这样：那时这个模式不记录输入读到哪一行，没处理的行不在任何文件里）。恢复入口是**原输入重跑**；本 runbook 用差集剔掉已经有定论的对象，只重跑剩下的。2026-12-04 起 `-check-file` 运行在结果目录里留下 `check_list.txt` 和 `check_checkpoint.txt`，被杀后用 `-resume-check` 续跑（§7.7），不需要这套做法；备份模式用 `-resume-backup`（§7.6）。
-
-**规则**
-
-- **按 key 过滤**：只比每行的第 2 个字段。同一轮只有一个桶（桶名不符的行工具判为坏行），所以 key 就能唯一确定对象。
-- **只有有定论的结果算完成**，其余的行留在重跑输入里：算完成的是 `_unknown/` 下的 `ok_objects.txt`、`ok_mp.txt`、`corrupted_objects.txt`、`corrupted_mp.txt`；不算完成的是 `mp.txt`、`check_failed.txt`、`mp_check_failed.txt`、`parse_failed.txt`。
-
-**为什么按 key，不按整行**
-
-`-check-file` 的结果行是按字段重新拼的，不是抄输入行。对象在两轮之间被改写成普通对象时，结果行没有分段边界，按整行比永远对不上，这个对象会被反复重查。
-
-**为什么 `mp.txt` 不算完成**
-
-它表示"这一行处理不了"，不是对对象的定论。同一个 key 可能在输入里有两行（来自不同轮次，一行写普通对象，一行写多段对象）。对象现在是多段时，普通那行落到 `mp.txt`，多段那行才能逐段检查。如果中断发生在只处理完普通那行之后，把 `mp.txt` 算完成就会跳过多段那行，**对象没有得到检查**。不算完成的代价很小：那一行每次重跑只做一次 HEAD，结果不变。
-
-**命令：`-check-file`**
+check-file 模式（`-check-file`、`-resume-check`）定期写 checkpoint，被 kill -9 之后用它续跑。规则和顺序见不变量 30，做法和备份模式（§7.6）相同，这里只列操作步骤。
 
 ```bash
-# <kill 轮目录> = output_dir（output_dir_timestamp=true 时为 output_dir_<时间戳>）
-D=<kill 轮目录>
-IN=<那一轮的原始输入文件>
-OUT=retry.txt                         # 生成的重跑输入
-W=$(mktemp -d)                        # 中间文件目录
-export LC_ALL=C                      # sort 和 join 必须用同一套字典序
-US=$(printf '\037')                  # 字段分隔符 \x1f
+# 被杀那一轮的结果目录：output_dir（output_dir_timestamp=true 时为 output_dir_<时间戳>）
+# check_checkpoint.txt 里是一个行号 N：那一轮清单的第 1 行到第 N 行都已处理完
 
-# 结果文件末行没有换行符 = 被 kill 时写了一半，去掉这一行；文件不存在则不输出
-drop_torn() { { if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then sed '$d' "$1"; else cat "$1"; fi; } 2>/dev/null; }
+# 续跑：从第 N+1 行接着检查，结果写进本轮自己的结果目录（output_dir_timestamp=false 时就是同一个目录）
+./chunked_check_tool -c config.yaml -bkt <bucket> -resume-check <被杀那一轮的结果目录>
 
-# 1) 有定论的对象，按 key 排序（mp.txt 不算：它表示"没法验证"，不是定论）
-for f in ok_objects ok_mp corrupted_objects corrupted_mp; do
-  drop_torn "$D/_unknown/$f.txt"
-done | sort -t "$US" -k2,2 > "$W/done.bykey"
-# 2) 原输入按 key 排序
-sort -t "$US" -k2,2 "$IN" > "$W/input.bykey"
-# 3) 关联，只留没有定论的行。关联字段 key 会被放到行首，所以把前两个字段换回来
-join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
-  | awk -F "$US" -v OFS="$US" '{ k = $1; $1 = $2; $2 = k; print }' > "$OUT"
+# 再次被杀：把最新一轮的结果目录传给 -resume-check
 
-# 续跑（落新的时间戳目录）：
-# /tmp/chunked_check_tool -c cfg.yaml -bkt <bucket> -check-file retry.txt
+# 检查失败的对象不在续跑范围内，单独重试：
+./chunked_check_tool -c config.yaml -bkt <bucket> -check-file <目录>/check_failed.txt
 ```
 
-**依据的代码事实**
-
-- `ok_*` / `corrupted_*` 的行在探测出结果后才写，是"真完成集合"的子集——周期 Flush（≤3s）内丢的行只会让对象多重跑一次，结果不变。
-- 结果行的 key 和输入行的 key 都是 `escapeServerField` 后的形态，逐字节相同。工具生成的文件天然满足；手写的行要保证转义形式一致。
-- **升级前后的文件混在一起**：2026-11-30 之前的二进制把 `/` 写成 `%2F`、`*` 写成 `%2A`、`~` 原样保留，现在的写法正好相反（不变量 22）。拿旧一轮的结果文件和新二进制写的输入做差集（或者反过来）时，名字里含这三个字符的对象对不上，会被当成没做完，留在重跑输入里——结果是多重跑一遍，不会漏。§7.5 的完备性并集是先解码再比，不受影响。
-- 关联（join）输出的行总是把关联字段放在最前，所以第 3 步要把前两个字段换回来。这一步只处理留在重跑输入里的行。
-
-**注意事项**
-
-- `LC_ALL=C` 必须设：sort 和 join 要用同一套字典序，macOS/Linux 默认 locale 不同，不设会静默出错。
-- 结果文件末行可能只写了一半（被 kill 时），`drop_torn` 把它去掉。这个对象因此留在重跑输入里，方向安全。
-- 输入里的重复行原样保留（同一个 key 的多行都会留下）。要先合并就对原输入先 `sort -u`。
-- 性能（2026-11-27 在 macOS 上实测，BSD 工具）：全程只用外部排序和顺序关联，内存不随输入增长。500 万行（180 MB）、90% 已完成时，整行比 2.3 秒，按 key 比 3.9 秒；1500 万行（545 MB）时 7.1 秒对 11.9 秒。
-- 收敛判据 = 最新一轮失败文件为空（不变量 19）。
-- kill -9 还会在备份桶遗留**未完成的 multipart upload**（kill 时 `AbortMultipart` 不会执行）——普通 LIST 不可见，需 ListMultipartUploads 排查清理，当前无工具入口。
-- 命令经构造数据验证（2026-11-27）：覆盖有定论、无定论、未处理、坏行、末行残行、同一个 key 多行、前缀相近的 key、转义后含 `%` 的 key、多轮结果合并；在 500 万 / 1500 万行的数据集上与整行比结果一致。kill 场景的端到端复验待 §7.1 环境。
+- 续跑那一轮的 run.log 里有一行 `check: resume from <目录>: X rows in its list, checkpoint after row N, Y rows to check`。
+- 每一轮每写成功一次 checkpoint，run.log 里有一行 `check: checkpoint <结果目录>/check_checkpoint.txt: row N`。被杀的那一轮到了第几行，看它最后一行。
+- 被杀那一轮的目录里没有 `check_list.txt`、只有 `check_list.txt.tmp`：那一轮在复制完清单之前就被杀了。用原始清单重新运行 `-check-file`。
+- 续跑之前确认上一轮的进程已经退出。`output_dir_timestamp: false` 时，上一轮如果还在运行，会在续跑这一轮换掉清单之后继续写自己的 checkpoint；之后再续跑就会跳过新清单里没处理过的行。
+- 续跑不重试失败的对象。被杀过几次，就有几个目录的 `check_failed.txt`（多段对象在 `mp_check_failed.txt`），每个都要用 `-check-file` 各自重试。
+- `check_checkpoint.txt` 的内容不是行号（例如整机断电之后它成了空文件）：续跑报错退出。删掉这个文件再续跑，会从清单的第 1 行重做，不会漏。
+- **实跑记录（2026-12-04，真实二进制 + 假 S3，`TestCheckFileRunSurvivesKillAndResumesToEnd`）**：清单 60 行；第 29 行的对象在源桶里不存在（HEAD 404）；假 S3 扣住第 31 行的 GET 不回。等 run.log 出现 `row 30` 的 checkpoint 行后 `kill -9`。被杀的那一轮：`ok_objects.txt` 里有第 1 到 30 行（除第 29 行）的结果，`check_failed.txt` 里有第 29 行的结果，清单是完整的 60 行。用 `-resume-check` 续跑到同一个目录：`read: 30`、`ok_obj: 30`；两轮的结果合起来，除第 29 行外每个对象都在 `ok_objects.txt` 里；第 30 行及之前的行没有被重复读取；目录里的清单变成第 31 到 60 行，checkpoint 是 30，没有留下 `.tmp` 文件。故意改坏一处（续跑时照搬上一轮的整份清单、无视 checkpoint），这个测试会失败。被杀那一轮的另一个 worker 会继续处理 checkpoint 之后的行，所以这些行在续跑时会再做一遍（设计内，见不变量 30）。私有存储上没有实跑。
 
 ### 7.5 kill -9 + -resume-list 冒烟（复用 7.1/7.3 环境）
 
@@ -784,32 +747,8 @@ diff union.txt mckeys.txt      # 期望空（有 mp.txt 的配置把它也并进
 - 续跑之前确认上一轮的进程已经退出。`output_dir_timestamp: false` 时，上一轮如果还在运行，会在续跑这一轮换掉清单之后继续写自己的 checkpoint；之后再续跑就会跳过新清单里没处理过的行。
 - 续跑不重试失败的对象。被杀过几次，就有几个目录的 `backup_failed.txt`，每个都要用 `-backup-file <目录>/backup_failed.txt` 各自重试。
 - `backup_checkpoint.txt` 的内容不是行号（例如整机断电之后它成了空文件）：续跑报错退出。删掉这个文件再续跑，会从清单的第 1 行重做，不会漏。
+- 备份运行被 kill -9 时还会在备份桶遗留**未完成的 multipart upload**（kill 时 `AbortMultipart` 不会执行）：普通 LIST 看不到，要用 ListMultipartUploads 排查清理，工具目前没有这个入口。
 - **实跑记录（2026-12-03，真实二进制 + 假 S3，`TestBackupRunSurvivesKillAndResumesToEnd`）**：清单 60 行；第 29 行的对象在源桶里不存在（HEAD 404）；假 S3 扣住第 31 行的 GET 不回。等 checkpoint 写到 30 后 `kill -9`。被杀的那一轮：`backup_ok.txt` 里有第 1 到 28 行和第 30 行的结果，`backup_failed.txt` 里有第 29 行的结果，清单是完整的 60 行。用 `-resume-backup` 续跑到同一个目录：`read: 30`、`backup_ok: 30`；备份桶里有 59 个对象（除第 29 行那个）；第 30 行及之前的行没有被重复下载；目录里的清单变成第 31 到 60 行，checkpoint 是 30，没有留下 `.tmp` 文件。两轮的输出里都有 `backup: checkpoint …: row 30` 这一行（被杀那一轮等的就是它）。故意改坏三处（写 checkpoint 前不刷结果文件、在 `Handle` 之前就报告处理完、最后一次 checkpoint 挪到关闭输出之后），这个测试都会失败。被杀那一轮的另一个 worker 会继续处理 checkpoint 之后的行，所以这些行在续跑时会再做一遍（设计内，见不变量 29）。私有存储上没有实跑。
-
-### 7.7 check-file 被中断后的续跑（`-resume-check`）
-
-check-file 模式（`-check-file`、`-resume-check`）定期写 checkpoint，被 kill -9 之后用它续跑。规则和顺序见不变量 30，做法和备份模式（§7.6）相同，这里只列操作步骤。
-
-```bash
-# 被杀那一轮的结果目录：output_dir（output_dir_timestamp=true 时为 output_dir_<时间戳>）
-# check_checkpoint.txt 里是一个行号 N：那一轮清单的第 1 行到第 N 行都已处理完
-
-# 续跑：从第 N+1 行接着检查，结果写进本轮自己的结果目录（output_dir_timestamp=false 时就是同一个目录）
-./chunked_check_tool -c config.yaml -bkt <bucket> -resume-check <被杀那一轮的结果目录>
-
-# 再次被杀：把最新一轮的结果目录传给 -resume-check
-
-# 检查失败的对象不在续跑范围内，单独重试：
-./chunked_check_tool -c config.yaml -bkt <bucket> -check-file <目录>/check_failed.txt
-```
-
-- 续跑那一轮的 run.log 里有一行 `check: resume from <目录>: X rows in its list, checkpoint after row N, Y rows to check`。
-- 每一轮每写成功一次 checkpoint，run.log 里有一行 `check: checkpoint <结果目录>/check_checkpoint.txt: row N`。被杀的那一轮到了第几行，看它最后一行。
-- 被杀那一轮的目录里没有 `check_list.txt`、只有 `check_list.txt.tmp`：那一轮在复制完清单之前就被杀了。用原始清单重新运行 `-check-file`。
-- 续跑之前确认上一轮的进程已经退出。`output_dir_timestamp: false` 时，上一轮如果还在运行，会在续跑这一轮换掉清单之后继续写自己的 checkpoint；之后再续跑就会跳过新清单里没处理过的行。
-- 续跑不重试失败的对象。被杀过几次，就有几个目录的 `check_failed.txt`（多段对象在 `mp_check_failed.txt`），每个都要用 `-check-file` 各自重试。
-- `check_checkpoint.txt` 的内容不是行号（例如整机断电之后它成了空文件）：续跑报错退出。删掉这个文件再续跑，会从清单的第 1 行重做，不会漏。
-- **实跑记录（2026-12-04，真实二进制 + 假 S3，`TestCheckFileRunSurvivesKillAndResumesToEnd`）**：清单 60 行；第 29 行的对象在源桶里不存在（HEAD 404）；假 S3 扣住第 31 行的 GET 不回。等 run.log 出现 `row 30` 的 checkpoint 行后 `kill -9`。被杀的那一轮：`ok_objects.txt` 里有第 1 到 30 行（除第 29 行）的结果，`check_failed.txt` 里有第 29 行的结果，清单是完整的 60 行。用 `-resume-check` 续跑到同一个目录：`read: 30`、`ok_obj: 30`；两轮的结果合起来，除第 29 行外每个对象都在 `ok_objects.txt` 里；第 30 行及之前的行没有被重复读取；目录里的清单变成第 31 到 60 行，checkpoint 是 30，没有留下 `.tmp` 文件。故意改坏一处（续跑时照搬上一轮的整份清单、无视 checkpoint），这个测试会失败。被杀那一轮的另一个 worker 会继续处理 checkpoint 之后的行，所以这些行在续跑时会再做一遍（设计内，见不变量 30）。私有存储上没有实跑。
 
 ## 8. list 断点续传（`list_checkpoint.txt`）：核心思路与逻辑
 
