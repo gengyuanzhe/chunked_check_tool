@@ -53,8 +53,11 @@ var checkRunFiles = runFiles{"check", checkListName, checkCheckpointName}
 // the list that was there; left in place beside a new, shorter list it
 // would send the next run past rows that were never handled. The removal
 // is made durable before the list is renamed, so that a power loss cannot
-// leave the new list beside the old checkpoint. When the write fails
-// nothing changes: the old list and its checkpoint both stay.
+// leave the new list beside the old checkpoint.
+//
+// When a step fails, the temporary list is removed: left in the directory,
+// it would look like a list waiting to be put in place. When the write
+// fails nothing else changes: the old list and its checkpoint both stay.
 func putRunList(dir string, files runFiles, write func(w *bufio.Writer) error) error {
 	path := filepath.Join(dir, files.list)
 	tmp := path + ".tmp"
@@ -78,6 +81,7 @@ func putRunList(dir string, files runFiles, write func(w *bufio.Writer) error) e
 		return err
 	}
 	if err := os.Remove(filepath.Join(dir, files.checkpoint)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		os.Remove(tmp)
 		return err
 	}
 	// A filesystem that cannot fsync a directory costs the guarantee above,
@@ -86,7 +90,11 @@ func putRunList(dir string, files runFiles, write func(w *bufio.Writer) error) e
 	if err := listDirSync(dir); err != nil {
 		log.Printf("%s: fsync %s: %v", files.who, dir, err)
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // listDirSync makes the directory's latest change — for putRunList, the

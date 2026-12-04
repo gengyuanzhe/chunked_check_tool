@@ -162,6 +162,52 @@ func TestPutBackupListKeepsEverythingWhenWritingFails(t *testing.T) {
 	assertFileAbsent(t, dir, backupListName+".tmp")
 }
 
+// TestPutRunListRemovesTheTemporaryListWhenTheCheckpointCannotBeRemoved —
+// the new list is already written under its temporary name when the
+// checkpoint is removed. If that fails, the temporary list must go too:
+// left there, it looks like a list waiting to be put in place.
+func TestPutRunListRemovesTheTemporaryListWhenTheCheckpointCannotBeRemoved(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, backupListName, "old\n")
+	// A directory that is not empty, where the checkpoint should be: it
+	// cannot be removed the way a file is.
+	if err := os.Mkdir(filepath.Join(dir, backupCheckpointName), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, backupCheckpointName), "keep", "")
+
+	if err := putRunList(dir, backupRunFiles, func(w *bufio.Writer) error {
+		_, err := w.WriteString("new\n")
+		return err
+	}); err == nil {
+		t.Fatal("putting the list succeeded although the checkpoint could not be removed")
+	}
+	assertFileAbsent(t, dir, backupListName+".tmp")
+	if got := readTestFile(t, dir, backupListName); got != "old\n" {
+		t.Errorf("the list is %q after the failed attempt; want the old one, %q", got, "old\n")
+	}
+}
+
+// TestPutRunListRemovesTheTemporaryListWhenTheRenameFails — the same, when
+// the last step, the rename, is what fails.
+func TestPutRunListRemovesTheTemporaryListWhenTheRenameFails(t *testing.T) {
+	dir := t.TempDir()
+	// A directory that is not empty, where the list should be: the
+	// temporary list cannot be renamed onto it.
+	if err := os.Mkdir(filepath.Join(dir, backupListName), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, backupListName), "keep", "")
+
+	if err := putRunList(dir, backupRunFiles, func(w *bufio.Writer) error {
+		_, err := w.WriteString("new\n")
+		return err
+	}); err == nil {
+		t.Fatal("putting the list succeeded although the rename failed")
+	}
+	assertFileAbsent(t, dir, backupListName+".tmp")
+}
+
 func TestWriteResumeListKeepsTheRowsAfterTheCheckpoint(t *testing.T) {
 	prev := t.TempDir()
 	writeFile(t, prev, backupListName, "r1\nr2\nr3\nr4\nr5") // no newline on the last row
