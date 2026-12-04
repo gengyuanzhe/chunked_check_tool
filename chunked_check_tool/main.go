@@ -569,7 +569,7 @@ func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.W
 	archiveBase := "backup_list"
 	switch {
 	case resumeBackup != "":
-		listRows, checkpoint, remaining, err := writeResumeList(resumeBackup, dir)
+		listRows, checkpoint, remaining, err := writeResumeList(resumeBackup, dir, backupRunFiles)
 		if err != nil {
 			out.Close()
 			return fmt.Errorf("resume backup: %w", err)
@@ -577,7 +577,7 @@ func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.W
 		log.Printf("backup: resume from %s: %d rows in its list, checkpoint after row %d, %d rows to back up", resumeBackup, listRows, checkpoint, remaining)
 	default:
 		archiveBase = strings.TrimSuffix(filepath.Base(backupFile), ".txt")
-		if err := copyBackupList(backupFile, dir); err != nil {
+		if err := copyRunList(backupFile, dir, backupRunFiles); err != nil {
 			out.Close()
 			return fmt.Errorf("copy the backup list to %s: %w", listPath, err)
 		}
@@ -626,7 +626,7 @@ func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.W
 			}, backupBusy, i, slow)
 		}(workerS3, i, slow)
 	}
-	checkpoints := newBackupCheckpoints(filepath.Join(dir, backupCheckpointName), backupCheckpointInterval(cfg), rows, out)
+	checkpoints := newCheckpoints(filepath.Join(dir, backupRunFiles.checkpoint), backupCheckpointInterval(cfg), rows, out, backupRunFiles.who)
 	checkpoints.Start()
 
 	src := newFileSource[backupJob](listPath, bucket, out, stats, parseBackupJob)

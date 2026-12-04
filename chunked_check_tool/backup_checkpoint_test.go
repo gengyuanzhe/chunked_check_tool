@@ -136,7 +136,7 @@ type flushSpy struct {
 
 func (s *flushSpy) FlushAndSync() error {
 	s.flushes++
-	s.rowAtFlush, _ = readBackupCheckpoint(s.dir)
+	s.rowAtFlush, _ = readCheckpoint(s.dir, backupRunFiles)
 	return s.err
 }
 
@@ -154,7 +154,7 @@ func waitCheckpoint(t *testing.T, dir string, row int64) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		got, err := readBackupCheckpoint(dir)
+		got, err := readCheckpoint(dir, backupRunFiles)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -175,14 +175,14 @@ func TestBackupCheckpointWriteFlushesResultsBeforeMovingTheRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	spy := &flushSpy{dir: dir}
-	c := newBackupCheckpoints(path, time.Second, trackerHandledThrough(8), spy)
+	c := newCheckpoints(path, time.Second, trackerHandledThrough(8), spy, "backup")
 	if err := c.write(); err != nil {
 		t.Fatal(err)
 	}
 	if spy.flushes != 1 || spy.rowAtFlush != 5 {
 		t.Fatalf("results flushed %d times with the checkpoint at row %d; want once, while it still said 5", spy.flushes, spy.rowAtFlush)
 	}
-	if got, err := readBackupCheckpoint(dir); err != nil || got != 8 {
+	if got, err := readCheckpoint(dir, backupRunFiles); err != nil || got != 8 {
 		t.Fatalf("checkpoint = %d, %v after the write; want 8", got, err)
 	}
 }
@@ -196,11 +196,11 @@ func TestBackupCheckpointWriteKeepsTheOldRowWhenResultsCannotBeFlushed(t *testin
 		t.Fatal(err)
 	}
 	spy := &flushSpy{dir: dir, err: errors.New("disk full")}
-	c := newBackupCheckpoints(path, time.Second, trackerHandledThrough(8), spy)
+	c := newCheckpoints(path, time.Second, trackerHandledThrough(8), spy, "backup")
 	if err := c.write(); err == nil {
 		t.Fatal("write succeeded although the result files could not be flushed")
 	}
-	if got, err := readBackupCheckpoint(dir); err != nil || got != 5 {
+	if got, err := readCheckpoint(dir, backupRunFiles); err != nil || got != 5 {
 		t.Fatalf("checkpoint = %d, %v after a failed write; want 5", got, err)
 	}
 }
@@ -211,7 +211,7 @@ func TestBackupCheckpointsWriteWhileRunning(t *testing.T) {
 	dir := t.TempDir()
 	rows := newRowTracker()
 	spy := &flushSpy{dir: dir}
-	c := newBackupCheckpoints(filepath.Join(dir, backupCheckpointName), 5*time.Millisecond, rows, spy)
+	c := newCheckpoints(filepath.Join(dir, backupCheckpointName), 5*time.Millisecond, rows, spy, "backup")
 	c.Start()
 	for row := int64(1); row <= 20; row++ {
 		rows.handled(row)
@@ -221,7 +221,7 @@ func TestBackupCheckpointsWriteWhileRunning(t *testing.T) {
 
 	rows.handled(21)
 	time.Sleep(30 * time.Millisecond)
-	if got, err := readBackupCheckpoint(dir); err != nil || got != 20 {
+	if got, err := readCheckpoint(dir, backupRunFiles); err != nil || got != 20 {
 		t.Fatalf("checkpoint = %d, %v after Stop; want 20: nothing is written once the run has stopped", got, err)
 	}
 }
@@ -231,10 +231,10 @@ func TestBackupCheckpointsWriteWhileRunning(t *testing.T) {
 func TestBackupCheckpointsStopWritesTheLastCheckpoint(t *testing.T) {
 	dir := t.TempDir()
 	spy := &flushSpy{dir: dir}
-	c := newBackupCheckpoints(filepath.Join(dir, backupCheckpointName), time.Hour, trackerHandledThrough(5), spy)
+	c := newCheckpoints(filepath.Join(dir, backupCheckpointName), time.Hour, trackerHandledThrough(5), spy, "backup")
 	c.Start()
 	c.Stop()
-	if got, err := readBackupCheckpoint(dir); err != nil || got != 5 {
+	if got, err := readCheckpoint(dir, backupRunFiles); err != nil || got != 5 {
 		t.Fatalf("checkpoint = %d, %v after Stop; want 5", got, err)
 	}
 	if spy.flushes != 1 {
@@ -256,7 +256,7 @@ func TestBackupCheckpointWriteLogsTheRow(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, backupCheckpointName)
-	c := newBackupCheckpoints(path, time.Second, trackerHandledThrough(8), &flushSpy{dir: dir})
+	c := newCheckpoints(path, time.Second, trackerHandledThrough(8), &flushSpy{dir: dir}, "backup")
 	if err := c.write(); err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +265,7 @@ func TestBackupCheckpointWriteLogsTheRow(t *testing.T) {
 	}
 
 	logs.Reset()
-	c = newBackupCheckpoints(path, time.Second, trackerHandledThrough(12), &flushSpy{dir: dir, err: errors.New("disk full")})
+	c = newCheckpoints(path, time.Second, trackerHandledThrough(12), &flushSpy{dir: dir, err: errors.New("disk full")}, "backup")
 	if err := c.write(); err == nil {
 		t.Fatal("write succeeded although the result files could not be flushed")
 	}
@@ -280,7 +280,7 @@ func TestBackupCheckpointsKeepRunningWhenResultsCannotBeFlushed(t *testing.T) {
 	dir := t.TempDir()
 	rows := newRowTracker()
 	spy := &flushSpy{dir: dir, err: errors.New("disk full")}
-	c := newBackupCheckpoints(filepath.Join(dir, backupCheckpointName), 5*time.Millisecond, rows, spy)
+	c := newCheckpoints(filepath.Join(dir, backupCheckpointName), 5*time.Millisecond, rows, spy, "backup")
 	c.Start()
 	for row := int64(1); row <= 20; row++ {
 		rows.handled(row)
@@ -302,14 +302,14 @@ func TestBackupCheckpointsKeepRunningWhenResultsCannotBeFlushed(t *testing.T) {
 
 func TestReadBackupCheckpoint(t *testing.T) {
 	dir := t.TempDir()
-	if got, err := readBackupCheckpoint(dir); err != nil || got != 0 {
+	if got, err := readCheckpoint(dir, backupRunFiles); err != nil || got != 0 {
 		t.Fatalf("checkpoint of a directory without one = %d, %v; want 0, nil", got, err)
 	}
 	for content, want := range map[string]int64{"12\n": 12, "12": 12, " 12 \n": 12} {
 		if err := os.WriteFile(filepath.Join(dir, backupCheckpointName), []byte(content), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := readBackupCheckpoint(dir); err != nil || got != want {
+		if got, err := readCheckpoint(dir, backupRunFiles); err != nil || got != want {
 			t.Errorf("checkpoint %q read as %d, %v; want %d, nil", content, got, err, want)
 		}
 	}
@@ -317,7 +317,7 @@ func TestReadBackupCheckpoint(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, backupCheckpointName), []byte(content), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readBackupCheckpoint(dir); err == nil {
+		if _, err := readCheckpoint(dir, backupRunFiles); err == nil {
 			t.Errorf("checkpoint %q was accepted; want an error", content)
 		}
 	}
@@ -334,7 +334,7 @@ func TestWriteCheckpointReplacesALeftoverTempFile(t *testing.T) {
 	if err := writeCheckpoint(path, 3); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := readBackupCheckpoint(dir); err != nil || got != 3 {
+	if got, err := readCheckpoint(dir, backupRunFiles); err != nil || got != 3 {
 		t.Fatalf("checkpoint = %d, %v; want 3", got, err)
 	}
 	if _, err := os.Stat(path + ".tmp"); !errors.Is(err, os.ErrNotExist) {

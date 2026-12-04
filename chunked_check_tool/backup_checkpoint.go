@@ -22,7 +22,7 @@ import (
 // rows up to 30,000 may be done. The safe row is therefore not the last row
 // handled but the one before the first row that is not handled yet: it
 // moves only once every row up to it is done. A run's checkpoint is this
-// number (see backupCheckpoints), and a resumed run starts at the row
+// number (see rowCheckpoints), and a resumed run starts at the row
 // after it.
 type rowTracker struct {
 	mu   sync.Mutex
@@ -86,10 +86,10 @@ func (t *rowTracker) safeRow() int64 {
 // to it is handled. -resume-backup starts the next run at the row after it.
 const backupCheckpointName = "backup_checkpoint.txt"
 
-// readBackupCheckpoint returns the row the checkpoint of dir names. A
-// directory without a checkpoint gives 0: nothing is known to be handled.
-func readBackupCheckpoint(dir string) (int64, error) {
-	path := filepath.Join(dir, backupCheckpointName)
+// readCheckpoint returns the row the checkpoint of dir names. A directory
+// without a checkpoint gives 0: nothing is known to be handled.
+func readCheckpoint(dir string, files runFiles) (int64, error) {
+	path := filepath.Join(dir, files.checkpoint)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
@@ -119,24 +119,27 @@ func writeCheckpoint(path string, row int64) error {
 	return nil
 }
 
-// backupCheckpoints writes the checkpoint of a backup run while the run
-// goes, and once more when it ends. out is the run's output, through the
-// same resultFlusher the journal snapshots use.
-type backupCheckpoints struct {
+// rowCheckpoints writes the checkpoint of a run that works through a list —
+// a backup run or a check-file run — while the run goes, and once more when
+// it ends. out is the run's output, through the same resultFlusher the
+// journal snapshots use; who is the run's name in run.log.
+type rowCheckpoints struct {
 	path     string
 	interval time.Duration
 	rows     *rowTracker
 	out      resultFlusher
+	who      string
 	stop     chan struct{}
 	done     chan struct{} // closed once the loop has left
 }
 
-func newBackupCheckpoints(path string, interval time.Duration, rows *rowTracker, out resultFlusher) *backupCheckpoints {
-	return &backupCheckpoints{
+func newCheckpoints(path string, interval time.Duration, rows *rowTracker, out resultFlusher, who string) *rowCheckpoints {
+	return &rowCheckpoints{
 		path:     path,
 		interval: interval,
 		rows:     rows,
 		out:      out,
+		who:      who,
 		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
 	}
@@ -151,9 +154,10 @@ func newBackupCheckpoints(path string, interval time.Duration, rows *rowTracker,
 // the checkpoint stays where it was.
 //
 // A checkpoint that is written says so in the log, naming its row: it is
-// the only place a running backup shows how far its checkpoint is, and
-// after a kill it is what tells how far the killed run had got.
-func (c *backupCheckpoints) write() error {
+// the only place a running backup or check-file run shows how far its
+// checkpoint is, and after a kill it is what tells how far the killed run
+// had got.
+func (c *rowCheckpoints) write() error {
 	row := c.rows.safeRow()
 	if err := c.out.FlushAndSync(); err != nil {
 		return fmt.Errorf("write the result files: %w", err)
@@ -161,14 +165,14 @@ func (c *backupCheckpoints) write() error {
 	if err := writeCheckpoint(c.path, row); err != nil {
 		return fmt.Errorf("write %s: %w", c.path, err)
 	}
-	log.Printf("backup: checkpoint %s: row %d", c.path, row)
+	log.Printf("%s: checkpoint %s: row %d", c.who, c.path, row)
 	return nil
 }
 
 // Start writes a checkpoint every interval until Stop is called. One that
 // cannot be written is logged and left to the next interval: the previous
 // checkpoint stands, and a kill then costs a little more work.
-func (c *backupCheckpoints) Start() {
+func (c *rowCheckpoints) Start() {
 	go func() {
 		defer close(c.done)
 		ticker := time.NewTicker(c.interval)
@@ -179,7 +183,7 @@ func (c *backupCheckpoints) Start() {
 				return
 			case <-ticker.C:
 				if err := c.write(); err != nil {
-					log.Printf("backup: checkpoint not written: %v", err)
+					log.Printf("%s: checkpoint not written: %v", c.who, err)
 				}
 			}
 		}
@@ -189,11 +193,11 @@ func (c *backupCheckpoints) Start() {
 // Stop ends the loop and writes the last checkpoint. It returns once that
 // is on disk, or has failed. It has to be called before the output is
 // closed: the last checkpoint still asks the output to write its results.
-func (c *backupCheckpoints) Stop() {
+func (c *rowCheckpoints) Stop() {
 	close(c.stop)
 	<-c.done
 	if err := c.write(); err != nil {
-		log.Printf("backup: checkpoint not written: %v", err)
+		log.Printf("%s: checkpoint not written: %v", c.who, err)
 	}
 }
 

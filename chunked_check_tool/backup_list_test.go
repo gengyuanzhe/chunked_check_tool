@@ -36,7 +36,7 @@ func TestCopyBackupListWritesTheWholeFile(t *testing.T) {
 	content := "r1\nr2\nr3" // the last row of the input has no newline
 	writeFile(t, srcDir, "input.txt", content)
 	dir := t.TempDir()
-	if err := copyBackupList(filepath.Join(srcDir, "input.txt"), dir); err != nil {
+	if err := copyRunList(filepath.Join(srcDir, "input.txt"), dir, backupRunFiles); err != nil {
 		t.Fatal(err)
 	}
 	if got := readTestFile(t, dir, backupListName); got != content {
@@ -47,7 +47,7 @@ func TestCopyBackupListWritesTheWholeFile(t *testing.T) {
 
 func TestCopyBackupListLeavesNoListWhenTheSourceCannotBeRead(t *testing.T) {
 	dir := t.TempDir()
-	if err := copyBackupList(filepath.Join(t.TempDir(), "missing.txt"), dir); err == nil {
+	if err := copyRunList(filepath.Join(t.TempDir(), "missing.txt"), dir, backupRunFiles); err == nil {
 		t.Fatal("copying a file that does not exist succeeded")
 	}
 	assertFileAbsent(t, dir, backupListName)
@@ -65,7 +65,7 @@ func TestPutBackupListWritesTheRemovedCheckpointToDiskBeforeTheNewListAppears(t 
 	writeFile(t, dir, backupListName, "old\n")
 	writeFile(t, dir, backupCheckpointName, "7\n")
 	var syncs []string
-	backupDirSync = func(d string) error {
+	listDirSync = func(d string) error {
 		syncs = append(syncs, d)
 		if _, err := os.Stat(filepath.Join(d, backupCheckpointName)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("the directory was fsynced while the old checkpoint was still in it (stat error: %v)", err)
@@ -75,9 +75,9 @@ func TestPutBackupListWritesTheRemovedCheckpointToDiskBeforeTheNewListAppears(t 
 		}
 		return nil
 	}
-	t.Cleanup(func() { backupDirSync = fsyncDir })
+	t.Cleanup(func() { listDirSync = fsyncDir })
 
-	if err := putBackupList(dir, func(w *bufio.Writer) error {
+	if err := putRunList(dir, backupRunFiles, func(w *bufio.Writer) error {
 		_, err := w.WriteString("new\n")
 		return err
 	}); err != nil {
@@ -94,10 +94,10 @@ func TestPutBackupListWritesTheRemovedCheckpointToDiskBeforeTheNewListAppears(t 
 // not the run.
 func TestPutBackupListGoesOnWhenTheDirectoryCannotBeFsynced(t *testing.T) {
 	dir := t.TempDir()
-	backupDirSync = func(string) error { return errors.New("operation not supported") }
-	t.Cleanup(func() { backupDirSync = fsyncDir })
+	listDirSync = func(string) error { return errors.New("operation not supported") }
+	t.Cleanup(func() { listDirSync = fsyncDir })
 
-	if err := putBackupList(dir, func(w *bufio.Writer) error {
+	if err := putRunList(dir, backupRunFiles, func(w *bufio.Writer) error {
 		_, err := w.WriteString("new\n")
 		return err
 	}); err != nil {
@@ -109,7 +109,7 @@ func TestPutBackupListGoesOnWhenTheDirectoryCannotBeFsynced(t *testing.T) {
 func TestPutBackupListRemovesTheCheckpointAfterTheNewListIsWritten(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, backupCheckpointName, "7\n")
-	if err := putBackupList(dir, func(w *bufio.Writer) error {
+	if err := putRunList(dir, backupRunFiles, func(w *bufio.Writer) error {
 		_, err := w.WriteString("a\nb\n")
 		return err
 	}); err != nil {
@@ -129,7 +129,7 @@ func TestPutBackupListKeepsEverythingWhenWritingFails(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, backupListName, "old\n")
 	writeFile(t, dir, backupCheckpointName, "7\n")
-	if err := putBackupList(dir, func(w *bufio.Writer) error {
+	if err := putRunList(dir, backupRunFiles, func(w *bufio.Writer) error {
 		w.WriteString("ne")
 		return errors.New("disk full")
 	}); err == nil {
@@ -149,7 +149,7 @@ func TestWriteResumeListKeepsTheRowsAfterTheCheckpoint(t *testing.T) {
 	writeFile(t, prev, backupListName, "r1\nr2\nr3\nr4\nr5") // no newline on the last row
 	writeFile(t, prev, backupCheckpointName, "2\n")
 	dir := t.TempDir()
-	listRows, checkpoint, remaining, err := writeResumeList(prev, dir)
+	listRows, checkpoint, remaining, err := writeResumeList(prev, dir, backupRunFiles)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestWriteResumeListWithoutACheckpointStartsAtTheFirstRow(t *testing.T) {
 	prev := t.TempDir()
 	writeFile(t, prev, backupListName, "r1\nr2\nr3\nr4\nr5\n")
 	dir := t.TempDir()
-	listRows, checkpoint, remaining, err := writeResumeList(prev, dir)
+	listRows, checkpoint, remaining, err := writeResumeList(prev, dir, backupRunFiles)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,7 @@ func TestWriteResumeListRefusesACheckpointItCannotRead(t *testing.T) {
 	writeFile(t, prev, backupListName, "r1\nr2\n")
 	writeFile(t, prev, backupCheckpointName, "abc\n")
 	dir := t.TempDir()
-	if _, _, _, err := writeResumeList(prev, dir); err == nil {
+	if _, _, _, err := writeResumeList(prev, dir, backupRunFiles); err == nil {
 		t.Fatal("a checkpoint that is not a row number was accepted")
 	}
 	assertFileAbsent(t, dir, backupListName)
@@ -196,7 +196,7 @@ func TestWriteResumeListRefusesACheckpointBeyondTheList(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, backupListName, "r1\nr2\n")
 	writeFile(t, dir, backupCheckpointName, "9\n")
-	if _, _, _, err := writeResumeList(dir, dir); err == nil {
+	if _, _, _, err := writeResumeList(dir, dir, backupRunFiles); err == nil {
 		t.Fatal("a checkpoint past the end of the list was accepted")
 	}
 	if got := readTestFile(t, dir, backupListName); got != "r1\nr2\n" {
@@ -207,7 +207,7 @@ func TestWriteResumeListRefusesACheckpointBeyondTheList(t *testing.T) {
 
 func TestWriteResumeListRefusesADirectoryWithoutAList(t *testing.T) {
 	dir := t.TempDir()
-	if _, _, _, err := writeResumeList(t.TempDir(), dir); err == nil {
+	if _, _, _, err := writeResumeList(t.TempDir(), dir, backupRunFiles); err == nil {
 		t.Fatal("a previous directory without a list was accepted")
 	}
 	assertFileAbsent(t, dir, backupListName)
@@ -221,7 +221,7 @@ func TestWriteResumeListInTheSameDirectoryReplacesListAndCheckpoint(t *testing.T
 	dir := t.TempDir()
 	writeFile(t, dir, backupListName, "r1\nr2\nr3\nr4\nr5\n")
 	writeFile(t, dir, backupCheckpointName, "2\n")
-	if _, _, _, err := writeResumeList(dir, dir); err != nil {
+	if _, _, _, err := writeResumeList(dir, dir, backupRunFiles); err != nil {
 		t.Fatal(err)
 	}
 	if got := readTestFile(t, dir, backupListName); got != "r3\nr4\nr5\n" {

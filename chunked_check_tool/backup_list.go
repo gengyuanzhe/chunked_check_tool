@@ -19,10 +19,26 @@ import (
 // its checkpoint, which is all the next run needs to go on from there.
 const backupListName = "backup_list.txt"
 
-// putBackupList makes <dir>/backup_list.txt hold what write writes, whole
-// or not at all. The new list is written under a temporary name and synced
-// before it is renamed into place, so a crash cannot leave a shortened
-// list: a run that went on from one would skip rows without knowing.
+// runFiles names what a run that works through a list keeps in its result
+// directory — the list and, as the run goes, its checkpoint — and the word
+// the run goes by in run.log. The -backup-file and -check-file modes each
+// have their own, so a backup run and a check-file run can share a result
+// directory without writing over each other's files.
+type runFiles struct {
+	who        string // "backup" or "check": how the run's log lines begin
+	list       string // the run's list, e.g. backup_list.txt
+	checkpoint string // the run's checkpoint, e.g. backup_checkpoint.txt
+}
+
+var backupRunFiles = runFiles{"backup", backupListName, backupCheckpointName}
+
+// checkRunFiles belongs to the -check-file mode (see runCheckFile).
+var checkRunFiles = runFiles{"check", "check_list.txt", "check_checkpoint.txt"}
+
+// putRunList makes <dir>/<files.list> hold what write writes, whole or not
+// at all. The new list is written under a temporary name and synced before
+// it is renamed into place, so a crash cannot leave a shortened list: a run
+// that went on from one would skip rows without knowing.
 //
 // The directory's checkpoint is removed between the two steps, after the
 // new list is complete and before it is visible. The checkpoint describes
@@ -31,8 +47,8 @@ const backupListName = "backup_list.txt"
 // is made durable before the list is renamed, so that a power loss cannot
 // leave the new list beside the old checkpoint. When the write fails
 // nothing changes: the old list and its checkpoint both stay.
-func putBackupList(dir string, write func(w *bufio.Writer) error) error {
-	path := filepath.Join(dir, backupListName)
+func putRunList(dir string, files runFiles, write func(w *bufio.Writer) error) error {
+	path := filepath.Join(dir, files.list)
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
 	if err != nil {
@@ -53,22 +69,22 @@ func putBackupList(dir string, write func(w *bufio.Writer) error) error {
 		os.Remove(tmp)
 		return err
 	}
-	if err := os.Remove(filepath.Join(dir, backupCheckpointName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(filepath.Join(dir, files.checkpoint)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	// A filesystem that cannot fsync a directory costs the guarantee above,
 	// not the run: the failure is logged, as the journal logs the failure of
 	// its own directory fsync.
-	if err := backupDirSync(dir); err != nil {
-		log.Printf("backup: fsync %s: %v", dir, err)
+	if err := listDirSync(dir); err != nil {
+		log.Printf("%s: fsync %s: %v", files.who, dir, err)
 	}
 	return os.Rename(tmp, path)
 }
 
-// backupDirSync makes the directory's latest change — for putBackupList, the
+// listDirSync makes the directory's latest change — for putRunList, the
 // removal of a file — reach the disk. A var so tests can observe the call
 // and fail it.
-var backupDirSync = fsyncDir
+var listDirSync = fsyncDir
 
 // fsyncDir fsyncs the directory dir.
 func fsyncDir(dir string) error {
@@ -83,9 +99,9 @@ func fsyncDir(dir string) error {
 	return d.Close()
 }
 
-// copyBackupList makes <dir>/backup_list.txt a copy of src.
-func copyBackupList(src, dir string) error {
-	return putBackupList(dir, func(w *bufio.Writer) error {
+// copyRunList makes <dir>/<files.list> a copy of src.
+func copyRunList(src, dir string, files runFiles) error {
+	return putRunList(dir, files, func(w *bufio.Writer) error {
 		f, err := os.Open(src)
 		if err != nil {
 			return err
@@ -96,23 +112,23 @@ func copyBackupList(src, dir string) error {
 	})
 }
 
-// writeResumeList makes <dir>/backup_list.txt hold the rows of the list in
+// writeResumeList makes <dir>/<files.list> hold the rows of the list in
 // prev after prev's checkpoint: every row the run in prev did not handle.
 // It returns how many rows that list has, the row of the checkpoint, and
 // how many rows were written.
 //
 // A checkpoint past the end of the list is refused: it describes some other
 // list, and going on from it would skip rows of this one.
-func writeResumeList(prev, dir string) (listRows, checkpoint, remaining int64, err error) {
-	checkpoint, err = readBackupCheckpoint(prev)
+func writeResumeList(prev, dir string, files runFiles) (listRows, checkpoint, remaining int64, err error) {
+	checkpoint, err = readCheckpoint(prev, files)
 	if err != nil {
 		return 0, 0, 0, err
 	}
 	// The check runs inside the write, before the new list replaces the old
 	// one: refused here, a bad checkpoint leaves the directory as it was.
-	err = putBackupList(dir, func(w *bufio.Writer) error {
+	err = putRunList(dir, files, func(w *bufio.Writer) error {
 		var err error
-		listRows, err = copyRowsAfter(filepath.Join(prev, backupListName), checkpoint+1, w)
+		listRows, err = copyRowsAfter(filepath.Join(prev, files.list), checkpoint+1, w)
 		if err != nil {
 			return err
 		}
