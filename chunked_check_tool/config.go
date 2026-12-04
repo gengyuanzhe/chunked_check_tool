@@ -33,6 +33,10 @@ const defaultListCheckpointIntervalSec = 3600
 // of the result files, and a kill costs up to one interval of redone work.
 const defaultBackupCheckpointIntervalSec = 60
 
+// defaultCheckCheckpointIntervalSec is check_checkpoint_interval_sec when
+// the config leaves it out: one checkpoint a minute, as for a backup run.
+const defaultCheckCheckpointIntervalSec = 60
+
 // defaultProgressIntervalSec is progress_interval_sec when the config
 // leaves it out: one progress line every 10 seconds.
 const defaultProgressIntervalSec = 10
@@ -140,6 +144,11 @@ type Config struct {
 	// every row is handled, so a kill -9 loses at most one interval of
 	// work. Default 60; 0 (absent) = default, negative rejected.
 	BackupCheckpointIntervalSec int64 `yaml:"backup_checkpoint_interval_sec"`
+	// CheckCheckpointIntervalSec is the time between two checkpoints of a
+	// -check-file run: each records the last row of the run's list before
+	// which every row is handled, so a kill -9 loses at most one interval of
+	// work. Default 60; 0 (absent) = default, negative rejected.
+	CheckCheckpointIntervalSec int64 `yaml:"check_checkpoint_interval_sec"`
 	// FailureThreshold is how many consecutive failures a worker allows
 	// before it switches to slow mode (waiting between requests instead of
 	// carrying the failure to the result files). Default 3; 0 (absent) =
@@ -285,6 +294,14 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.BackupCheckpointIntervalSec < 0 {
 		return nil, fmt.Errorf("backup_checkpoint_interval_sec must be >= 1 seconds (got %d)", cfg.BackupCheckpointIntervalSec)
+	}
+	// Check-file checkpoint interval in seconds; absent (0) = the default.
+	// Negative is meaningless and rejected.
+	if cfg.CheckCheckpointIntervalSec == 0 {
+		cfg.CheckCheckpointIntervalSec = defaultCheckCheckpointIntervalSec
+	}
+	if cfg.CheckCheckpointIntervalSec < 0 {
+		return nil, fmt.Errorf("check_checkpoint_interval_sec must be >= 1 seconds (got %d)", cfg.CheckCheckpointIntervalSec)
 	}
 	// Slow mode. failure_threshold: how many consecutive failures before a
 	// worker slows down; absent (0) = 3, negative rejected.

@@ -987,6 +987,55 @@ func TestPrintConfigNamesTheListFlags(t *testing.T) {
 	}
 }
 
+// TestLoadConfig_CheckCheckpointIntervalSec — the interval between two
+// checkpoints of a -check-file run. Absent falls back to 60s, as for a backup
+// run; a positive explicit value is kept; negative is rejected.
+func TestLoadConfig_CheckCheckpointIntervalSec(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want int64
+		err  string
+	}{
+		{"default", "", 60, ""},
+		{"explicit", "check_checkpoint_interval_sec: 5\n", 5, ""},
+		{"negative", "check_checkpoint_interval_sec: -1\n", 0, "check_checkpoint_interval_sec"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "cfg.yaml")
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			if err := os.WriteFile(path, content, 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("expected %q error, got %v", tc.err, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.CheckCheckpointIntervalSec != tc.want {
+				t.Errorf("CheckCheckpointIntervalSec = %d, want %d", cfg.CheckCheckpointIntervalSec, tc.want)
+			}
+		})
+	}
+}
+
+// TestPrintConfigNamesTheCheckCheckpointInterval — the config snapshot shows
+// the check-file checkpoint interval as it is in effect, so run.log says how
+// often a -check-file run wrote its checkpoint.
+func TestPrintConfigNamesTheCheckCheckpointInterval(t *testing.T) {
+	var buf bytes.Buffer
+	printConfig(&buf, "cfg.yaml", &Config{CheckCheckpointIntervalSec: 60}, "bkt", "", "", "", "", "", "", "")
+	if want := "\n    check_checkpoint_interval_sec: 60\n"; !strings.Contains(buf.String(), want) {
+		t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
+	}
+}
+
 // TestPrintConfigNamesTheSlowModeSettings — the snapshot shows the two
 // slow-mode settings as they are in effect, so run.log says after a run both
 // when a worker went slow (failure_threshold) and how slow it went

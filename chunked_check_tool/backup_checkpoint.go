@@ -225,3 +225,13 @@ func backupCheckpointInterval(cfg *Config) time.Duration {
 	}
 	return defaultBackupCheckpointIntervalSec * time.Second
 }
+
+// checkCheckpointInterval is how often a -check-file run writes its
+// checkpoint. A Config built without LoadConfig leaves the field at 0; that
+// takes the default, as 0 in a config file does.
+func checkCheckpointInterval(cfg *Config) time.Duration {
+	if cfg.CheckCheckpointIntervalSec > 0 {
+		return time.Duration(cfg.CheckCheckpointIntervalSec) * time.Second
+	}
+	return defaultCheckCheckpointIntervalSec * time.Second
+}
