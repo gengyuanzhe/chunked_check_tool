@@ -1,5 +1,5 @@
 // backup_source.go — parser for the mixed input line format shared by
-// -backup-file and -check-file.
+// -check-file and -backup-file.
 package main
 
 import (
@@ -73,7 +73,7 @@ func splitObjectRow(line, expectedBucket string, lineNum int) (key, etag string,
 }
 
 // parseMixedLine parses one line of the object-row format consumed by
-// -backup-file and -check-file. It is the format of every object row the
+// -check-file and -backup-file. It is the format of every object row the
 // tool writes — corrupted_objects / ok_objects, corrupted_mp / ok_mp,
 // check_failed, mp_check_failed — so each of those files is directly
 // re-feedable. Two outputs are rows of that shape with nothing to check or

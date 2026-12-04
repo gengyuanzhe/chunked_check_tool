@@ -21,7 +21,7 @@ const backupListName = "backup_list.txt"
 
 // runFiles names what a run that works through a list keeps in its result
 // directory — the list and, as the run goes, its checkpoint — and the word
-// the run goes by in run.log. The -backup-file and -check-file modes each
+// the run goes by in run.log. The -check-file and -backup-file modes each
 // have their own, so a backup run and a check-file run can share a result
 // directory without writing over each other's files.
 type runFiles struct {

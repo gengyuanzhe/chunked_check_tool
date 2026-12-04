@@ -221,7 +221,7 @@ func preflightProbeEndpoint(cfg *Config, bucket, ep string) error {
 //
 // The process installs no signal handler: a Ctrl-C or kill ends it at once,
 // and resuming is up to the checkpoints each mode keeps in its result
-// directory — see AGENTS §7.4 / §7.5.
+// directory — see AGENTS §7.4 and §7.5.
 //
 // Seeding: the scan lists breadth-first with the "/" delimiter. The root
 // prefix (or the entries of -list-file / -resume-list) goes into the

@@ -31,7 +31,7 @@ import (
 // with an environment marker; see TestJournalKillHelperProcess), SIGKILLs it
 // twice in the middle of a scan, resumes it twice with -resume-list, and
 // checks what only a real kill can show. It keeps in the repository the run
-// AGENTS §7.5 records: what the kill leaves on disk is a whole snapshot that
+// AGENTS §7.4 records: what the kill leaves on disk is a whole snapshot that
 // says exactly what was not finished, a resume goes on from it without
 // listing a finished directory again, and the rounds together check every
 // object of the bucket.
