@@ -402,8 +402,11 @@ func (t *JournalTracker) trackedPrefixes() int {
 	return len(t.states)
 }
 
-// resultFlusher is what a snapshot needs from the result files: *Output in
-// production, a stand-in in tests of the journal file alone.
+// resultFlusher is what a checkpoint needs from the result files: every
+// result line handed over so far is written to the disk. The scan's
+// snapshot here and the row checkpoints of the two list modes
+// (backup_checkpoint.go) both ask for it before they record progress.
+// *Output in production, a stand-in in tests of the checkpoint files alone.
 type resultFlusher interface{ FlushAndSync() error }
 
 // journalFileSync fsyncs the temp file that is about to become list_checkpoint.txt.
