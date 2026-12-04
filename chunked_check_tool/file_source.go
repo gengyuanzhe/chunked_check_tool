@@ -40,8 +40,8 @@ type fileSource[T any] struct {
 	parse  func(line, expectedBucket string, lineNum int) (T, error)
 	// onMalformed, when set, is called with the line number of every
 	// malformed line once its line is handed to parse_failed: from then on
-	// that row of the list is over. The backup checkpoint keeps track of
-	// rows that are over.
+	// that row of the list is over. The checkpoints of the backup and
+	// check-file runs keep track of rows that are over.
 	onMalformed func(row int64)
 }
 

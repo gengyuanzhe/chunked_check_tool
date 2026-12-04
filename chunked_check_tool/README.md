@@ -161,10 +161,10 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 - HEAD 失败按**行声明的类型**分流：普通行 → `check_failed.txt`（`bkt\x1fkey\x1f<etag>`）；多段行 → `mp_check_failed.txt`（ETag 和 offsets 都保留）——两个文件都可再喂回本模式循环重试
 - 无 S3 LIST，无需配 `multipart_check_mode`（offsets 来自输入行）；结果文件落在 `_unknown/` 子目录（行内无 owner）
 - **成功和失败都记录**：`ok_objects.txt` / `ok_mp.txt` 恒写，不受 `is_success_log` / `is_multipart_success_log` 控制（两个开关只管主扫描），与失败文件、备份模式一致
-- **输入文件读不出来时，进程以退出码 1 结束**：文件打不开，或读取中途出错（例如某一行超过 1 MiB 的长度上限）时，已读入的行照常处理、汇总照常打印，然后报错退出，错误信息带文件路径和出错的行号。坏行不属于这种情况：坏行写 `parse_failed.txt` 后继续
+- **输入文件读不出来时，进程以退出码 1 结束**：文件打不开时，复制清单那一步就失败，不检查任何对象、不打印汇总，只报错退出，错误信息带文件路径。读取中途出错（例如某一行超过 1 MiB 的长度上限）时，已读入的行照常处理、汇总照常打印，然后报错退出，错误信息带文件路径和出错的行号。坏行不属于这种情况：坏行写 `parse_failed.txt` 后继续
 - 进度行 `[progress] read=X ok_obj=… corrupt_obj=… ok_mp=… corrupt_mp=… check_failed=… mp_check_failed=… get_calls=… get_avg_ms=… get_max_ms=… (rate=N/s) check_active=忙/总 nodes_ok=正常/总 q=obj:N`（每 `progress_interval_sec` 一行，见「进度行」）；汇总 `read: X` + `list_failed`（仅坏行）+ `get_calls` + `ok_obj/corrupt_obj/ok_mp/corrupt_mp/check_failed/mp_check_failed`
 
-**收敛重试**：本模式自己也会产出更小的 `check_failed.txt` / `mp_check_failed.txt`（瞬时故障恢复后重试即可清零），循环喂回直到为空。对象在检查后被改写导致的 `mismatch.txt`（backup 模式产出）同样喂本模式重查。判断一轮是否做完，除了看失败文件，还要看退出码是 0：退出码 1 表示那一轮的输入没读完，失败文件为空也不算收敛。
+**收敛重试**：本模式自己也会产出更小的 `check_failed.txt` / `mp_check_failed.txt`（瞬时故障恢复后重试即可清零），循环喂回直到为空。对象在检查后被改写导致的 `mismatch.txt`（backup 模式产出）同样喂本模式重查。判断一轮是否做完，除了看失败文件，还要看退出码是 0：退出码 1 表示那一轮的输入没有读完或没能打开，失败文件为空也不算收敛。
 
 **中断恢复**：本模式有 checkpoint，被中断后用 `-resume-check <被杀那一轮的结果目录>` 接着检查，见下方「check-file 被中断后的续跑」。
 
@@ -191,7 +191,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 约束与说明：
 
-- 五个文件 flag（`-check-file`/`-backup-file`/`-resume-backup`/`-list-file`/`-resume-list`）互斥；配置必须含非空 `backup_bucket` 与 `backup_output_dir`
+- 六个文件 flag（`-check-file`/`-resume-check`/`-backup-file`/`-resume-backup`/`-list-file`/`-resume-list`）互斥；配置必须含非空 `backup_bucket` 与 `backup_output_dir`
 - 三个备份结果文件（`backup_ok.txt`/`backup_failed.txt`/`mismatch.txt`）均写入**原始输入行**（`bkt\x1fkey\x1f<etag>` 或 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset…`），与输入文件同构：`backup_failed.txt` 可直接作为 `-backup-file` 输入重试失败对象（行内自带 offsets）；`.log` 文件保持结构化（key + 错误详情）
 - HEAD/中转失败 → 原始输入行写入 `backup_failed.txt`，`backup_failed.log` 记录失败阶段（head/upload/etag）与错误；多段中转失败会 AbortMultipartUpload 清理未完成分片
 - 坏行（格式错误/bkt 不匹配）与文件模式一致：写入 `parse_failed.txt` 并跳过
