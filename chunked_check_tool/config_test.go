@@ -556,8 +556,8 @@ func TestLoadConfig_LatencyWindowSec(t *testing.T) {
 	}
 }
 
-// TestLoadConfig_ListCheckpointIntervalSec — absent falls back to 3600s
-// (1 hour: a kill -9 loses at most one interval of scan progress); a
+// TestLoadConfig_ListCheckpointIntervalSec — absent falls back to 1800s
+// (30 minutes: a kill -9 loses at most one interval of scan progress); a
 // positive explicit value is kept; negative is rejected.
 func TestLoadConfig_ListCheckpointIntervalSec(t *testing.T) {
 	for _, tc := range []struct {
@@ -566,7 +566,7 @@ func TestLoadConfig_ListCheckpointIntervalSec(t *testing.T) {
 		want int64
 		err  string
 	}{
-		{"default", "", 3600, ""},
+		{"default", "", 1800, ""},
 		{"explicit", "list_checkpoint_interval_sec: 30\n", 30, ""},
 		{"negative", "list_checkpoint_interval_sec: -1\n", 0, "list_checkpoint_interval_sec"},
 	} {
@@ -599,8 +599,8 @@ func TestLoadConfig_ListCheckpointIntervalSec(t *testing.T) {
 // run.log says how much a kill -9 can cost this run.
 func TestPrintConfigNamesTheListCheckpointInterval(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{ListCheckpointIntervalSec: 3600}, "bkt", "", "", "", "", "", "", "", "")
-	if want := "\n    list_checkpoint_interval_sec: 3600\n"; !strings.Contains(buf.String(), want) {
+	printConfig(&buf, "cfg.yaml", &Config{ListCheckpointIntervalSec: 1800}, "bkt", "", "", "", "", "", "", "", "")
+	if want := "\n    list_checkpoint_interval_sec: 1800\n"; !strings.Contains(buf.String(), want) {
 		t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
 	}
 }

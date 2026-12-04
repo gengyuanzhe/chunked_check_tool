@@ -102,14 +102,14 @@ debug_log: false
 # 长跑中累计平均值被早期的慢请求稀释，看不出当前批次的服务端健康度。
 latency_window_sec: 60
 
-# journal 快照的间隔（秒），默认 3600（1 小时）。扫描每隔这么久把
+# journal 快照的间隔（秒），默认 1800（30 分钟）。扫描每隔这么久把
 # 扫描进度写一次 list_checkpoint.txt；进程被 kill -9 后最多重做一个间隔的进度。
 # list_checkpoint.txt 是覆盖式快照，只有还没做完的目录：每份快照把所有未完成的目录整体
 # 重写一遍并 fsync（整机断电也能续跑）。间隔越小，被杀后重做越少，写盘越多。
 # 负值启动报错。
 # -resume-list 续跑要用和被杀那一轮相同的 max_keys：不同的话页的边界会变，
 # 对不上的页子目录会多重复一遍（不会漏检）。
-list_checkpoint_interval_sec: 3600
+list_checkpoint_interval_sec: 1800
 
 # 备份模式（-backup-file / -resume-backup）写 checkpoint 的间隔（秒），默认 60。
 # 备份运行每隔这么久，在结果目录里把「清单里这个行号之前的行都已处理完」记一次

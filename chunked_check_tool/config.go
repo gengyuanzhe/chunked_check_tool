@@ -25,8 +25,8 @@ const (
 )
 
 // defaultListCheckpointIntervalSec is list_checkpoint_interval_sec
-// when the config leaves it out: 1 hour.
-const defaultListCheckpointIntervalSec = 3600
+// when the config leaves it out: 30 minutes.
+const defaultListCheckpointIntervalSec = 1800
 
 // defaultCheckCheckpointIntervalSec is check_checkpoint_interval_sec when
 // the config leaves it out: one checkpoint a minute, as for a backup run.
@@ -137,8 +137,8 @@ type Config struct {
 	// The three checkpoint intervals, in the order of the stages: the scan's
 	// snapshot, the check-file mode's checkpoint, the backup mode's.
 	// ListCheckpointIntervalSec is the time between two snapshots of a scan:
-	// a kill -9 loses at most one interval of scan progress. Default 3600 (1 hour);
-	// 0 (absent) = default, negative rejected.
+	// a kill -9 loses at most one interval of scan progress. Default 1800
+	// (30 minutes); 0 (absent) = default, negative rejected.
 	ListCheckpointIntervalSec int64 `yaml:"list_checkpoint_interval_sec"`
 	// CheckCheckpointIntervalSec is the time between two checkpoints of a
 	// -check-file run: each records the last row of the run's list before

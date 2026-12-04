@@ -140,7 +140,7 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
 19. **失败文件即断点，不拦截信号**（断点续传的总体设计；设计文档 `docs/superpowers/specs/2026-11-27-remove-signal-handling-design.md`）：
   - **架构原则**：不做 per-object done-set（十亿级对象的逐对象记账是写放大灾难；probe 幂等；LIST 天然带 marker；append-only 文件 + 每轮新时间戳目录构成检查点。例外是三个 checkpoint：`list_checkpoint.txt`，每个未完成的目录一行，见不变量 20；check-file 模式和备份模式各一个行号，见不变量 30、29）。**每个失败文件有且仅有一个补跑入口**：`list_failed.txt` → `-list-file`；`check_failed.txt`/`mp_check_failed.txt`/`mismatch.txt` → `-check-file`（循环喂回至收敛）；`list_parse_failed.txt` → 人工补 offsets（行里有 key 和服务端返回的原始 ETag，没有 offsets；不补就直接喂 `-check-file` 会进 `parse_failed.txt`）；`backup_failed.txt` → `-backup-file` 自喂；`parse_failed.txt` → 人工；`mp.txt` → 人工补 offsets（同上：不补 offsets，行读不回来）。跨轮逻辑结果 = 各 run 目录并集（`sort -u` 去重），收敛判据 = 最新一轮失败文件为空。check-file 和备份的续跑是例外：续跑不会重试 checkpoint 之前的失败行，所以被杀过几次，就有几个目录的 `check_failed.txt`、`mp_check_failed.txt` 或 `backup_failed.txt` 要各自重试（不变量 30、29）。
   - **进程不拦截任何信号**：没有 `signal.Notify`，Ctrl-C / kill / kill -9 效果相同——立即终止，不执行任何收尾代码（不刷输出缓冲、不写 journal 的最终检查点、不打印汇总）。没有“优雅停机”这一档；续跑能力只来自三样 checkpoint：扫描的 `list_checkpoint.txt`（`-resume-list`，不变量 20）、check-file 模式的 `check_checkpoint.txt`（`-resume-check`，不变量 30）和备份模式的 `backup_checkpoint.txt`（`-resume-backup`，不变量 29）。
-  - **被杀之后怎么续跑**：S3 扫描由 journal 兜底（不变量 20）——损失 ≤ 一个 checkpoint 间隔（`list_checkpoint_interval_sec`，默认 3600 秒，即 1 小时的工作量），恢复入口 `-resume-list`；check-file 模式和备份模式由各自的行号 checkpoint 兜底（`-resume-check`，不变量 30；`-resume-backup`，不变量 29），最多各重做一个间隔（`check_checkpoint_interval_sec`、`backup_checkpoint_interval_sec`，默认都是 60 秒）里处理的行。已写管线的尾部丢失由 writer 周期 Flush 兜底（`outputFlushInterval`=3s，见 §6）：被杀时每文件最多丢最后 ≤3s 的行，末行可能是半行（含失败文件即补跑输入本身）。结果文件平时不 fsync（周期 flush 只防进程被杀）；每次 journal 快照时由 `Output.FlushAndSync` 把结果文件刷盘并 fsync，快照文件自己也是 fsync 之后才改名。这是整机断电之后续跑不漏检的保证（不变量 20）。
+  - **被杀之后怎么续跑**：S3 扫描由 journal 兜底（不变量 20）——损失 ≤ 一个 checkpoint 间隔（`list_checkpoint_interval_sec`，默认 1800 秒，即 30 分钟的工作量），恢复入口 `-resume-list`；check-file 模式和备份模式由各自的行号 checkpoint 兜底（`-resume-check`，不变量 30；`-resume-backup`，不变量 29），最多各重做一个间隔（`check_checkpoint_interval_sec`、`backup_checkpoint_interval_sec`，默认都是 60 秒）里处理的行。已写管线的尾部丢失由 writer 周期 Flush 兜底（`outputFlushInterval`=3s，见 §6）：被杀时每文件最多丢最后 ≤3s 的行，末行可能是半行（含失败文件即补跑输入本身）。结果文件平时不 fsync（周期 flush 只防进程被杀）；每次 journal 快照时由 `Output.FlushAndSync` 把结果文件刷盘并 fsync，快照文件自己也是 fsync 之后才改名。这是整机断电之后续跑不漏检的保证（不变量 20）。
 
 20. **journal：kill -9 / 整机断电后的断点续跑**（`journal.go` 写、`journal_resume.go` 读，spec `docs/superpowers/specs/2026-11-28-overwrite-journal-snapshot-design.md`；思路讲解见 §8）：
   - **启用条件**：不是 `-check-file` / `-backup-file` 的运行——全新扫描、`-list-file` 恢复轮、`-resume-list` 恢复轮都记账（`-list-file` 轮同样长跑、同样会被 kill）。`list_checkpoint.txt` 落输出目录根，每次快照**整体覆盖**上一份，不再追加；恢复后写新时间戳目录的新 journal（`output_dir_timestamp=false` 时续跑轮的 journal 路径和被杀轮是同一个文件，所以快照循环要等种子读完才启动，见下面顺序不变量 ⑤）。
@@ -152,7 +152,7 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
     ③ **一次快照的顺序**（`writeJournalSnapshot`）：锁外打开 `list_checkpoint.txt.tmp` → **锁队列** → 复制进度表（`Snapshot`）→ `Output.FlushAndSync`（排空输出 channel、刷盘、fsync 每个已打开的结果文件）→ 写行到临时文件 → fsync 临时文件 → 改名覆盖 `list_checkpoint.txt` → **解锁** → 关闭临时文件 → fsync 目录。「先复制进度表、后刷结果文件」：`Terminal` 在结果行推入 channel 之后才计数，复制到的每个完成都有对应的结果行在这次 flush 之前入队，刷完就在盘上，之后写出的游标才可信；反过来（先刷后复制），flush 期间落地的完成会进复制而它的结果行可能没被刷到，文件会声称这一页完成，续跑跳过一个没检查的页（`TestWriteJournalSnapshotCopiesTheTrackerBeforeFlushing`）。「结果文件 fsync 之后才写文件、临时文件 fsync 之后才改名、改名是最后一步」：文件出现时它依赖的结果行都已在盘上；断电后 `list_checkpoint.txt` 要么是完整的上一份、要么是完整的新一份，读的人永远看不到半份。目录 fsync 放在解锁之后：它只让改名在断电后也生效，失败只记日志（快照已经在位，丢的只是这次改名，退回上一份完整的）。
     ④ **`journalRun.Stop()`（同步等最后一份快照写完）必须在 `out.Close()` 之前**——`FlushAndSync` 要靠 writer goroutine 应答，Close 之后它们已退出，调用会永久阻塞（§9.1 N1）。
     ⑤ **快照循环和列举 worker 都在种子之后启动，第一份快照同步写**（`StartJournalCheckpoints` 先同步写一份再起循环，`run` 这才 `startListWorkers()`）。第一份同步写，种子当场落盘，不等第一个 tick。循环不能早于种子启动：它启动即写的那份空快照会在 `-resume-list` 要读的快照还没读完时把它覆盖掉（`output_dir_timestamp=false` 时两者是同一个文件）；种子出错时也不能启动，否则一份空快照盖掉那个读不了的文件。列举 worker 不能早启动：一个目录刚入队、它后面的 `listed` 行还没读到，worker 就把这一页的子目录又入了一遍；文件中途有坏行时，前面的目录已经在扫了。
-  - **checkpoint 时机**：三个——种子之后立刻一份（同步；见顺序不变量 ⑤），之后每 `list_checkpoint_interval_sec` 秒一份（配置项，默认 3600；负数启动报错；间隔作为参数传给 `StartJournalCheckpoints`，没有包级变量：`run()` 取配置值，不经 `LoadConfig` 构造的 Config 里它是 0，回退到默认值，测试直接传入自己要的间隔），扫描结束后一份（`Stop()`，在 `out.Close()` 之前）。没有 LIST 失败时，扫描正常结束、队列和进度表都空了，最后的 `list_checkpoint.txt` 是**空文件**，不留 `list_checkpoint.txt.tmp`。每份快照在 run.log 记一行 `journal: snapshot <路径>: queued=N in_flight=M bytes=B took=T`。游标行按 `\x1f` 切分两个转义后的字段，NextMarker 是真实 key 可能含 `|`/`\n`——转义让它们也能逐字节往返。
+  - **checkpoint 时机**：三个——种子之后立刻一份（同步；见顺序不变量 ⑤），之后每 `list_checkpoint_interval_sec` 秒一份（配置项，默认 1800；负数启动报错；间隔作为参数传给 `StartJournalCheckpoints`，没有包级变量：`run()` 取配置值，不经 `LoadConfig` 构造的 Config 里它是 0，回退到默认值，测试直接传入自己要的间隔），扫描结束后一份（`Stop()`，在 `out.Close()` 之前）。没有 LIST 失败时，扫描正常结束、队列和进度表都空了，最后的 `list_checkpoint.txt` 是**空文件**，不留 `list_checkpoint.txt.tmp`。每份快照在 run.log 记一行 `journal: snapshot <路径>: queued=N in_flight=M bytes=B took=T`。游标行按 `\x1f` 切分两个转义后的字段，NextMarker 是真实 key 可能含 `|`/`\n`——转义让它们也能逐字节往返。
   - **出错**：快照在改名之前出任何错（打开或写临时文件、fsync、结果文件 flush 或 fsync 失败——磁盘满等）→ 删掉临时文件、run.log 记一条错误、**上一份快照原样保留、扫描继续**（`snapshotNow`）；被杀后从上一份恢复。日志的尾注分两种：有上一份时是 `the previous snapshot is kept`；这一轮的第一份就失败时没有上一份，是 `no snapshot exists yet`。每失败一次，汇总里的 `journal_snapshot_failed` 加一（第一份和最后一份失败也算）。扫描不受影响、照常做完、退出码不变，别的数字都正常，所以这一行是 `run.log` 之外唯一的迹象：它不是 0 时，这一轮的 `list_checkpoint.txt` 可能是旧的，也可能根本不存在（第一份就失败时），要去 `run.log` 里看 `journal: snapshot` 的错误行。错误以 `flush results: flush` 开头的要格外注意：那是结果文件刷盘失败，那个文件后面的行都写不进去了（§9 的 bufio 条目）。`list_checkpoint.txt.tmp` 被杀时会留下半个，下一次快照打开时截断重写，不用清理。
   - **内存**：进度表只放「已取出、没做完」的目录（数量 ≈ 列举并发度 + LIST 失败的目录），游标越过的页簿记随手丢；`listedPages` 只放被杀时已列未完的页（通常几十条）。两者都不随桶的规模、也不随这一轮做过多少目录增长。队列本身的内存不在其内（spec §7 实测外推：1 亿目录约 3.2 GB，和 journal 无关；把队列放到盘上是预留的优化，这次没做，见 §9.1）。
   - **恢复**（`seedFromJournal`，逐行读、不建全量表）：`discovered` 行 → `Seed`（从头列）；`cursor` 行 → `SeedWithMarker`；`listed` 行 → `Lister.AddListedPage`（「前缀、起始 marker、结束 marker」三元组进小表）。**任何读错误**——打不开、读出错（例如单行超过 1 MiB）、最后一行没有换行（残行：快照只经改名产生，被杀不可能留半行，遇到就是文件被截断过，而缺的尾巴正是排在最后的在途目录）、坏行（含旧 `done` 行）、一个目录行都没有（空文件、或只有 `listed` 行）——都**什么都不扫**：没有列举 worker、没有快照循环，run.log 记一条 `journal: not started because seeding failed`，汇总照常打印，退出码 1，这一轮**不写快照**，原来的文件保持不动（`output_dir_timestamp=false` 时它正是本该被覆盖的那个文件，不能拿空快照盖掉报错所指的文件）。**重列时子目录什么时候跳过**：重列到小表里有的页——同一个前缀、从同一个起始 marker 请求、并且这一页返回的下一页 marker 也和记的一样——页上的子目录不再入队（它们是同一份快照里的行，种子阶段已经入队）；**两头都比**的原因：被杀那一轮只列到它当时的结束位置，续跑时同一页的边界若往后挪了（`max_keys` 调大、两轮之间桶里有删除、分页 bug 时有时无），页的尾巴上是它从没列过的内容，那里的子目录既不在队列也不在进度表，只按起始 marker 认页会把它们一起跳过、整棵漏掉。对不上的页子目录照常入队，最多重复，不会漏；页上的对象照常重新检查（结果文件里出现两次）。**续跑轮自己的第一份快照**是在它的进度表还空着时写的，所以没有 `listed` 行：在它和「重列那些页」之间再被杀，下一次续跑会把那些子目录再入队一次——重复，不是漏。**同一个目录在一轮里可能被列两次**（服务端分页 bug 让同一个子目录在下一页再出现；或续跑时页的边界对不上，子目录被再次入队，而其中有的目录自己已经有了一行）。工具不去重（那要记住所有入过队的目录）；为了保证这样也不漏，进度表给每一页记下**它自己的起始 marker**（`RegisterPage` 的参数，不是上一页的结束 marker），两次列举的页各记各的，快照里的游标和 `listed` 行不会把两次列举混在一起（`TestTrackerKeepsTwoListingsOfOnePrefixApart`）。**对服务端的要求**：跳过要成立，同一个页边界必须返回逐字节相同的 marker——marker 是真实 key，天然成立。续跑不检查 `max_keys` 是否和上一轮相同，只写进文档：要重复最少，就用和被杀那一轮相同的值。**与 `-prefix` 互斥**（journal 即 scope）。
@@ -254,7 +254,7 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
 | `slow_mode_interval_sec` | `60` | 慢速模式下两次请求之间至少隔多少秒（上一项没有发请求时，下一项之前不等）。浮点秒；不配或 0 用默认 60，负值 / NaN / 无穷大启动报错。详见不变量 10 |
 | `dial_timeout` | `10` | 单次 TCP 建连超时（秒）。建连阶段（SYN→SYN-ACK→ACK）上限。黑洞 IP（不路由、不回 RST）OS 默认 SYN 重试 ~75s（macOS）/ ~127s（Linux），默认 10s 兜底；`0` 与不配相同取默认 10。负值启动报错。只控制建连阶段，不影响已建立连接上的请求/响应传输。所有 s3 client 构造（`newWorker`、preflight）共用；TLS 握手另有固定的 10 秒上限（不可配置，`https` 时才用到） |
 | `response_header_timeout` | `30` | 等服务端响应头超时（秒）：请求发出后等服务端响应头（status line + headers）的上限，不含响应体传输。所有请求共用它，LIST、HEAD、GET 在代码里都没有别的超时。不配是 30；**写 0 表示不限时**；负值启动报错。注意 SDK 对同一次请求会自己先尝试 3 次、每次到这个时间被切断，所以节点不应答时一次请求要到约 3 倍这个时间之后才报错，报错原样返回给调用方（默认 30，约 90 秒）。2026-12-02 之前默认是 0，HEAD 和 GET 另有代码里写死的 30 秒。 |
-| `list_checkpoint_interval_sec` | `3600` | journal 快照间隔（秒）。扫描每隔该值把扫描进度写一次 `list_checkpoint.txt`，被 kill -9 后最多重做一个间隔的进度（不变量 20）。每份快照把所有未完成的目录整体重写一遍并 fsync。间隔越小，被杀后重做越少，写盘越多。负值启动报错。烟囱测试要缩短间隔，直接在 cfg 里改这一项（§7.5） |
+| `list_checkpoint_interval_sec` | `1800` | journal 快照间隔（秒）。扫描每隔该值把扫描进度写一次 `list_checkpoint.txt`，被 kill -9 后最多重做一个间隔的进度（不变量 20）。每份快照把所有未完成的目录整体重写一遍并 fsync。间隔越小，被杀后重做越少，写盘越多。负值启动报错。烟囱测试要缩短间隔，直接在 cfg 里改这一项（§7.5） |
 | `backup_checkpoint_interval_sec` | `60` | 备份模式写 checkpoint 的间隔（秒）。每隔这么久，先把结果文件刷盘并 fsync，再把「清单里这个行号之前的行都已处理完」记进结果目录的 `backup_checkpoint.txt`；备份被 kill -9 后 `-resume-backup` 从这个行号之后接着备份，最多重做一个间隔里处理的行（不变量 29）。每次只刷几个结果文件，所以间隔可以比 journal 短得多。0 与不配相同取默认 60，负值启动报错 |
 | `check_checkpoint_interval_sec` | `60` | check-file 模式（`-check-file`、`-resume-check`）写 checkpoint 的间隔（秒），规则同 `backup_checkpoint_interval_sec`：每隔这么久，先把结果文件刷盘并 fsync，再把行号记进结果目录（`output_dir`）的 `check_checkpoint.txt`；check-file 运行被 kill -9 后 `-resume-check` 从这个行号之后接着查，最多重做一个间隔里处理的行（不变量 30）。0 与不配相同取默认 60，负值启动报错 |
 | `progress_interval_sec` | `10` | 进度行间隔（秒）。独立的 ticker 每隔这么久打一行，与 worker 数量、处理速度无关。浮点数（测试用毫秒级间隔）；0 与不配相同取默认 10，负值、NaN、无穷大启动报错。2026-12-02 之前叫 `progress_interval`（每个 worker 每处理多少个对象打一行，默认 5000）；旧配置里的那个键现在被忽略。详见不变量 28 |
@@ -294,7 +294,7 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
 | `mismatch.txt` | HEAD 的 ETag 和行里不一样的原始行（对象在写这一行之后被改写过） | `-backup-file`：HEAD 的 ETag ≠ 行里的 ETag，类型不同只是其中一种；不中转；可直喂 `-check-file` 重查当前状态 |
 | `backup_list.txt` | 本轮打算备份的清单：`-backup-file` 时是输入文件的副本，`-resume-backup` 时是上一轮清单里没做完的行 | 每一轮备份运行开始时（`backup_output_dir` 里）。先写成 `.tmp`、fsync，删掉目录里的 `backup_checkpoint.txt`，再改名；见不变量 29 |
 | `backup_checkpoint.txt` | 一个行号 N：本轮清单的第 1 行到第 N 行都已处理完（成功、失败、mismatch、坏行都算） | 备份运行每隔 `backup_checkpoint_interval_sec` 写一次，全部做完后再写最后一次；每次都先把结果文件刷盘，写成功后 run.log 记一行 `backup: checkpoint <路径>: row N`。`-resume-backup` 从第 N+1 行接着备份；见不变量 29 |
-| `list_checkpoint.txt` | 扫描进度快照：`discovered\x1f<prefix>` / `cursor\x1f<prefix>\x1f<marker>` / `listed\x1f<prefix>\x1f<起始 marker>\x1f<结束 marker>`（覆盖式：每 `list_checkpoint_interval_sec` 秒（默认 3600）把所有未完成的目录整体重写一遍——先是队列里的目录，再是每个在途目录自己的那一行和它的 `listed` 行；每个目录自己的那一行通常只出现一次（例外见 §8.7），`listed` 是附加行；server 字段 `escapeServerField` 转义；没有 LIST 失败时，扫描正常结束留下的也是空文件） | 不是 `-check-file` / `-backup-file` 的运行（含 -list-file / -resume-list 恢复轮）；恢复 = `-resume-list` 直喂（逐行读，不建全量表）；详见不变量 20 |
+| `list_checkpoint.txt` | 扫描进度快照：`discovered\x1f<prefix>` / `cursor\x1f<prefix>\x1f<marker>` / `listed\x1f<prefix>\x1f<起始 marker>\x1f<结束 marker>`（覆盖式：每 `list_checkpoint_interval_sec` 秒（默认 1800）把所有未完成的目录整体重写一遍——先是队列里的目录，再是每个在途目录自己的那一行和它的 `listed` 行；每个目录自己的那一行通常只出现一次（例外见 §8.7），`listed` 是附加行；server 字段 `escapeServerField` 转义；没有 LIST 失败时，扫描正常结束留下的也是空文件） | 不是 `-check-file` / `-backup-file` 的运行（含 -list-file / -resume-list 恢复轮）；恢复 = `-resume-list` 直喂（逐行读，不建全量表）；详见不变量 20 |
 | `list_checkpoint.txt.tmp` | 正在写的快照：写完、fsync 之后改名覆盖 `list_checkpoint.txt`；只在写快照的时候存在 | 写快照时被 kill 会留下半个，不影响续跑（续跑只读 `list_checkpoint.txt`），下一次快照打开时截断重写 |
 | `check_list.txt` | check-file 模式本轮的清单：`-check-file` 时是输入文件的副本，`-resume-check` 时是上一轮清单里没做完的行（根目录，即 `output_dir` 下） | 每一轮 check-file 运行开始时。先写成 `.tmp`、fsync，删掉目录里的 `check_checkpoint.txt`，再改名；见不变量 30 |
 | `check_checkpoint.txt` | check-file 模式的 checkpoint：一个行号 N，本轮清单的第 1 行到第 N 行都已处理完（成功、失败、`mp.txt`、坏行都算） | check-file 运行每隔 `check_checkpoint_interval_sec` 写一次，全部做完后再写最后一次；每次都先把结果文件刷盘。`-resume-check` 从第 N+1 行接着查；见不变量 30 |
@@ -642,8 +642,8 @@ check-file 模式（`-check-file`、`-resume-check`）定期写 checkpoint，被
 #   —— mc cp --recursive . 会把 "." 目录本身嵌一层，实际键为 000multi/000multi/obj_*，无碍
 # cfg 需 is_success_log: true（完备性并集要 ok_objects.txt 的逐对象行）
 
-# 本地 minio 太快，默认 3600 秒的 tick 永远等不到：cfg-kill.yaml 里把
-# list_checkpoint_interval_sec 设为 1（负值启动报错；不配 = 默认 3600 秒）
+# 本地 minio 太快，默认 1800 秒的 tick 永远等不到：cfg-kill.yaml 里把
+# list_checkpoint_interval_sec 设为 1（负值启动报错；不配 = 默认 1800 秒）
 # 要让 kill 落在扫描中途：17k 对象在本地 minio 上几秒就扫完，check_concurrency 调低拉长运行
 /tmp/chunked_check_tool -c cfg-kill.yaml -bkt testbucket > /tmp/chunked-e2e/kill.log 2>&1 &
 PID=$!; sleep 3; kill -9 $PID; wait $PID; echo "exit=$?"    # 期望 137
@@ -820,7 +820,7 @@ listed\x1fc/\x1fT2\x1fT3
 每写一次叫一次快照（checkpoint），有三个时机：
 
 1. 种子放进队列之后立刻写一次（同步，种子当场落盘）。
-2. 之后每隔 `list_checkpoint_interval_sec` 秒写一次，默认 3600，即 1 小时。
+2. 之后每隔 `list_checkpoint_interval_sec` 秒写一次，默认 1800，即 30 分钟。
 3. 扫描结束时写一次。没有 LIST 失败时，这时队列和进度表都空了，`list_checkpoint.txt` 是空文件——扫完的轮次留下一个空的 `list_checkpoint.txt` 是正常的。有 LIST 失败的目录时，它们留在进度表里，出现在这最后一份文件中（见 §8.2）。
 
 每次写的都是**完整状态**：队列里每个目录一行，然后每个在途目录一行、紧跟它的 `listed` 行。上一份整体被覆盖，不积累。
@@ -904,9 +904,9 @@ listed\x1fc/\x1fT2\x1fT3
 
 每份快照把整个文件重写一遍。文件大小由没做完的目录数决定：按 10 个字符的目录名、每行 22 字节算，1 亿目录约 2.2 GB（目录名 30 个字符时约 4.2 GB；spec §7 的实测外推，1 亿的规模没有实测）。在「目录很多、每个目录里对象很少」的桶上，一页 LIST 列出 1000 个子目录而 worker 一次只消化一个目录，队列开始后不久就涨到接近全部的目录数，几乎每一份快照都是满的。
 
-写一份的时间，两个来源的实测都已含文件的 fsync：本机单测（`TestWriteJournalSnapshotWritesStraightFromTheQueue`）20 万行 4.4 MB 用 16–27 ms，约 160–270 MB/s；真实二进制 100 万行 24 MB 用 78 ms，约 308 MB/s（§7.5 末尾的实跑记录，当时的行是 24 字节）。按这两个速率外推（**外推，不是实测**），1 亿行约 2.2 GB 要 7–14 秒；这段时间列举是停着的（检查不受影响）。默认 1 小时一次，占比很小。
+写一份的时间，两个来源的实测都已含文件的 fsync：本机单测（`TestWriteJournalSnapshotWritesStraightFromTheQueue`）20 万行 4.4 MB 用 16–27 ms，约 160–270 MB/s；真实二进制 100 万行 24 MB 用 78 ms，约 308 MB/s（§7.5 末尾的实跑记录，当时的行是 24 字节）。按这两个速率外推（**外推，不是实测**），1 亿行约 2.2 GB 要 7–14 秒；这段时间列举是停着的（检查不受影响）。默认 30 分钟一次，占比很小。
 
-写盘的总量等于快照份数乘以每份的大小，间隔是唯一的调节手段：1 亿目录扫 24 小时，间隔 3600 秒（默认）约 24 份、约 53 GB，被杀后最多重做 1 小时；间隔 600 秒约 144 份、约 317 GB，最多重做 10 分钟。
+写盘的总量等于快照份数乘以每份的大小，间隔是唯一的调节手段：1 亿目录扫 24 小时，间隔 1800 秒（默认）约 48 份、约 106 GB，被杀后最多重做 30 分钟；间隔 3600 秒约 24 份、约 53 GB，最多重做 1 小时；间隔 600 秒约 144 份、约 317 GB，最多重做 10 分钟。
 
 没有 LIST 失败的目录时，扫完之后 `list_checkpoint.txt` 是空文件；有失败时，失败的目录留在这最后一份里（见 §8.4）。写快照的那段时间里（1 亿行约 7 到 14 秒）新旧两个文件并存，约 4.4 GB。
 
