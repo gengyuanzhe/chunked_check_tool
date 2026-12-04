@@ -27,6 +27,7 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_arm64 .
 ./chunked_check_tool -c config.yaml -bkt mybucket
 ./chunked_check_tool -c config.yaml -bkt mybucket -prefix data/2026/
 ./chunked_check_tool -c config.yaml -bkt mybucket -check-file retry.txt   # 重查失败对象（check_failed/mp_check_failed/mismatch 的统一重试入口）
+./chunked_check_tool -c config.yaml -bkt mybucket -resume-check <out_<时间戳>>  # check-file 被中断后，从那一轮结果目录的 checkpoint 接着检查（见「check-file 被中断后的续跑」）
 ./chunked_check_tool -c config.yaml -bkt mybucket -backup-file list.txt  # 损坏对象备份，不校验直接中转（见 ## backup-file 模式）
 ./chunked_check_tool -c config.yaml -bkt mybucket -resume-backup <backup_out_<时间戳>>  # 备份被中断后，从那一轮结果目录的 checkpoint 接着备份（见「备份被中断后的续跑」）
 ./chunked_check_tool -c config.yaml -bkt mybucket -list-file <list_failed.txt>  # 从上次列举失败的断点续跑
@@ -40,7 +41,8 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_arm64 .
 | `-c` | 是 | 配置文件路径                                                       |
 | `-bkt` | 是 | 桶名                                                               |
 | `-prefix` | 否 | 列举前缀，默认空（整个桶）                                         |
-| `-check-file` | 否 | 重查文件路径；mixed 格式（`bkt\x1fkey\x1f<etag>` 普通行 / `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff...` 多段行），即 check_failed.txt + mp_check_failed.txt + mismatch.txt 的统一重试载体；需 `is_check=true`（见 `## check-file 模式`） |
+| `-check-file` | 否 | 重查文件路径；mixed 格式（`bkt\x1fkey\x1f<etag>` 普通行 / `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff...` 多段行），即 check_failed.txt + mp_check_failed.txt + mismatch.txt 的统一重试载体；需 `is_check=true`。运行时在结果目录里留下清单副本和 checkpoint，被杀后可用 `-resume-check` 续跑（见 `## check-file 模式`） |
+| `-resume-check` | 否 | 续跑被中断的 check-file 运行：上一轮 `-check-file` 或 `-resume-check` 运行的结果目录。工具从那一轮 checkpoint 之后的那一行接着检查；与其他文件 flag 互斥，需 `is_check=true`（见「check-file 被中断后的续跑」） |
 | `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 之后先比 ETag + 中转 + ETag 终验，**不探测损坏**；需配置 `backup_bucket`（见 `## backup-file 模式`） |
 | `-resume-backup` | 否 | 续跑被中断的备份：上一轮 `-backup-file` 或 `-resume-backup` 运行的结果目录。工具从那一轮 checkpoint 之后的那一行接着备份；与其他文件 flag 互斥。需配置 `backup_bucket` 和 `backup_output_dir`（见「备份被中断后的续跑」） |
 | `-list-file` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1f<marker>`（第一页失败时为单字段 `prefix`），工具按 `(prefix, marker)` 重新 seed 进 BFS 队列，从失败那一页的 marker 续页，避免重复枚举已成功的前几页 |
@@ -83,6 +85,7 @@ dial_timeout: 10                    # 单次 TCP 建连超时秒数（黑洞 IP 
 response_header_timeout: 30          # 等服务端响应头超时秒数：LIST/HEAD/GET 共用的唯一超时，默认 30，0=不限时，负值报错
 list_checkpoint_interval_sec: 3600 # journal 快照间隔秒数（扫描每隔这么久把所有未完成的目录整体重写一遍 list_checkpoint.txt 并 fsync；默认 3600，即 1 小时，负值报错；间隔越小被杀后重做越少、写盘越多）
 backup_checkpoint_interval_sec: 60  # 备份模式写 checkpoint 的间隔秒数（备份被中断后，-resume-backup 最多重做一个间隔里处理的行；默认 60，负值报错）
+check_checkpoint_interval_sec: 60  # check-file 模式写 checkpoint 的间隔秒数（check-file 被中断后，-resume-check 最多重做一个间隔里处理的行；默认 60，负值报错）
 progress_interval_sec: 10            # 进度行间隔（秒）：每隔这么久打一行进度，默认 10；负值报错
 inflight_threshold_sec: 10           # 一个请求发出多少秒还没返回，就在进度行后面点名它的 worker；默认 10，负值报错
 obj_ch_capacity: 0                  # lister→checker channel 容量；0=max(check_concurrency*4, 2000)
@@ -115,6 +118,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | `response_header_timeout` | `30` | 等服务端响应头超时（秒）：请求发出后等服务端响应头的上限，不含响应体传输。节点收下请求后不应答，过了这么久这次尝试就放弃。所有请求共用它，LIST、HEAD、GET 在代码里都没有别的超时。不配是 30；写 0 表示不限时；负值启动报错。SDK 对同一次请求会自己先尝试 3 次、每次到这个时间被切断，所以一次请求要到约 3 倍这个时间之后才报错（默认约 90 秒；报错原样返回给调用方，不换节点重试） |
 | `list_checkpoint_interval_sec` | `3600` | journal 快照间隔（秒）：扫描每隔该值把扫描进度写一次 `list_checkpoint.txt`，被 kill -9 后最多重做一个间隔的进度。`list_checkpoint.txt` 是覆盖式快照，只有还没做完的目录；每份快照把所有未完成的目录整体重写一遍并 fsync。间隔越小重做越少、写盘越多；负值启动报错 |
 | `backup_checkpoint_interval_sec` | `60` | 备份模式写 checkpoint 的间隔（秒）：每隔该值，先把结果文件写到磁盘，再把「清单里这个行号之前的行都已处理完」记进结果目录的 `backup_checkpoint.txt`。备份被 kill -9 后，`-resume-backup` 从这个行号之后接着备份，最多重做一个间隔里处理的行。间隔越短重做的越少；0 与不配相同取默认 60，负值启动报错 |
+| `check_checkpoint_interval_sec` | `60` | check-file 模式写 checkpoint 的间隔（秒）：每隔该值，先把结果文件写到磁盘，再把行号记进结果目录的 `check_checkpoint.txt`。check-file 运行被 kill -9 后，`-resume-check` 从这个行号之后接着检查，最多重做一个间隔里处理的行。0 与不配相同取默认 60，负值启动报错。2026-12-04 之前这个键是扫描快照的间隔（现名 `list_checkpoint_interval_sec`），含义已变 |
 | `progress_interval_sec` | `10` | 进度行间隔（秒）：独立的定时器每隔这么久打一行进度，与 worker 数量、处理速度无关（见下方「进度行」）。0 与不配相同取默认 10，负值、NaN、无穷大启动报错。2026-12-02 之前叫 `progress_interval`（每个 worker 每处理多少个对象打一行）；旧配置里的那个键现在被忽略 |
 | `inflight_threshold_sec` | `10` | 一个请求发出多少秒还没返回，进度行后面就点名它的 worker（`inflight:` 行，见「进度行」）。0 与不配相同取默认 10，负值、NaN、无穷大启动报错 |
 
@@ -162,7 +166,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 **收敛重试**：本模式自己也会产出更小的 `check_failed.txt` / `mp_check_failed.txt`（瞬时故障恢复后重试即可清零），循环喂回直到为空。对象在检查后被改写导致的 `mismatch.txt`（backup 模式产出）同样喂本模式重查。判断一轮是否做完，除了看失败文件，还要看退出码是 0：退出码 1 表示那一轮的输入没读完，失败文件为空也不算收敛。
 
-**中断恢复**：本模式没有快照，中断后重跑同一输入文件即可（检查幂等）。输入很大时用差集只重跑没有定论的对象，见下方「kill -9 后的续跑」。
+**中断恢复**：本模式有 checkpoint，被中断后用 `-resume-check <被杀那一轮的结果目录>` 接着检查，见下方「check-file 被中断后的续跑」。
 
 ## backup-file 模式
 
@@ -222,9 +226,32 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 - **续跑之前确认上一轮的进程已经退出。** `output_dir_timestamp: false` 时，上一轮如果其实还在运行，它会在续跑这一轮换掉清单之后继续写自己的 checkpoint；之后再续跑就会跳过新清单里没处理过的行。
 - `output_dir_timestamp: false` 时各轮共用一个结果目录，同样可以续跑。
 
-### kill -9 后的续跑（`-check-file`）
+### check-file 被中断后的续跑（`-resume-check`）
 
-`-check-file` 模式没有 checkpoint，也不记录输入读到哪一行。进程被 `kill -9` 或 OOM 杀掉后，用"原输入减去已有定论的对象"得到重跑输入：
+`-check-file` 运行在它的结果目录（`output_dir`）里留下两样东西：
+
+- `check_list.txt`：本轮的清单。`-check-file` 时是输入文件的副本；`-resume-check` 时是上一轮清单里没做完的部分。
+- `check_checkpoint.txt`：一个行号，表示本轮清单从第 1 行到这一行都已处理完（检查成功、检查失败、坏行都算处理完）。每隔 `check_checkpoint_interval_sec`（默认 60 秒）写一次，全部做完后再写最后一次；每次都先把结果文件写到磁盘。
+
+进程被 `kill -9` 或 OOM 杀掉后，指定被杀那一轮的结果目录：
+
+```bash
+# 被杀那一轮的结果目录：output_dir（output_dir_timestamp=true 时为 output_dir_<时间戳>）
+./chunked_check_tool -c config.yaml -bkt <bucket> -resume-check <被杀那一轮的结果目录>
+```
+
+工具读出上一轮的 checkpoint，把上一轮清单里这个行号之后的行写成本轮的 `check_list.txt`，然后开始检查。续跑的这一轮自己也会留下清单和 checkpoint，再次被杀时把它的结果目录传给 `-resume-check` 即可。
+
+- **checkpoint 之前的行不再处理。** 检查失败的行留在被杀的那一轮目录的 `check_failed.txt`（多段对象在 `mp_check_failed.txt`）里，续跑不会重试它们：每个被杀轮次的目录都要各自用 `-check-file <目录>/check_failed.txt` 重试一次。
+- **checkpoint 之后已经处理过的行会再做一遍。** 结果不变。重复的量最多是一个间隔（`check_checkpoint_interval_sec`，默认 60 秒）里处理的行。
+- **每写成功一次 checkpoint，`run.log` 里有一行** `check: checkpoint <结果目录>/check_checkpoint.txt: row N`。被杀之后看这种行的最后一行，就知道 checkpoint 到了第几行。
+- **续跑之前确认上一轮的进程已经退出。** `output_dir_timestamp: false` 时，上一轮如果其实还在运行，它会在续跑这一轮换掉清单之后继续写自己的 checkpoint；之后再续跑就会跳过新清单里没处理过的行。
+- **被杀那一轮的目录里没有 `check_list.txt`**、只有 `check_list.txt.tmp`：那一轮在复制完清单之前就被杀了。用原始清单重新运行 `-check-file`。
+- **`check_checkpoint.txt` 的内容不是行号**（例如整机断电之后它成了空文件）：报错退出。删掉这个文件再续跑，会从清单的第 1 行重做，不会漏。
+
+#### 没有 checkpoint 的旧运行：按 key 求差集
+
+2026-12-04 之前被杀的 `-check-file` 运行没有 checkpoint，也不记录输入读到哪一行。对它们，用"原输入减去已有定论的对象"得到重跑输入：
 
 - **按 key 过滤**：只比每行的第 2 个字段（同一个桶内，key 唯一确定对象）。
 - **只有有定论的结果算完成**，其余的行留在重跑输入里：算完成的是 `_unknown/` 下的 `ok_objects.txt`、`ok_mp.txt`、`corrupted_objects.txt`、`corrupted_mp.txt`；不算完成的是 `mp.txt`、`check_failed.txt`、`mp_check_failed.txt`、`parse_failed.txt`。
@@ -283,6 +310,8 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 ├── mismatch.log                # 上一行的结构化诊断：line_is_multipart/line_etag/head_etag/head_size/reason（-backup-file 模式）
 ├── backup_list.txt             # 本轮打算备份的清单：-backup-file 时是输入文件的副本，-resume-backup 时是上一轮清单里没做完的部分（备份模式）
 ├── backup_checkpoint.txt       # 一个行号：本轮清单的第 1 行到这一行都已处理完；被杀后 -resume-backup 从下一行接着备份（备份模式）
+├── check_list.txt              # check-file 模式本轮的清单：-check-file 时是输入文件的副本，-resume-check 时是上一轮清单里没做完的部分（check-file 模式）
+├── check_checkpoint.txt        # 一个行号：本轮清单的第 1 行到这一行都已处理完；被杀后 -resume-check 从下一行接着检查（check-file 模式）
 └── <ownerID>/                  # OwnerID 为空（含全部文件输入模式）时落到 _unknown/
     ├── corrupted_objects.txt   # 损坏普通对象：key + ETag（Range GET 命中 chunk-signature/trailer）
     ├── ok_objects.txt          # 正常普通对象：key + ETag（主扫描 is_success_log=true 时；-check-file 恒写）
@@ -318,7 +347,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 
 - S3 扫描：`-resume-list <被杀那一轮的目录>`，最多重做一个快照间隔的进度（默认 1 小时，见 `list_checkpoint_interval_sec`）。`list_checkpoint.txt` 是覆盖式快照，只有还没做完的目录，每次快照整体重写并 fsync（整机断电也能续跑）。续跑要用和被杀那一轮相同的 `max_keys`：不同的话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）
 - 备份（`-backup-file`、`-resume-backup`）：`-resume-backup <被杀那一轮的结果目录>`，从那一轮 checkpoint 之后的那一行接着备份，最多重做一个间隔（默认 60 秒，见 `backup_checkpoint_interval_sec`）里处理的行（见上文「备份被中断后的续跑」）
-- `-check-file`：重跑原输入文件，或用结果文件求差集只跑没有定论的对象（见上文「kill -9 后的续跑」）
+- check-file（`-check-file`、`-resume-check`）：`-resume-check <被杀那一轮的结果目录>`，从那一轮 checkpoint 之后的那一行接着检查，最多重做一个间隔（默认 60 秒，见 `check_checkpoint_interval_sec`）里处理的行（见上文「check-file 被中断后的续跑」）
 
 S3 扫描的汇总最后一行是 `journal_snapshot_failed: N`，即这一轮写快照失败的次数。不是 0 时到 `run.log` 里找 `journal: snapshot` 的错误行：这一轮的 `list_checkpoint.txt` 可能是旧的，也可能根本不存在。
 
