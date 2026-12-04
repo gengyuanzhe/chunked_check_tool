@@ -29,18 +29,19 @@ func TestCommandLineNamesTheRetryAndResumeFlags(t *testing.T) {
 	cfgPath := filepath.Join(work, "cfg.yaml")
 	writeKillConfig(t, cfgPath, "127.0.0.1:1", filepath.Join(work, "out"), 1000)
 
-	for _, tc := range []struct{ flag, file, setting string }{
-		{"-list-file", "list_failed.txt", "list_file"},
-		{"-resume-list", "list_checkpoint.txt", "resume_list"},
+	// -list-file names a file; -resume-list names the result directory of the
+	// scan it goes on from.
+	for _, tc := range []struct{ flag, arg, setting string }{
+		{"-list-file", filepath.Join(work, "list_failed.txt"), "list_file"},
+		{"-resume-list", work, "resume_list"},
 	} {
-		file := filepath.Join(work, tc.file)
-		r := startKillRound(t, work, tc.flag, "-c", cfgPath, "-bkt", "bkt", tc.flag, file)
+		r := startKillRound(t, work, tc.flag, "-c", cfgPath, "-bkt", "bkt", tc.flag, tc.arg)
 		waitExit(t, r)
 		out := r.output()
 		if code := r.state.ExitCode(); code != 1 {
 			t.Errorf("%s: exit code %d, want 1 (the run starts and stops at the preflight). Output:\n%s", tc.flag, code, out)
 		}
-		for _, want := range []string{"\n    " + tc.setting + ": " + file + "\n", "run: preflight: endpoint "} {
+		for _, want := range []string{"\n    " + tc.setting + ": " + tc.arg + "\n", "run: preflight: endpoint "} {
 			if !strings.Contains(out, want) {
 				t.Errorf("%s: output missing %q\nfull:\n%s", tc.flag, want, out)
 			}

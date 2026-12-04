@@ -42,7 +42,7 @@ b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:<base64>\r\n\r\n
 - 列举失败、校验失败分别落不同文件。
 - 支持几十亿对象规模，内存有界，背压自调节。探测矩阵与双 regex 细则见不变量 16。
 
-list+check 主模式之外，还有三个各拿一个失败文件做重试的模式，flag 名都带 `-file`（互斥，组成补跑流水线，见不变量 19）：`-list-file`（读上一轮 `list_failed.txt` 的 `prefix\x1f<marker>` 行，从每个失败页续列，仍是一次 S3 扫描）、`-check-file`（mixed 格式重查 check_failed/mp_check_failed/mismatch，HEAD 之后先比 ETag）、`-backup-file`（mixed 格式，HEAD 之后先比 ETag + 中转 + ETag 终验，**不探测损坏**）。下文的「文件输入模式」只指 `-check-file` 和 `-backup-file`。`-backup-file` 运行被杀之后，用 `-resume-backup <上一轮的结果目录>` 从它的 checkpoint 接着备份（不变量 29）；扫描（全新扫描或 `-list-file` 轮）被杀之后，用 `-resume-list <那一轮的 list_checkpoint.txt>` 接着扫（不变量 20）。
+list+check 主模式之外，还有三个各拿一个失败文件做重试的模式，flag 名都带 `-file`（互斥，组成补跑流水线，见不变量 19）：`-list-file`（读上一轮 `list_failed.txt` 的 `prefix\x1f<marker>` 行，从每个失败页续列，仍是一次 S3 扫描）、`-check-file`（mixed 格式重查 check_failed/mp_check_failed/mismatch，HEAD 之后先比 ETag）、`-backup-file`（mixed 格式，HEAD 之后先比 ETag + 中转 + ETag 终验，**不探测损坏**）。下文的「文件输入模式」只指 `-check-file` 和 `-backup-file`。`-backup-file` 运行被杀之后，用 `-resume-backup <上一轮的结果目录>` 从它的 checkpoint 接着备份（不变量 29）；扫描（全新扫描或 `-list-file` 轮）被杀之后，用 `-resume-list <那一轮的结果目录>` 接着扫（不变量 20）。
 
 **不在本工具范围**：修复损坏对象（另行处理）。
 
@@ -150,7 +150,7 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
     ② **取出即登记**：worker 从队列取走一个目录，就在 `Queue.Pop` 的回调里（`Lister.onStart` → `StartPrefix`）把它登记进进度表。回调在**队列锁内、条目离开队列之后**执行，快照也要先拿队列锁，所以快照看到的每个目录只有两种可能：还在队列里，或者已在进度表里——不存在「刚被取走、还没登记」的中间状态（否则这一刻的快照丢掉这个目录和它下面的一切）。加锁顺序固定为**先队列、后进度表**，进度表的其他操作不碰队列。锁住期间列举 worker 停在取目录或放目录那一步，检查 worker 不受影响（不碰队列锁）；进度行照常打印，因为 `Queue.Len` 读的是不加锁的计数器。
     ③ **一次快照的顺序**（`writeJournalSnapshot`）：锁外打开 `list_checkpoint.txt.tmp` → **锁队列** → 复制进度表（`Snapshot`）→ `Output.FlushAndSync`（排空输出 channel、刷盘、fsync 每个已打开的结果文件）→ 写行到临时文件 → fsync 临时文件 → 改名覆盖 `list_checkpoint.txt` → **解锁** → 关闭临时文件 → fsync 目录。「先复制进度表、后刷结果文件」：`Terminal` 在结果行推入 channel 之后才计数，复制到的每个完成都有对应的结果行在这次 flush 之前入队，刷完就在盘上，之后写出的游标才可信；反过来（先刷后复制），flush 期间落地的完成会进复制而它的结果行可能没被刷到，文件会声称这一页完成，续跑跳过一个没检查的页（`TestWriteJournalSnapshotCopiesTheTrackerBeforeFlushing`）。「结果文件 fsync 之后才写文件、临时文件 fsync 之后才改名、改名是最后一步」：文件出现时它依赖的结果行都已在盘上；断电后 `list_checkpoint.txt` 要么是完整的上一份、要么是完整的新一份，读的人永远看不到半份。目录 fsync 放在解锁之后：它只让改名在断电后也生效，失败只记日志（快照已经在位，丢的只是这次改名，退回上一份完整的）。
     ④ **`journalRun.Stop()`（同步等最后一份快照写完）必须在 `out.Close()` 之前**——`FlushAndSync` 要靠 writer goroutine 应答，Close 之后它们已退出，调用会永久阻塞（§9.1 N1）。
-    ⑤ **快照循环和列举 worker 都在种子之后启动，第一份快照同步写**（`StartJournalCheckpoints` 先同步写一份再起循环，`run` 这才 `startListWorkers()`）。第一份同步写，种子当场落盘，不等第一个 tick。循环不能早于种子启动：它启动即写的那份空快照会在 `-resume-list` 文件还没读完时把它覆盖掉（`output_dir_timestamp=false` 时两者是同一个文件）；种子出错时也不能启动，否则一份空快照盖掉那个读不了的文件。列举 worker 不能早启动：一个目录刚入队、它后面的 `listed` 行还没读到，worker 就把这一页的子目录又入了一遍；文件中途有坏行时，前面的目录已经在扫了。
+    ⑤ **快照循环和列举 worker 都在种子之后启动，第一份快照同步写**（`StartJournalCheckpoints` 先同步写一份再起循环，`run` 这才 `startListWorkers()`）。第一份同步写，种子当场落盘，不等第一个 tick。循环不能早于种子启动：它启动即写的那份空快照会在 `-resume-list` 要读的快照还没读完时把它覆盖掉（`output_dir_timestamp=false` 时两者是同一个文件）；种子出错时也不能启动，否则一份空快照盖掉那个读不了的文件。列举 worker 不能早启动：一个目录刚入队、它后面的 `listed` 行还没读到，worker 就把这一页的子目录又入了一遍；文件中途有坏行时，前面的目录已经在扫了。
   - **checkpoint 时机**：三个——种子之后立刻一份（同步；见顺序不变量 ⑤），之后每 `list_checkpoint_interval_sec` 秒一份（配置项，默认 3600；负数启动报错；间隔作为参数传给 `StartJournalCheckpoints`，没有包级变量：`run()` 取配置值，不经 `LoadConfig` 构造的 Config 里它是 0，回退到默认值，测试直接传入自己要的间隔），扫描结束后一份（`Stop()`，在 `out.Close()` 之前）。没有 LIST 失败时，扫描正常结束、队列和进度表都空了，最后的 `list_checkpoint.txt` 是**空文件**，不留 `list_checkpoint.txt.tmp`。每份快照在 run.log 记一行 `journal: snapshot <路径>: queued=N in_flight=M bytes=B took=T`。游标行按 `\x1f` 切分两个转义后的字段，NextMarker 是真实 key 可能含 `|`/`\n`——转义让它们也能逐字节往返。
   - **出错**：快照在改名之前出任何错（打开或写临时文件、fsync、结果文件 flush 或 fsync 失败——磁盘满等）→ 删掉临时文件、run.log 记一条错误、**上一份快照原样保留、扫描继续**（`snapshotNow`）；被杀后从上一份恢复。日志的尾注分两种：有上一份时是 `the previous snapshot is kept`；这一轮的第一份就失败时没有上一份，是 `no snapshot exists yet`。每失败一次，汇总里的 `journal_snapshot_failed` 加一（第一份和最后一份失败也算）。扫描不受影响、照常做完、退出码不变，别的数字都正常，所以这一行是 `run.log` 之外唯一的迹象：它不是 0 时，这一轮的 `list_checkpoint.txt` 可能是旧的，也可能根本不存在（第一份就失败时），要去 `run.log` 里看 `journal: snapshot` 的错误行。错误以 `flush results: flush` 开头的要格外注意：那是结果文件刷盘失败，那个文件后面的行都写不进去了（§9 的 bufio 条目）。`list_checkpoint.txt.tmp` 被杀时会留下半个，下一次快照打开时截断重写，不用清理。
   - **内存**：进度表只放「已取出、没做完」的目录（数量 ≈ 列举并发度 + LIST 失败的目录），游标越过的页簿记随手丢；`listedPages` 只放被杀时已列未完的页（通常几十条）。两者都不随桶的规模、也不随这一轮做过多少目录增长。队列本身的内存不在其内（spec §7 实测外推：1 亿目录约 3.2 GB，和 journal 无关；把队列放到盘上是预留的优化，这次没做，见 §9.1）。
@@ -212,7 +212,7 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
 -backup-file <path># 备份列表文件，可选；HEAD 之后先比 ETag+中转+ETag 终验，不探测损坏（与其他文件 flag 互斥，需配置 backup_bucket + backup_output_dir）
 -resume-backup <dir> # 续跑被中断的备份，可选；上一轮 -backup-file 或 -resume-backup 运行的结果目录：从那一轮 checkpoint 之后的那一行接着备份（与其他文件 flag 互斥，需配置 backup_bucket + backup_output_dir；不经过 run()，见不变量 29）
 -list-file <path># 断点续跑文件，可选；读 list_failed.txt 格式 `prefix\x1f<marker>` 把 (prefix, marker) seed 进 BFS（与其他文件 flag 互斥）
--resume-list <path> # kill -9 断点续跑文件，可选；上一轮被 kill -9 的运行留下的 list_checkpoint.txt：把那一轮没做完的每个目录重新 seed 进队列（在途的从它们的游标续列，其余的从头列）；与其他文件 flag 互斥，-prefix 必须为空（journal 即扫描范围）
+-resume-list <dir> # 续跑被 kill -9 的扫描，可选；上一轮扫描运行的结果目录，工具读其中的 list_checkpoint.txt：把那一轮没做完的每个目录重新 seed 进队列（在途的从它们的游标续列，其余的从头列）；与其他文件 flag 互斥，-prefix 必须为空（journal 即扫描范围）
 ```
 
 ### config.yaml 字段
@@ -683,7 +683,7 @@ ls $KILL_DIR/list_checkpoint.txt.tmp 2>/dev/null
 #   多半不存在；kill 恰好落在写快照的那几毫秒里会留下半个，无害——续跑只读 list_checkpoint.txt，下一轮快照会覆盖它
 
 # 从 journal 续跑（-prefix 必须为空，journal 即扫描范围）
-/tmp/chunked_check_tool -c cfg-kill.yaml -bkt testbucket -resume-list $KILL_DIR/list_checkpoint.txt
+/tmp/chunked_check_tool -c cfg-kill.yaml -bkt testbucket -resume-list $KILL_DIR
 #   期望退出码 0，summary 里 list_failed: 0
 
 RESUME_DIR=<续跑轮的输出目录>            # 时间戳最新的 out_*
@@ -712,7 +712,7 @@ diff union.txt mckeys.txt      # 期望空（有 mp.txt 的配置把它也并进
 - 续跑轮 run.log 的 config 快照含 `resume_list:` 行；续跑轮没有 LIST 失败，扫完后它自己的 `list_checkpoint.txt` 是空文件（0 字节），没有 `list_checkpoint.txt.tmp`。
 - 不在被杀轮 `list_checkpoint.txt` 里的目录（被杀前已经做完的）不会被续跑轮碰：例如 `corrupted/corrupted.bin` 属于被杀前就做完的目录时，续跑轮的输出里没有它。
 - 恢复轮可再次被 kill / 再次恢复（用同样的命令指向新目录的 list_checkpoint.txt）。
-- 负向检查（可选）：拿一个扫完的轮次留下的空 `list_checkpoint.txt` 喂 `-resume-list`，期望报错 `has no pending directories`、退出码 1、不发任何 LIST、文件不动；复制被杀轮的 `list_checkpoint.txt`，在副本末尾追加一行 `done\x1fx` 再喂，期望报错 `unknown journal verb "done"` 并带上行号、退出码 1、文件不动。
+- 负向检查（可选）：拿一个扫完的轮次留下的空 `list_checkpoint.txt`，放进一个空目录后用 `-resume-list` 指向那个目录，期望报错 `has no pending directories`、退出码 1、不发任何 LIST、文件不动；复制被杀轮的 `list_checkpoint.txt` 到一个空目录，在副本末尾追加一行 `done\x1fx`，再用 `-resume-list` 指向那个目录，期望报错 `unknown journal verb "done"` 并带上行号、退出码 1、文件不动。
 
 **实跑记录（2026-11-28，真实二进制 + 假 S3，`kill -9` 两次、续跑两次，71 项断言全部通过）**
 
@@ -864,7 +864,7 @@ listed\x1fc/\x1fT2\x1fT3
 
 ### 8.5 续跑时会重做什么
 
-入口是 `-resume-list <被杀那一轮的目录>/list_checkpoint.txt`，不能和 `-prefix` 一起用（细节见不变量 20）。
+入口是 `-resume-list <被杀那一轮的目录>`，它读其中的 `list_checkpoint.txt`，不能和 `-prefix` 一起用（细节见不变量 20）。
 
 一句话：**上次快照之后发生的事，`list_checkpoint.txt` 不知道，续跑时会重做。**
 

@@ -476,7 +476,9 @@ func TestRunResumeJournalBadFileScansNothingAndKeepsTheFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	err := run(listingConfig(f, dir), "srcbucket", "", "", "", "", journal, &buf)
+	// The directory, not its snapshot file: this run's output dir is the same
+	// directory, so the file it reads is the one it would overwrite.
+	err := run(listingConfig(f, dir), "srcbucket", "", "", "", "", dir, &buf)
 	if err == nil || !strings.Contains(err.Error(), "line 2") {
 		t.Errorf("run error = %v, want one naming line 2", err)
 	}
@@ -490,13 +492,12 @@ func TestRunResumeJournalBadFileScansNothingAndKeepsTheFile(t *testing.T) {
 	}
 }
 
-// TestRunResumeListRefusesAListFailedFile — -resume-list was the name of the
-// list retry until 2026-12-03 and is the scan's resume since, so an old
-// command line hands a list_failed.txt to the resume. The resume reads its
-// file as a snapshot, and a list_failed.txt is not one: the run fails, lists
-// nothing and leaves the file alone. Taken as anything else, the old command
-// line would turn into a scan nobody asked for.
-func TestRunResumeListRefusesAListFailedFile(t *testing.T) {
+// TestRunResumeListRefusesAFilePath — -resume-list takes the result directory
+// of the killed scan and reads the list_checkpoint.txt in it; until
+// 2026-12-04 it took that file's path. A command line that still names a
+// file names a directory that has no snapshot: the run fails, lists nothing,
+// writes no snapshot and leaves the file alone.
+func TestRunResumeListRefusesAFilePath(t *testing.T) {
 	f := newFakeListS3()
 	defer f.Close()
 	f.pages["|"] = pageXML(map[string]string{"top": "top body"})
@@ -504,8 +505,8 @@ func TestRunResumeListRefusesAListFailedFile(t *testing.T) {
 	f.pages["b/|m"] = pageXML(map[string]string{"b/y": "y body"})
 	f.objs["top"], f.objs["a/x"], f.objs["b/y"] = "top body", "x body", "y body"
 	dir := t.TempDir()
-	// What a scan leaves in list_failed.txt: a prefix whose first page failed,
-	// and one whose page from marker m failed.
+	// An old command line may name any file; a list_failed.txt is the one
+	// the flag took until 2026-12-03.
 	const rows = "a/\nb/\x1fm\n"
 	listFailed := filepath.Join(dir, "list_failed.txt")
 	if err := os.WriteFile(listFailed, []byte(rows), 0644); err != nil {
@@ -514,10 +515,10 @@ func TestRunResumeListRefusesAListFailedFile(t *testing.T) {
 	var buf bytes.Buffer
 	err := run(listingConfig(f, dir), "srcbucket", "", "", "", "", listFailed, &buf)
 	if err == nil {
-		t.Fatal("run returned nil for a list_failed.txt given as the scan's checkpoint file, want an error")
+		t.Fatal("run returned nil for a file given where -resume-list wants a directory, want an error")
 	}
-	if !strings.Contains(err.Error(), fmt.Sprintf("journal %q line 1", listFailed)) {
-		t.Errorf("run error = %v, want the snapshot reader's error naming line 1", err)
+	if want := filepath.Join(listFailed, listCheckpointName); !strings.Contains(err.Error(), want) {
+		t.Errorf("run error = %v, want it to name the snapshot it looked for, %s", err, want)
 	}
 	f.mu.Lock()
 	lists := len(f.lists)
@@ -529,7 +530,7 @@ func TestRunResumeListRefusesAListFailedFile(t *testing.T) {
 		t.Errorf("list_failed.txt = %q (err=%v), want it untouched", data, readErr)
 	}
 	// No snapshot was written over anything: this run did not start.
-	if _, err := os.Stat(filepath.Join(dir, "list_checkpoint.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, listCheckpointName)); !os.IsNotExist(err) {
 		t.Errorf("the run wrote a list_checkpoint.txt (err=%v); a run that scanned nothing writes none", err)
 	}
 }
@@ -557,7 +558,7 @@ func TestRunResumeJournalListsOnlyWhatTheSnapshotSays(t *testing.T) {
 	f.pages["b/sub/|"] = pageXML(map[string]string{"b/sub/z": "z body"})
 	f.objs["a/x"], f.objs["b/y"], f.objs["b/sub/z"] = "x body", "y body", "z body"
 	dir := t.TempDir()
-	journal := writeJournal(t, "discovered\x1fa/\ndiscovered\x1fb/sub/\ncursor\x1fb/\x1fB1\nlisted\x1fb/\x1fB1\x1f\n")
+	journal := journalDir(t, "discovered\x1fa/\ndiscovered\x1fb/sub/\ncursor\x1fb/\x1fB1\nlisted\x1fb/\x1fB1\x1f\n")
 	var buf bytes.Buffer
 	if err := run(listingConfig(f, dir), "srcbucket", "", "", "", "", journal, &buf); err != nil {
 		t.Fatalf("run: %v", err)

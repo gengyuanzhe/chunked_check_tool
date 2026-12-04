@@ -24,7 +24,7 @@ func main() {
 	checkFile := flag.String("check-file", "", "check file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); re-checks the failure files of a prior run (check_failed.txt / mp_check_failed.txt / mismatch.txt); requires is_check=true")
 	backupFile := flag.String("backup-file", "", "backup list file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); heads each object, validates the type against the HEAD ETag, and relays it into backup_bucket without probing")
 	listFile := flag.String("list-file", "", "list file path: lines of prefix<US>marker (or prefix; US=\x1f, fields URL-escaped) from a prior run's list_failed.txt; re-enumerates from each failed page's cursor. Mutually exclusive with the other file flags")
-	resumeList := flag.String("resume-list", "", "resume file path: list_checkpoint.txt from a prior run killed by kill -9; seeds every directory that run had not finished (in-flight ones from their cursor). Mutually exclusive with the other file flags; -prefix must be empty (the journal defines the scope)")
+	resumeList := flag.String("resume-list", "", "resume a scan: the result directory (output_dir) of a scan run that was killed; the run goes on from the list_checkpoint.txt in it, seeding every directory that run had not finished (in-flight ones from their cursor). Mutually exclusive with the other file flags; -prefix must be empty (the snapshot defines the scope)")
 	resumeBackup := flag.String("resume-backup", "", "resume a backup run: the result directory (backup_output_dir) of a -backup-file or -resume-backup run that was killed; backs up the rows of its list after its checkpoint. Mutually exclusive with the other file flags")
 	flag.Parse()
 
@@ -405,13 +405,13 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeLis
 	// can be returned AFTER shutdown flushes output and stats.
 	var seedErr error
 	if resumeList != "" {
-		// -resume-list: seed from the snapshot the killed run
-		// left behind, read line by line. Every directory that run had not
+		// -resume-list: seed from the snapshot the killed run left
+		// in the result directory it names, read line by line. Every directory that run had not
 		// finished goes into the queue — cursor rows from their marker,
 		// discovered rows from the top — and its listed pages into the
 		// lister's table. No re-walk of the finished tree: the snapshot IS
 		// the seed.
-		seeded, err = seedFromJournal(resumeList, lister)
+		seeded, err = seedFromJournal(filepath.Join(resumeList, listCheckpointName), lister)
 		if err != nil {
 			seedErr = err
 		}
@@ -437,8 +437,9 @@ func run(cfg *Config, bucket, prefix, checkFile, backupFile, listFile, resumeLis
 
 	// The checkpoint loop starts only now, after the seeding branches, and
 	// only when they succeeded. A -resume-list run reads its seeds from
-	// the killed run's journal file, which is this run's journal path
-	// whenever the two runs share an output dir (output_dir_timestamp=false):
+	// the list_checkpoint.txt in the killed run's result directory, which is
+	// this run's own snapshot file whenever the two runs share an output dir
+	// (output_dir_timestamp=false):
 	// list_checkpoint.txt can be the very file that is being read, or that could not
 	// be read. The loop's first snapshot is synchronous and replaces that
 	// file whole — a loop started earlier would overwrite it while it is

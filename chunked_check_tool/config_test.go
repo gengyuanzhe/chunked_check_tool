@@ -974,13 +974,13 @@ func TestPrintConfigNamesTheBackupCheckpointSettings(t *testing.T) {
 }
 
 // TestPrintConfigNamesTheListFlags — the config snapshot shows the list retry
-// file and the scan's checkpoint file under their flags' names, as it shows
-// the check and backup files, so run.log says which file a round was seeded
-// from.
+// file and the result directory a -resume-list run goes on from under their
+// flags' names, as it shows the check and backup files, so run.log says what
+// a round was seeded from.
 func TestPrintConfigNamesTheListFlags(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "/prev/list_failed.txt", "/prev/list_checkpoint.txt", "run.log")
-	for _, want := range []string{"\n    list_file: /prev/list_failed.txt\n", "\n    resume_list: /prev/list_checkpoint.txt\n"} {
+	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "/prev/list_failed.txt", "/prev/out_20261203_210000", "run.log")
+	for _, want := range []string{"\n    list_file: /prev/list_failed.txt\n", "\n    resume_list: /prev/out_20261203_210000\n"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
 		}

@@ -861,7 +861,7 @@ func TestJournalScanSurvivesKillAndResumesToEnd(t *testing.T) {
 	cfgPath := filepath.Join(work, "cfg.yaml")
 	writeKillConfig(t, cfgPath, f.host(), outDir, maxKeys)
 	fresh := []string{"-c", cfgPath, "-bkt", "bkt"}
-	resume := []string{"-c", cfgPath, "-bkt", "bkt", "-resume-list", journalPath}
+	resume := []string{"-c", cfgPath, "-bkt", "bkt", "-resume-list", outDir}
 
 	// 1. A fresh scan, killed once the root listing has got to 40 % of the
 	// bucket.

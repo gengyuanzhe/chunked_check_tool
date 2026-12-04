@@ -18,6 +18,14 @@ func writeJournal(t *testing.T, content string) string {
 	return path
 }
 
+// journalDir leaves content as the list_checkpoint.txt of a temp directory,
+// the result directory of a killed scan, and returns the directory: that is
+// what a -resume-list run is given.
+func journalDir(t *testing.T, content string) string {
+	t.Helper()
+	return filepath.Dir(writeJournal(t, content))
+}
+
 func TestSeedFromJournalSeedsRowsInFileOrder(t *testing.T) {
 	journal := writeJournal(t, "discovered\x1fa%2F\ncursor\x1fb%2F\x1fT\nlisted\x1fb%2F\x1fT\x1fU\n")
 	l := NewLister(NewQueue(), nil, NewStats(), &Config{IsCheck: true})
