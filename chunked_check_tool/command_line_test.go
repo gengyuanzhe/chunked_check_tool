@@ -67,7 +67,34 @@ func TestCommandLineNamesTheRetryAndResumeFlags(t *testing.T) {
 	if code := both.state.ExitCode(); code != 2 {
 		t.Errorf("-check-file with -resume-check: exit code %d, want 2 (they are mutually exclusive). Output:\n%s", code, both.output())
 	}
-	if out := both.output(); !strings.Contains(out, "-check-file / -resume-check / -backup-file / -resume-backup / -list-file / -resume-list are mutually exclusive") || strings.Contains(out, "=== config ===") {
+	if out := both.output(); !strings.Contains(out, "-list-file / -check-file / -backup-file / -resume-list / -resume-check / -resume-backup are mutually exclusive") || strings.Contains(out, "=== config ===") {
 		t.Errorf("-check-file with -resume-check: want the mutual-exclusion usage and no config snapshot\nfull:\n%s", out)
+	}
+}
+
+// TestCommandLineUsageListsTheModesInOrder — when the arguments are wrong the
+// usage lists the modes in the order of the work (the user's order of
+// 2026-12-04): the three that retry a stage's failed work — list, check,
+// backup — then the three that go on from a killed run, in the same order.
+func TestCommandLineUsageListsTheModesInOrder(t *testing.T) {
+	work := t.TempDir()
+	r := startKillRound(t, work, "usage")
+	waitExit(t, r)
+	out := r.output()
+	if code := r.state.ExitCode(); code != 2 {
+		t.Fatalf("exit code %d without -c and -bkt, want 2. Output:\n%s", code, out)
+	}
+	// Each entry must come after the one before it.
+	last := -1
+	for _, want := range []string{
+		"-c config.yaml -bkt <bucket> [-prefix p]",
+		"-list-file <path>", "-check-file <path>", "-backup-file <path>",
+		"-resume-list <dir>", "-resume-check <dir>", "-resume-backup <dir>",
+	} {
+		i := strings.Index(out[last+1:], want)
+		if i < 0 {
+			t.Fatalf("the usage has no %s after the entry before it:\n%s", want, out)
+		}
+		last += 1 + i
 	}
 }

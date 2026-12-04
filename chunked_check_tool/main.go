@@ -31,11 +31,12 @@ func main() {
 
 	if *cfgPath == "" || *bucket == "" {
 		fmt.Fprintln(os.Stderr, "usage: -c config.yaml -bkt <bucket> [-prefix p]")
+		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -list-file <path>    (re-lists the failed pages in list_failed.txt)")
 		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -check-file <path>   (re-check failed objects from a prior run)")
 		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -backup-file <path>  (requires backup_bucket in config)")
+		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -resume-list <dir>    (goes on from a killed scan's result directory)")
 		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -resume-check <dir>  (goes on from a killed check-file run's result directory)")
 		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -resume-backup <dir>  (goes on from a killed backup run's result directory)")
-		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -list-file <path>    (re-lists the failed pages in list_failed.txt)")
 		os.Exit(2)
 	}
 
@@ -52,7 +53,7 @@ func main() {
 		}
 	}
 	if fileFlags > 1 {
-		fmt.Fprintln(os.Stderr, "usage: -check-file / -resume-check / -backup-file / -resume-backup / -list-file / -resume-list are mutually exclusive")
+		fmt.Fprintln(os.Stderr, "usage: -list-file / -check-file / -backup-file / -resume-list / -resume-check / -resume-backup are mutually exclusive")
 		os.Exit(2)
 	}
 	if (*checkFile != "" || *resumeCheck != "") && !cfg.IsCheck {
