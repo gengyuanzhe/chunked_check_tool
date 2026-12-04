@@ -118,7 +118,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | `response_header_timeout` | `30` | 等服务端响应头超时（秒）：请求发出后等服务端响应头的上限，不含响应体传输。节点收下请求后不应答，过了这么久这次尝试就放弃。所有请求共用它，LIST、HEAD、GET 在代码里都没有别的超时。不配是 30；写 0 表示不限时；负值启动报错。SDK 对同一次请求会自己先尝试 3 次、每次到这个时间被切断，所以一次请求要到约 3 倍这个时间之后才报错（默认约 90 秒；报错原样返回给调用方，不换节点重试） |
 | `list_checkpoint_interval_sec` | `3600` | journal 快照间隔（秒）：扫描每隔该值把扫描进度写一次 `list_checkpoint.txt`，被 kill -9 后最多重做一个间隔的进度。`list_checkpoint.txt` 是覆盖式快照，只有还没做完的目录；每份快照把所有未完成的目录整体重写一遍并 fsync。间隔越小重做越少、写盘越多；负值启动报错 |
 | `backup_checkpoint_interval_sec` | `60` | 备份模式写 checkpoint 的间隔（秒）：每隔该值，先把结果文件写到磁盘，再把「清单里这个行号之前的行都已处理完」记进结果目录的 `backup_checkpoint.txt`。备份被 kill -9 后，`-resume-backup` 从这个行号之后接着备份，最多重做一个间隔里处理的行。间隔越短重做的越少；0 与不配相同取默认 60，负值启动报错 |
-| `check_checkpoint_interval_sec` | `60` | check-file 模式写 checkpoint 的间隔（秒）：每隔该值，先把结果文件写到磁盘，再把行号记进结果目录的 `check_checkpoint.txt`。check-file 运行被 kill -9 后，`-resume-check` 从这个行号之后接着检查，最多重做一个间隔里处理的行。0 与不配相同取默认 60，负值启动报错。2026-12-04 之前这个键是扫描快照的间隔（现名 `list_checkpoint_interval_sec`），含义已变 |
+| `check_checkpoint_interval_sec` | `60` | check-file 模式写 checkpoint 的间隔（秒）：每隔该值，先把结果文件写到磁盘，再把行号记进结果目录的 `check_checkpoint.txt`。check-file 运行被 kill -9 后，`-resume-check` 从这个行号之后接着检查，最多重做一个间隔里处理的行。0 与不配相同取默认 60，负值启动报错 |
 | `progress_interval_sec` | `10` | 进度行间隔（秒）：独立的定时器每隔这么久打一行进度，与 worker 数量、处理速度无关（见下方「进度行」）。0 与不配相同取默认 10，负值、NaN、无穷大启动报错。2026-12-02 之前叫 `progress_interval`（每个 worker 每处理多少个对象打一行）；旧配置里的那个键现在被忽略 |
 | `inflight_threshold_sec` | `10` | 一个请求发出多少秒还没返回，进度行后面就点名它的 worker（`inflight:` 行，见「进度行」）。0 与不配相同取默认 10，负值、NaN、无穷大启动报错 |
 

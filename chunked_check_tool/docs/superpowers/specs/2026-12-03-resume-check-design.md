@@ -24,8 +24,6 @@
 - **A. 扫描的两个名字再改一次，`-resume-list` 改成指定目录。** 下午刚定的 `check_checkpoint.txt` 和 `check_checkpoint_interval_sec` 本来就是给扫描用的，现在让给 check-file 模式，扫描改用带 `list` 的名字。扫描快照的内容和格式不变。
 - **B. check-file 模式的 checkpoint 和 `-resume-check`。**
 
-**配置里要注意的一点。** `check_checkpoint_interval_sec` 这个键的含义变了：以前是扫描快照的间隔，以后是 check-file 写 checkpoint 的间隔。已有配置里为扫描写的 `check_checkpoint_interval_sec: 600`，要改写成 `list_checkpoint_interval_sec: 600`，否则扫描用回默认的 3600 秒，而 check-file 每 600 秒才写一次 checkpoint。
-
 ## 2. 目标与非目标
 
 目标：
@@ -170,8 +168,8 @@ check-file 有一条是它特有的：对象在两轮之间被改写的话，第
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `check_checkpoint_interval_sec` | `60` | check-file 模式写 checkpoint 的间隔（秒）。不配或配 0 取默认值，负值启动报错。含义变了，见第 1 节 |
-| `list_checkpoint_interval_sec` | `3600` | 扫描写快照的间隔（秒），就是原来的 `check_checkpoint_interval_sec`。规则不变 |
+| `check_checkpoint_interval_sec` | `60` | check-file 模式写 checkpoint 的间隔（秒）。不配或配 0 取默认值，负值启动报错 |
+| `list_checkpoint_interval_sec` | `3600` | 扫描写快照的间隔（秒）。不配或配 0 取默认值，负值启动报错 |
 
 **check-file 结果目录里新增的文件**
 
