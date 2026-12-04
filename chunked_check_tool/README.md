@@ -81,7 +81,7 @@ failure_threshold: 3                # 同一个 worker 连续失败多少次进�
 slow_mode_interval_sec: 60          # 慢速模式下两次请求之间至少隔多少秒；上一项没有发请求时下一项之前不等（不配或 0 用默认 60，负值报错）
 dial_timeout: 10                    # 单次 TCP 建连超时秒数（黑洞 IP 默认 10s 兜底；不配或 0 用默认 10，负值报错）
 response_header_timeout: 30          # 等服务端响应头超时秒数：LIST/HEAD/GET 共用的唯一超时，默认 30，0=不限时，负值报错
-check_checkpoint_interval_sec: 3600 # journal 快照间隔秒数（扫描每隔这么久把所有未完成的目录整体重写一遍 check_checkpoint.txt 并 fsync；默认 3600，即 1 小时，负值报错；间隔越小被杀后重做越少、写盘越多）
+list_checkpoint_interval_sec: 3600 # journal 快照间隔秒数（扫描每隔这么久把所有未完成的目录整体重写一遍 check_checkpoint.txt 并 fsync；默认 3600，即 1 小时，负值报错；间隔越小被杀后重做越少、写盘越多）
 backup_checkpoint_interval_sec: 60  # 备份模式写 checkpoint 的间隔秒数（备份被中断后，-resume-backup 最多重做一个间隔里处理的行；默认 60，负值报错）
 progress_interval_sec: 10            # 进度行间隔（秒）：每隔这么久打一行进度，默认 10；负值报错
 inflight_threshold_sec: 10           # 一个请求发出多少秒还没返回，就在进度行后面点名它的 worker；默认 10，负值报错
@@ -113,7 +113,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | `slow_mode_interval_sec` | `60` | 慢速模式下两次请求之间至少隔多少秒（上一项没有发请求时，下一项之前不等）。不配或 0 用默认 60，负值、NaN、无穷大启动报错 |
 | `dial_timeout` | `10` | 单次 TCP 建连超时（秒）：建连阶段（SYN→SYN-ACK→ACK）上限。黑洞 IP（不路由、不回 RST）场景 OS 默认 SYN 重试要 ~75s（macOS）/ ~127s（Linux），默认 10s 兜底；不配或 0 取默认 10。负值启动报错。只控制建连阶段，不影响已建立连接上的请求/响应传输。TLS 握手另有固定的 10 秒上限（不可配置，`https` 时才用到） |
 | `response_header_timeout` | `30` | 等服务端响应头超时（秒）：请求发出后等服务端响应头的上限，不含响应体传输。节点收下请求后不应答，过了这么久这次尝试就放弃。所有请求共用它，LIST、HEAD、GET 在代码里都没有别的超时。不配是 30；写 0 表示不限时；负值启动报错。SDK 对同一次请求会自己先尝试 3 次、每次到这个时间被切断，所以一次请求要到约 3 倍这个时间之后才报错（默认约 90 秒；报错原样返回给调用方，不换节点重试） |
-| `check_checkpoint_interval_sec` | `3600` | journal 快照间隔（秒）：扫描每隔该值把扫描进度写一次 `check_checkpoint.txt`，被 kill -9 后最多重做一个间隔的进度。`check_checkpoint.txt` 是覆盖式快照，只有还没做完的目录；每份快照把所有未完成的目录整体重写一遍并 fsync。间隔越小重做越少、写盘越多；负值启动报错 |
+| `list_checkpoint_interval_sec` | `3600` | journal 快照间隔（秒）：扫描每隔该值把扫描进度写一次 `check_checkpoint.txt`，被 kill -9 后最多重做一个间隔的进度。`check_checkpoint.txt` 是覆盖式快照，只有还没做完的目录；每份快照把所有未完成的目录整体重写一遍并 fsync。间隔越小重做越少、写盘越多；负值启动报错 |
 | `backup_checkpoint_interval_sec` | `60` | 备份模式写 checkpoint 的间隔（秒）：每隔该值，先把结果文件写到磁盘，再把「清单里这个行号之前的行都已处理完」记进结果目录的 `backup_checkpoint.txt`。备份被 kill -9 后，`-resume-backup` 从这个行号之后接着备份，最多重做一个间隔里处理的行。间隔越短重做的越少；0 与不配相同取默认 60，负值启动报错 |
 | `progress_interval_sec` | `10` | 进度行间隔（秒）：独立的定时器每隔这么久打一行进度，与 worker 数量、处理速度无关（见下方「进度行」）。0 与不配相同取默认 10，负值、NaN、无穷大启动报错。2026-12-02 之前叫 `progress_interval`（每个 worker 每处理多少个对象打一行）；旧配置里的那个键现在被忽略 |
 | `inflight_threshold_sec` | `10` | 一个请求发出多少秒还没返回，进度行后面就点名它的 worker（`inflight:` 行，见「进度行」）。0 与不配相同取默认 10，负值、NaN、无穷大启动报错 |
@@ -316,7 +316,7 @@ join -t "$US" -1 2 -2 2 -v 1 "$W/input.bykey" "$W/done.bykey" \
 
 被杀之后按运行模式续跑：
 
-- S3 扫描：`-resume-list <被杀那一轮的目录>/check_checkpoint.txt`，最多重做一个快照间隔的进度（默认 1 小时，见 `check_checkpoint_interval_sec`）。`check_checkpoint.txt` 是覆盖式快照，只有还没做完的目录，每次快照整体重写并 fsync（整机断电也能续跑）。续跑要用和被杀那一轮相同的 `max_keys`：不同的话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）
+- S3 扫描：`-resume-list <被杀那一轮的目录>/check_checkpoint.txt`，最多重做一个快照间隔的进度（默认 1 小时，见 `list_checkpoint_interval_sec`）。`check_checkpoint.txt` 是覆盖式快照，只有还没做完的目录，每次快照整体重写并 fsync（整机断电也能续跑）。续跑要用和被杀那一轮相同的 `max_keys`：不同的话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）
 - 备份（`-backup-file`、`-resume-backup`）：`-resume-backup <被杀那一轮的结果目录>`，从那一轮 checkpoint 之后的那一行接着备份，最多重做一个间隔（默认 60 秒，见 `backup_checkpoint_interval_sec`）里处理的行（见上文「备份被中断后的续跑」）
 - `-check-file`：重跑原输入文件，或用结果文件求差集只跑没有定论的对象（见上文「kill -9 后的续跑」）
 

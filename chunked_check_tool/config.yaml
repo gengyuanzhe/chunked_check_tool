@@ -109,7 +109,7 @@ latency_window_sec: 60
 # 负值启动报错。
 # -resume-journal 续跑要用和被杀那一轮相同的 max_keys：不同的话页的边界会变，
 # 对不上的页子目录会多重复一遍（不会漏检）。
-check_checkpoint_interval_sec: 3600
+list_checkpoint_interval_sec: 3600
 
 # 备份模式（-backup-file / -resume-backup）写 checkpoint 的间隔（秒），默认 60。
 # 备份运行每隔这么久，在结果目录里把「清单里这个行号之前的行都已处理完」记一次
