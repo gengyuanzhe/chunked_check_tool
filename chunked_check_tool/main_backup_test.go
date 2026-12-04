@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeBackupObject is a source object in fakeBackupS3Server's srcbucket.
@@ -49,6 +50,9 @@ type fakeBackupS3Server struct {
 	// answered with (a failing node). The bucket HEAD of the preflight
 	// probe stays 200.
 	headStatus int
+	// objectRequests counts the HEADs and GETs of objects so far. The
+	// preflight's requests on the bucket itself are not counted.
+	objectRequests int
 }
 
 func newFakeBackupS3Server(t *testing.T) *fakeBackupS3Server {
@@ -78,6 +82,14 @@ func (f *fakeBackupS3Server) holding() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.isHolding
+}
+
+// objectRequestsSoFar returns how many HEADs and GETs of objects the server
+// has had.
+func (f *fakeBackupS3Server) objectRequestsSoFar() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.objectRequests
 }
 
 func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
@@ -116,6 +128,7 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 		// HEAD on the bucket itself (preflight probe).
 		w.WriteHeader(200)
 	case r.Method == "HEAD":
+		f.objectRequests++
 		if f.headStatus != 0 {
 			w.WriteHeader(f.headStatus)
 			return
@@ -131,6 +144,7 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 
 	case r.Method == "GET" && strings.HasPrefix(path, "/srcbucket/"):
+		f.objectRequests++
 		obj, ok := f.objects[strings.TrimPrefix(path, "/srcbucket/")]
 		if !ok {
 			w.WriteHeader(404)
@@ -694,7 +708,8 @@ func TestRunBackupResumeBacksUpOnlyTheRowsAfterTheCheckpoint(t *testing.T) {
 
 // TestRunBackupResumeRefusesADirectoryWithoutAList — the directory named to
 // -resume-backup holds no list, here because that run was killed while
-// copying it. Nothing is backed up and no list is written.
+// copying it. Nothing is backed up, and the run stops before it opens its
+// result files, so the directory it would have written stays empty.
 func TestRunBackupResumeRefusesADirectoryWithoutAList(t *testing.T) {
 	f := newFakeBackupS3Server(t)
 	content := []byte("plain regular object body")
@@ -711,7 +726,7 @@ func TestRunBackupResumeRefusesADirectoryWithoutAList(t *testing.T) {
 	if len(f.relayed) != 0 {
 		t.Errorf("relayed %v although the run could not resume", f.relayed)
 	}
-	assertFileAbsent(t, dir, backupListName)
+	assertDirEmpty(t, dir)
 }
 
 // TestRunBackupWithAnEmptyList — a run with nothing to back up ends with a
@@ -789,4 +804,44 @@ func TestFileSourceReportsAMalformedRowAsHandled(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertFileContent(t, dir, "parse_failed.txt", "not a row\n")
+}
+
+// TestFileSourceReportsAMalformedRowOnlyOnceItsLineIsHandedOver — a
+// malformed row counts as handled only once its line has been handed to the
+// output. Before that the line is nowhere: a checkpoint that already passed
+// the row would let a resume skip it without a trace. The output here takes
+// the line only when the test reads it, so the source can be seen waiting.
+func TestFileSourceReportsAMalformedRowOnlyOnceItsLineIsHandedOver(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "list.txt")
+	if err := os.WriteFile(path, []byte("not a row\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// An output whose parse_failed channel nobody drains but the test.
+	out := &Output{parseFailedCh: make(chan string)}
+	reported := make(chan int64, 1)
+	src := newFileSource[backupJob](path, "srcbucket", out, NewStats(), parseBackupJob)
+	src.onMalformed = func(row int64) { reported <- row }
+	done := make(chan error, 1)
+	go func() { done <- src.Run(make(chan backupJob, 1)) }()
+
+	// The source is blocked on handing the line over; nothing is reported.
+	select {
+	case row := <-reported:
+		t.Fatalf("row %d was reported handled before its line reached parse_failed", row)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if line := <-out.parseFailedCh; line != "not a row" {
+		t.Errorf("the line handed to parse_failed = %q, want the malformed line", line)
+	}
+	select {
+	case row := <-reported:
+		if row != 1 {
+			t.Errorf("the row reported handled = %d; want 1", row)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the malformed row was not reported handled once its line was handed over")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("the source returned %v", err)
+	}
 }

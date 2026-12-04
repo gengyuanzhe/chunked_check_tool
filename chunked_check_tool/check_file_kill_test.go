@@ -80,7 +80,7 @@ func TestCheckFileRunSurvivesKillAndResumesToEnd(t *testing.T) {
 	f.setHold(true)
 	first := startBackupRound(t, work, "first", "-c", cfgPath, "-bkt", "srcbucket", "-check-file", input)
 	waitUntil(t, first, "the fake to hold row 31 and the checkpoint line for row 30", func() bool {
-		return f.isHolding() && strings.Contains(first.output(), checkpointLine+"30\n")
+		return heldAndCheckpointed(t, f, first, checkpointLine, done)
 	})
 	if err := first.cmd.Process.Kill(); err != nil {
 		t.Fatalf("kill the first run: %v", err)

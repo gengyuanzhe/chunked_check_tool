@@ -247,6 +247,34 @@ func fileHasLine(t *testing.T, path, line string) bool {
 	return false
 }
 
+// checkpointRowAbove returns the first row that a checkpoint line of out
+// names above limit, or 0 when there is none.
+func checkpointRowAbove(out, checkpointLine string, limit int) int {
+	for line := range strings.SplitSeq(out, "\n") {
+		_, rest, found := strings.Cut(line, checkpointLine)
+		if !found {
+			continue
+		}
+		if row, err := strconv.Atoi(rest); err == nil && row > limit {
+			return row
+		}
+	}
+	return 0
+}
+
+// heldAndCheckpointed reports whether the fake holds its row and the run's
+// log names the checkpoint at done. A checkpoint that names a row past done
+// while the read of the held row is still open cannot be right — every row up
+// to it would have to be over — so it fails the test at once instead of
+// letting the wait run into its timeout.
+func heldAndCheckpointed(t *testing.T, f *backupKillS3, r *killRound, checkpointLine string, done int) bool {
+	if row := checkpointRowAbove(r.output(), checkpointLine, done); row > 0 {
+		t.Errorf("a checkpoint names row %d while the read of row %d is still open: a row was reported handled before its result was on disk", row, backupKillHeldRow)
+		return true
+	}
+	return f.isHolding() && strings.Contains(r.output(), checkpointLine+strconv.Itoa(done)+"\n")
+}
+
 // TestBackupRunSurvivesKillAndResumesToEnd — the tool runs as a real
 // process: a backup is SIGKILLed with row 31 of 60 still downloading, then
 // resumed into the same result directory. The killed run's checkpoint names
@@ -284,7 +312,7 @@ func TestBackupRunSurvivesKillAndResumesToEnd(t *testing.T) {
 	f.setHold(true)
 	first := startBackupRound(t, work, "first", "-c", cfgPath, "-bkt", "srcbucket", "-backup-file", input)
 	waitUntil(t, first, "the fake to hold row 31 and the checkpoint line for row 30", func() bool {
-		return f.isHolding() && strings.Contains(first.output(), checkpointLine+"30\n")
+		return heldAndCheckpointed(t, f, first, checkpointLine, done)
 	})
 	if err := first.cmd.Process.Kill(); err != nil {
 		t.Fatalf("kill the first run: %v", err)

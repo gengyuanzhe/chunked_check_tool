@@ -469,7 +469,8 @@ func TestRunCheckFileResumeChecksOnlyTheRowsAfterTheCheckpoint(t *testing.T) {
 
 // TestRunCheckFileResumeRefusesADirectoryWithoutAList — the directory named
 // to -resume-check holds no list, here because that run was killed while
-// copying it. Nothing is checked and no list is written.
+// copying it. Nothing is checked, and the run stops before it opens its
+// result files, so the directory it would have written stays empty.
 func TestRunCheckFileResumeRefusesADirectoryWithoutAList(t *testing.T) {
 	f := newFakeBackupS3Server(t)
 	rows := checkListRows(f, 1)
@@ -482,8 +483,7 @@ func TestRunCheckFileResumeRefusesADirectoryWithoutAList(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), checkRunFiles.list) {
 		t.Fatalf("run error = %v, want one naming the missing %s", err, checkRunFiles.list)
 	}
-	assertFileAbsent(t, dir, checkRunFiles.list)
-	assertFileAbsent(t, dir, filepath.Join("_unknown", "ok_objects.txt"))
+	assertDirEmpty(t, dir)
 }
 
 // TestRunCheckFileResumeRefusesACheckpointThatIsNotARow — a checkpoint that
@@ -551,6 +551,41 @@ func TestRunCheckFileWithAnEmptyList(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "read: 0") {
 		t.Errorf("resumed run's summary is missing read: 0\nfull:\n%s", buf.String())
+	}
+	assertFileContent(t, dir, checkRunFiles.list, "")
+	assertFileContent(t, dir, checkRunFiles.checkpoint, "0\n")
+}
+
+// TestRunCheckFileResumeOfAFinishedRunChecksNothing — resuming a run that
+// finished has nothing left to do. Its checkpoint names the last row of its
+// list, so the resumed run's list is empty: it sends no request for an
+// object.
+func TestRunCheckFileResumeOfAFinishedRunChecksNothing(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	rows := checkListRows(f, 2)
+	dir := t.TempDir()
+	cfg := checkRunConfig(f, dir)
+	input := filepath.Join(t.TempDir(), "check.txt")
+	if err := os.WriteFile(input, []byte(strings.Join(rows, "\n")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := runCheckFile(cfg, "srcbucket", input, "", &buf); err != nil {
+		t.Fatalf("first run returned err: %v", err)
+	}
+	assertFileContent(t, dir, checkRunFiles.checkpoint, "2\n")
+
+	requests := f.objectRequestsSoFar()
+	buf.Reset()
+	if err := runCheckFile(cfg, "srcbucket", "", dir, &buf); err != nil {
+		t.Fatalf("resumed run returned err: %v", err)
+	}
+	if !strings.Contains(buf.String(), "read: 0") {
+		t.Errorf("resumed run's summary is missing read: 0\nfull:\n%s", buf.String())
+	}
+	if got := f.objectRequestsSoFar() - requests; got != 0 {
+		t.Errorf("the resumed run sent %d requests for objects; want none", got)
 	}
 	assertFileContent(t, dir, checkRunFiles.list, "")
 	assertFileContent(t, dir, checkRunFiles.checkpoint, "0\n")

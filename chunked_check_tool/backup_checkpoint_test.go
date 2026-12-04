@@ -187,6 +187,46 @@ func TestBackupCheckpointWriteFlushesResultsBeforeMovingTheRow(t *testing.T) {
 	}
 }
 
+// flushAdvancingRows stands in for the output of a run and, while it is
+// flushed, reports one more row handled: a worker that finished a row after
+// the checkpoint began to be written. That row's result was handed to the
+// output after the flush began, so it is not necessarily on disk.
+type flushAdvancingRows struct {
+	rows    *rowTracker
+	flushes int
+}
+
+func (f *flushAdvancingRows) FlushAndSync() error {
+	f.flushes++
+	f.rows.handled(6)
+	return nil
+}
+
+// TestCheckpointWriteNamesTheRowTakenBeforeTheFlush — the row a checkpoint
+// names is taken before the result files are flushed, not after. A row that
+// is reported handled during the flush has its result in the output, but
+// that result reached the output after the flush began and may not be on
+// disk. A checkpoint naming it would let a resume skip a row whose result
+// was lost.
+func TestCheckpointWriteNamesTheRowTakenBeforeTheFlush(t *testing.T) {
+	dir := t.TempDir()
+	rows := trackerHandledThrough(5)
+	spy := &flushAdvancingRows{rows: rows}
+	c := newCheckpoints(filepath.Join(dir, backupCheckpointName), time.Second, rows, spy, "backup")
+	if err := c.write(); err != nil {
+		t.Fatal(err)
+	}
+	if spy.flushes != 1 {
+		t.Fatalf("results flushed %d times; want once", spy.flushes)
+	}
+	if got := rows.safeRow(); got != 6 {
+		t.Fatalf("safe row = %d after the flush; want 6: the flush reported row 6 handled", got)
+	}
+	if got, err := readCheckpoint(dir, backupRunFiles); err != nil || got != 5 {
+		t.Errorf("checkpoint = %d, %v; want 5, the row taken before the flush: row 6 was reported handled only during it", got, err)
+	}
+}
+
 // TestBackupCheckpointWriteKeepsTheOldRowWhenResultsCannotBeFlushed — a
 // checkpoint may not name rows whose results are not on disk.
 func TestBackupCheckpointWriteKeepsTheOldRowWhenResultsCannotBeFlushed(t *testing.T) {

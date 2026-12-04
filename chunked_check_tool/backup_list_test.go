@@ -31,6 +31,24 @@ func assertFileAbsent(t *testing.T, dir, name string) {
 	}
 }
 
+// assertDirEmpty fails when dir holds an entry. It tells a run that stopped
+// before opening its result files from one that opened them: the per-owner
+// result files are created on first use, so their absence alone says little.
+func assertDirEmpty(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if len(names) != 0 {
+		t.Errorf("%s holds %v; want an empty directory", dir, names)
+	}
+}
+
 func TestCopyBackupListWritesTheWholeFile(t *testing.T) {
 	srcDir := t.TempDir()
 	content := "r1\nr2\nr3" // the last row of the input has no newline
