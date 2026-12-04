@@ -599,7 +599,7 @@ func TestLoadConfig_ListCheckpointIntervalSec(t *testing.T) {
 // run.log says how much a kill -9 can cost this run.
 func TestPrintConfigNamesTheListCheckpointInterval(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{ListCheckpointIntervalSec: 3600}, "bkt", "", "", "", "", "", "", "")
+	printConfig(&buf, "cfg.yaml", &Config{ListCheckpointIntervalSec: 3600}, "bkt", "", "", "", "", "", "", "", "")
 	if want := "\n    list_checkpoint_interval_sec: 3600\n"; !strings.Contains(buf.String(), want) {
 		t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
 	}
@@ -783,7 +783,7 @@ debug_log: true
 // says how often progress lines come and when a worker is named inflight.
 func TestPrintConfigNamesTheProgressSettings(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{ProgressIntervalSec: 5, InflightThresholdSec: 20}, "bkt", "", "", "", "", "", "", "")
+	printConfig(&buf, "cfg.yaml", &Config{ProgressIntervalSec: 5, InflightThresholdSec: 20}, "bkt", "", "", "", "", "", "", "", "")
 	for _, want := range []string{"\n    progress_interval_sec: 5\n", "\n    inflight_threshold_sec: 20\n"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
@@ -864,7 +864,7 @@ func TestLoadConfig_ResponseHeaderTimeout(t *testing.T) {
 func TestPrintConfigOpensWithTheTime(t *testing.T) {
 	var buf bytes.Buffer
 	before := time.Now()
-	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "", "", "")
+	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "", "", "", "")
 	after := time.Now()
 	line, _, _ := strings.Cut(buf.String(), "\n")
 	if rest := requireLogTime(t, line, before, after); rest != "=== config ===" {
@@ -874,7 +874,7 @@ func TestPrintConfigOpensWithTheTime(t *testing.T) {
 
 func TestPrintConfigNamesTheTimeouts(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{DialTimeout: 10, ResponseHeaderTimeout: 30}, "bkt", "", "", "", "", "", "", "")
+	printConfig(&buf, "cfg.yaml", &Config{DialTimeout: 10, ResponseHeaderTimeout: 30}, "bkt", "", "", "", "", "", "", "", "")
 	for _, want := range []string{"\n    dial_timeout: 10\n", "\n    response_header_timeout: 30\n"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
@@ -965,7 +965,7 @@ func TestLoadConfig_BackupCheckpointIntervalSec(t *testing.T) {
 
 func TestPrintConfigNamesTheBackupCheckpointSettings(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "/prev", "", "", "run.log")
+	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "/prev", "", "", "run.log")
 	for _, want := range []string{"\n    resume_backup: /prev\n", "\n    backup_checkpoint_interval_sec: 0\n"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
@@ -979,7 +979,7 @@ func TestPrintConfigNamesTheBackupCheckpointSettings(t *testing.T) {
 // a round was seeded from.
 func TestPrintConfigNamesTheListFlags(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "/prev/list_failed.txt", "/prev/out_20261203_210000", "run.log")
+	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "", "/prev/list_failed.txt", "/prev/out_20261203_210000", "run.log")
 	for _, want := range []string{"\n    list_file: /prev/list_failed.txt\n", "\n    resume_list: /prev/out_20261203_210000\n"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
@@ -1030,7 +1030,7 @@ func TestLoadConfig_CheckCheckpointIntervalSec(t *testing.T) {
 // often a -check-file run wrote its checkpoint.
 func TestPrintConfigNamesTheCheckCheckpointInterval(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{CheckCheckpointIntervalSec: 60}, "bkt", "", "", "", "", "", "", "")
+	printConfig(&buf, "cfg.yaml", &Config{CheckCheckpointIntervalSec: 60}, "bkt", "", "", "", "", "", "", "", "")
 	if want := "\n    check_checkpoint_interval_sec: 60\n"; !strings.Contains(buf.String(), want) {
 		t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
 	}
@@ -1042,7 +1042,7 @@ func TestPrintConfigNamesTheCheckCheckpointInterval(t *testing.T) {
 // (slow_mode_interval_sec).
 func TestPrintConfigNamesTheSlowModeSettings(t *testing.T) {
 	var buf bytes.Buffer
-	printConfig(&buf, "cfg.yaml", &Config{FailureThreshold: 3, SlowModeIntervalSec: 60}, "bkt", "", "", "", "", "", "", "")
+	printConfig(&buf, "cfg.yaml", &Config{FailureThreshold: 3, SlowModeIntervalSec: 60}, "bkt", "", "", "", "", "", "", "", "")
 	for _, want := range []string{"\n    failure_threshold: 3\n", "\n    slow_mode_interval_sec: 60\n"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())

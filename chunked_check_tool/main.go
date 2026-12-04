@@ -22,6 +22,7 @@ func main() {
 	bucket := flag.String("bkt", "", "bucket name")
 	prefix := flag.String("prefix", "", "list prefix")
 	checkFile := flag.String("check-file", "", "check file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); re-checks the failure files of a prior run (check_failed.txt / mp_check_failed.txt / mismatch.txt); requires is_check=true")
+	resumeCheck := flag.String("resume-check", "", "resume a check-file run: the result directory (output_dir) of a -check-file or -resume-check run that was killed; checks the rows of its list after its checkpoint. Mutually exclusive with the other file flags; requires is_check=true")
 	backupFile := flag.String("backup-file", "", "backup list file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); heads each object, validates the type against the HEAD ETag, and relays it into backup_bucket without probing")
 	listFile := flag.String("list-file", "", "list file path: lines of prefix<US>marker (or prefix; US=\x1f, fields URL-escaped) from a prior run's list_failed.txt; re-enumerates from each failed page's cursor. Mutually exclusive with the other file flags")
 	resumeList := flag.String("resume-list", "", "resume a scan: the result directory (output_dir) of a scan run that was killed; the run goes on from the list_checkpoint.txt in it, seeding every directory that run had not finished (in-flight ones from their cursor). Mutually exclusive with the other file flags; -prefix must be empty (the snapshot defines the scope)")
@@ -32,6 +33,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: -c config.yaml -bkt <bucket> [-prefix p]")
 		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -check-file <path>   (re-check failed objects from a prior run)")
 		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -backup-file <path>  (requires backup_bucket in config)")
+		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -resume-check <dir>  (goes on from a killed check-file run's result directory)")
 		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -resume-backup <dir>  (goes on from a killed backup run's result directory)")
 		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -list-file <path>    (re-lists the failed pages in list_failed.txt)")
 		os.Exit(2)
@@ -42,19 +44,19 @@ func main() {
 		log.Fatalf("load config: %v", err)
 	}
 
-	// The five file flags are mutually exclusive input sources.
+	// The six file flags are mutually exclusive input sources.
 	fileFlags := 0
-	for _, s := range []string{*checkFile, *backupFile, *resumeBackup, *listFile, *resumeList} {
+	for _, s := range []string{*checkFile, *backupFile, *resumeCheck, *resumeBackup, *listFile, *resumeList} {
 		if s != "" {
 			fileFlags++
 		}
 	}
 	if fileFlags > 1 {
-		fmt.Fprintln(os.Stderr, "usage: -check-file / -backup-file / -resume-backup / -list-file / -resume-list are mutually exclusive")
+		fmt.Fprintln(os.Stderr, "usage: -check-file / -resume-check / -backup-file / -resume-backup / -list-file / -resume-list are mutually exclusive")
 		os.Exit(2)
 	}
-	if *checkFile != "" && !cfg.IsCheck {
-		fmt.Fprintln(os.Stderr, "usage: -check-file requires -c config with is_check=true")
+	if (*checkFile != "" || *resumeCheck != "") && !cfg.IsCheck {
+		fmt.Fprintln(os.Stderr, "usage: -check-file / -resume-check require -c config with is_check=true")
 		os.Exit(2)
 	}
 	// -resume-list defines its own scan scope (the journal's prefix set);
@@ -96,13 +98,17 @@ func main() {
 	mwErr := io.MultiWriter(os.Stderr, runLog)
 	log.SetOutput(mwErr)
 
-	printConfig(mwOut, *cfgPath, cfg, *bucket, *prefix, *checkFile, *backupFile, *resumeBackup, *listFile, *resumeList, runLogPath)
+	printConfig(mwOut, *cfgPath, cfg, *bucket, *prefix, *checkFile, *resumeCheck, *backupFile, *resumeBackup, *listFile, *resumeList, runLogPath)
 
-	// A resumed backup run goes straight to runBackup: like -backup-file it
-	// reads no listing, and unlike it, it has no input file to pass run().
-	if *resumeBackup != "" {
+	// A resumed backup or check-file run goes straight to its own function:
+	// like -backup-file and -check-file it reads no listing, and unlike them
+	// it has no input file to pass on.
+	switch {
+	case *resumeBackup != "":
 		err = runBackup(cfg, *bucket, "", *resumeBackup, mwOut)
-	} else {
+	case *resumeCheck != "":
+		err = runCheckFile(cfg, *bucket, "", *resumeCheck, mwOut)
+	default:
 		err = run(cfg, *bucket, *prefix, *checkFile, *backupFile, *listFile, *resumeList, mwOut)
 	}
 	if err != nil {
@@ -125,12 +131,13 @@ func logTime() string { return time.Now().Format(logTimeFormat) }
 // lines that surround it in run.log. The block opens with the time it is
 // printed: it is the first thing a run writes, so that time is when the run
 // started.
-func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, checkFile, backupFile, resumeBackup, listFile, resumeList, runLogPath string) {
+func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, checkFile, resumeCheck, backupFile, resumeBackup, listFile, resumeList, runLogPath string) {
 	fmt.Fprintf(w, "%s === config ===\n", logTime())
 	fmt.Fprintf(w, "    config: %s\n", cfgPath)
 	fmt.Fprintf(w, "    bucket: %s\n", bucket)
 	fmt.Fprintf(w, "    prefix: %s\n", orEmpty(prefix))
 	fmt.Fprintf(w, "    check_file: %s\n", orEmpty(checkFile))
+	fmt.Fprintf(w, "    resume_check: %s\n", orEmpty(resumeCheck))
 	fmt.Fprintf(w, "    backup_file: %s\n", orEmpty(backupFile))
 	fmt.Fprintf(w, "    resume_backup: %s\n", orEmpty(resumeBackup))
 	fmt.Fprintf(w, "    list_file: %s\n", orEmpty(listFile))
@@ -622,17 +629,28 @@ func objChCapacity(cfg *Config) int {
 	return n
 }
 
-// runCheckFile drives the -check-file mode: check_concurrency workers
-// consume checkJobs (a HEAD, the ETag comparison, then the probes; see
-// Checker). The run works through a list and keeps a checkpoint of it, the
-// way a backup run does (see runBackup).
+// runCheckFile drives the -check-file and -resume-check modes:
+// check_concurrency workers consume checkJobs (a HEAD, the ETag comparison,
+// then the probes; see Checker). The run works through a list and keeps a
+// checkpoint of it, the way a backup run does (see runBackup).
 //
-// The run's list is <OutputDir>/check_list.txt: a copy of the input. With
-// the checkpoint the result directory then holds everything a later run
-// needs to go on from where this one was killed.
+// The run's list is <OutputDir>/check_list.txt. A -check-file run copies its
+// input there. A -resume-check run names the result directory of a run that
+// was killed: its list holds the rows of that run's list after that run's
+// checkpoint, the rows that run did not handle, and the work goes on from
+// there. Either way the run keeps a checkpoint of its own, so it can be
+// resumed in turn. Exactly one of checkFile and resumeCheck is set.
 func runCheckFile(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.Writer) error {
 	if err := preflightCheck(cfg, bucket); err != nil {
 		return err
+	}
+	if resumeCheck != "" {
+		// Checked before this run opens its result files. With
+		// output_dir_timestamp: false they are the previous run's files, and
+		// a run that cannot resume has to leave them as they are.
+		if _, err := os.Stat(filepath.Join(resumeCheck, checkRunFiles.list)); err != nil {
+			return fmt.Errorf("resume check: %s has no %s (it is not the result directory of a check-file run, or that run was killed before its list was in place; start again with -check-file)", resumeCheck, checkRunFiles.list)
+		}
 	}
 	// The per-node slow-worker table, shared by the check workers' slow modes
 	// and read by the progress line (nodes_ok=<not isolated>/<total>). Built
@@ -652,9 +670,19 @@ func runCheckFile(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.
 	// The run's list. A failure here ends the run before any object is
 	// touched.
 	listPath := filepath.Join(cfg.OutputDir, checkRunFiles.list)
-	if err := copyRunList(checkFile, cfg.OutputDir, checkRunFiles); err != nil {
-		out.Close()
-		return fmt.Errorf("copy the check list to %s: %w", listPath, err)
+	switch {
+	case resumeCheck != "":
+		listRows, checkpoint, remaining, err := writeResumeList(resumeCheck, cfg.OutputDir, checkRunFiles)
+		if err != nil {
+			out.Close()
+			return fmt.Errorf("resume check: %w", err)
+		}
+		log.Printf("check: resume from %s: %d rows in its list, checkpoint after row %d, %d rows to check", resumeCheck, listRows, checkpoint, remaining)
+	default:
+		if err := copyRunList(checkFile, cfg.OutputDir, checkRunFiles); err != nil {
+			out.Close()
+			return fmt.Errorf("copy the check list to %s: %w", listPath, err)
+		}
 	}
 
 	ch := make(chan checkJob, objChCapacity(cfg))

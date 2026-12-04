@@ -411,6 +411,189 @@ func TestRunCheckFileInputReadErrorFailsTheRun(t *testing.T) {
 	}
 }
 
+// checkRunConfig is a Config for a -check-file run against f that writes its
+// result files into dir. A Config built this way leaves
+// check_checkpoint_interval_sec at 0, which takes the default.
+func checkRunConfig(f *fakeBackupS3Server, dir string) *Config {
+	return &Config{
+		Endpoints:        []string{strings.TrimPrefix(f.srv.URL, "http://")},
+		Scheme:           "http",
+		AK:               "test",
+		SK:               "test",
+		OutputDir:        dir,
+		IsCheck:          true,
+		CheckConcurrency: 2,
+		ListConcurrency:  1,
+	}
+}
+
+// checkListRows adds n clean regular objects k1..kn to f and returns their
+// rows, as a -check-file list holds them.
+func checkListRows(f *fakeBackupS3Server, n int) []string {
+	rows := make([]string, 0, n)
+	for i := 1; i <= n; i++ {
+		key := "k" + strconv.Itoa(i)
+		f.objects[key] = fakeBackupObject{ETag: md5Hex([]byte("clean")), Content: []byte("clean")}
+		rows = append(rows, "srcbucket\x1f"+key+"\x1f"+md5Hex([]byte("clean")))
+	}
+	return rows
+}
+
+// TestRunCheckFileResumeChecksOnlyTheRowsAfterTheCheckpoint — a -resume-check
+// run takes the rows of the previous run's list after its checkpoint and
+// leaves the ones before it alone. Its own directory then holds the shorter
+// list and a checkpoint of its own.
+func TestRunCheckFileResumeChecksOnlyTheRowsAfterTheCheckpoint(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	rows := checkListRows(f, 6)
+	// The previous run was killed once its checkpoint passed row 4.
+	prev := t.TempDir()
+	writeFile(t, prev, checkRunFiles.list, strings.Join(rows, "\n")+"\n")
+	writeFile(t, prev, checkRunFiles.checkpoint, "4\n")
+	dir := t.TempDir()
+
+	var buf bytes.Buffer
+	if err := runCheckFile(checkRunConfig(f, dir), "srcbucket", "", prev, &buf); err != nil {
+		t.Fatalf("run returned err: %v", err)
+	}
+	for _, want := range []string{"read: 2", "ok_obj: 2"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("summary missing %s\nfull:\n%s", want, buf.String())
+		}
+	}
+	want := strings.Join(rows[4:], "\n") + "\n"
+	assertFileContentUnordered(t, dir, filepath.Join("_unknown", "ok_objects.txt"), want)
+	assertFileContent(t, dir, checkRunFiles.list, want)
+	assertFileContent(t, dir, checkRunFiles.checkpoint, "2\n")
+}
+
+// TestRunCheckFileResumeRefusesADirectoryWithoutAList — the directory named
+// to -resume-check holds no list, here because that run was killed while
+// copying it. Nothing is checked and no list is written.
+func TestRunCheckFileResumeRefusesADirectoryWithoutAList(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	rows := checkListRows(f, 1)
+	prev := t.TempDir()
+	writeFile(t, prev, checkRunFiles.list+".tmp", rows[0]+"\n")
+	dir := t.TempDir()
+
+	var buf bytes.Buffer
+	err := runCheckFile(checkRunConfig(f, dir), "srcbucket", "", prev, &buf)
+	if err == nil || !strings.Contains(err.Error(), checkRunFiles.list) {
+		t.Fatalf("run error = %v, want one naming the missing %s", err, checkRunFiles.list)
+	}
+	assertFileAbsent(t, dir, checkRunFiles.list)
+	assertFileAbsent(t, dir, filepath.Join("_unknown", "ok_objects.txt"))
+}
+
+// TestRunCheckFileResumeRefusesACheckpointThatIsNotARow — a checkpoint that
+// is not a row number (an empty file, say, after a power loss) is not
+// guessed at: the run fails, nothing is checked, and the previous run's
+// files are left as they are.
+func TestRunCheckFileResumeRefusesACheckpointThatIsNotARow(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	rows := checkListRows(f, 1)
+	prev := t.TempDir()
+	writeFile(t, prev, checkRunFiles.list, rows[0]+"\n")
+	writeFile(t, prev, checkRunFiles.checkpoint, "")
+
+	var buf bytes.Buffer
+	err := runCheckFile(checkRunConfig(f, t.TempDir()), "srcbucket", "", prev, &buf)
+	if err == nil || !strings.Contains(err.Error(), checkRunFiles.checkpoint) {
+		t.Fatalf("run error = %v, want one naming the unreadable %s", err, checkRunFiles.checkpoint)
+	}
+	assertFileContent(t, prev, checkRunFiles.list, rows[0]+"\n")
+	assertFileContent(t, prev, checkRunFiles.checkpoint, "")
+}
+
+// TestRunCheckFileResumeRefusesACheckpointPastTheList — a checkpoint naming
+// a row the list does not have describes some other list: the run fails
+// rather than skip rows of this one.
+func TestRunCheckFileResumeRefusesACheckpointPastTheList(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	rows := checkListRows(f, 1)
+	prev := t.TempDir()
+	writeFile(t, prev, checkRunFiles.list, rows[0]+"\n")
+	writeFile(t, prev, checkRunFiles.checkpoint, "5\n")
+	dir := t.TempDir()
+
+	var buf bytes.Buffer
+	err := runCheckFile(checkRunConfig(f, dir), "srcbucket", "", prev, &buf)
+	if err == nil || !strings.Contains(err.Error(), "row 5") {
+		t.Fatalf("run error = %v, want one saying the checkpoint names row 5", err)
+	}
+	assertFileAbsent(t, dir, checkRunFiles.list)
+}
+
+// TestRunCheckFileWithAnEmptyList — a run with nothing to check ends with a
+// checkpoint at row 0, and resuming from it has nothing to do either.
+func TestRunCheckFileWithAnEmptyList(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	dir := t.TempDir()
+	cfg := checkRunConfig(f, dir)
+	input := filepath.Join(t.TempDir(), "empty.txt")
+	if err := os.WriteFile(input, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := runCheckFile(cfg, "srcbucket", input, "", &buf); err != nil {
+		t.Fatalf("first run returned err: %v", err)
+	}
+	if !strings.Contains(buf.String(), "read: 0") {
+		t.Errorf("first run's summary is missing read: 0\nfull:\n%s", buf.String())
+	}
+	assertFileContent(t, dir, checkRunFiles.checkpoint, "0\n")
+
+	buf.Reset()
+	if err := runCheckFile(cfg, "srcbucket", "", dir, &buf); err != nil {
+		t.Fatalf("resumed run returned err: %v", err)
+	}
+	if !strings.Contains(buf.String(), "read: 0") {
+		t.Errorf("resumed run's summary is missing read: 0\nfull:\n%s", buf.String())
+	}
+	assertFileContent(t, dir, checkRunFiles.list, "")
+	assertFileContent(t, dir, checkRunFiles.checkpoint, "0\n")
+}
+
+// TestScanAndCheckFileShareAnOutputDirectory — a scan and a -check-file run
+// may write into the same result directory (output_dir_timestamp: false).
+// Each keeps a checkpoint of its own name there, and neither run touches
+// the other's.
+func TestScanAndCheckFileShareAnOutputDirectory(t *testing.T) {
+	list := newFakeListS3()
+	defer list.Close()
+	check := newFakeBackupS3Server(t)
+	dir := t.TempDir()
+	rows := checkListRows(check, 2)
+	input := filepath.Join(t.TempDir(), "check.txt")
+	if err := os.WriteFile(input, []byte(strings.Join(rows, "\n")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// A scan, then a check-file run, into the same directory.
+	scanCfg := listingConfig(list, dir)
+	var buf bytes.Buffer
+	if err := run(scanCfg, "srcbucket", "", "", "", "", "", &buf); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	checkCfg := checkRunConfig(check, dir)
+	if err := runCheckFile(checkCfg, "srcbucket", input, "", &buf); err != nil {
+		t.Fatalf("check-file run: %v", err)
+	}
+	assertFileContent(t, dir, checkRunFiles.checkpoint, "2\n")
+	// A finished scan leaves an empty snapshot; the check-file run's list
+	// replacement, which removes its own checkpoint first, left it alone.
+	assertFileContent(t, dir, listCheckpointName, "")
+	// A second scan goes on where it would and leaves the check-file
+	// run's files alone.
+	if err := run(scanCfg, "srcbucket", "", "", "", "", "", &buf); err != nil {
+		t.Fatalf("second scan: %v", err)
+	}
+	assertFileContent(t, dir, checkRunFiles.checkpoint, "2\n")
+	assertFileContent(t, dir, checkRunFiles.list, strings.Join(rows, "\n")+"\n")
+}
+
 // TestRunListFileRelistsOnlyTheFailedPages — a -list-file round takes the
 // rows of a prior run's list_failed.txt and lists each failed page again: a
 // row with a marker from that marker, a single-field row from the top of its
