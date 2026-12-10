@@ -502,3 +502,116 @@ func TestRowsFeedBackRealS3(t *testing.T) {
 		}
 	}
 }
+
+// TestLongChunkHeaderRealS3 — on a real endpoint a chunk header longer than
+// 128 bytes is found wherever a corrupted upload puts one. The AWS SDK for
+// .NET writes a 168-byte header for a chunk signed with SigV4a (the signature
+// padded to 144 characters, sigV4aHead); the head probes read 256 bytes, so
+// they hold it whole: at the head of an object read by head and tail probes,
+// in an object small enough to be read at once, and at the head of a
+// multipart part — also a last part shorter than the read itself. The tail
+// probe goes on reading 128 bytes and still finds the trailer marker.
+//
+// TestRowsFeedBackRealS3 covers a SigV4 header (89 bytes) on a real endpoint
+// through the scan, -check-file and -backup-file. What it does not cover is
+// a header that does not fit in the 128 bytes the probes used to read.
+func TestLongChunkHeaderRealS3(t *testing.T) {
+	// The scan logs each journal snapshot; keep the test output clean.
+	var logs bytes.Buffer
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(oldWriter); log.SetFlags(oldFlags) })
+
+	env := realS3OrSkip(t)
+	bkt := envOr("S3_LONG_HEADER_BUCKET", "rows-long-header")
+	env.ensureBucket(t, bkt)
+
+	const partSize = 5 << 20
+	// withHead is a body of size bytes that opens with head.
+	withHead := func(size int, head string) []byte {
+		b := filler(size, 1)
+		copy(b, head)
+		return b
+	}
+	// Six regular objects. reg-trailer is an unsigned-trailer upload: it
+	// opens with a chunk-size line, so the head probe is followed by a tail
+	// one, and ends with the marker.
+	const trailerTail = "\r\n0\r\nx-amz-checksum-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n"
+	regTrailer := withHead(4096, "2000\r\n")
+	copy(regTrailer[4096-len(trailerTail):], trailerTail)
+	regular := []struct {
+		key     string
+		body    []byte
+		corrupt bool
+	}{
+		{"reg-sigv4a-large", withHead(4096, sigV4aHead), true},
+		{"reg-sigv4a-whole", withHead(1024, sigV4aHead), true}, // read at once: at most the threshold
+		{"reg-sigv4a-1025", withHead(1025, sigV4aHead), true},  // one byte over: head and tail probes
+		{"reg-uppercase", withHead(4096, "12C;chunk-signature="+strings.Repeat("ab", 32)+"\r\n"), true},
+		{"reg-trailer", regTrailer, true},
+		{"reg-clean", filler(4096, 1), false},
+	}
+	for _, o := range regular {
+		env.putRegular(t, bkt, o.key, o.body)
+	}
+	// Three multipart objects of a 5 MiB part and a second one. The second
+	// part of mp-sigv4a-short-last is 200 bytes, less than a head probe
+	// reads, and holds the whole header.
+	env.putMultipart(t, bkt, "mp-sigv4a-part", filler(partSize, 1), withHead(1<<20, sigV4aHead))
+	env.putMultipart(t, bkt, "mp-sigv4a-short-last", filler(partSize, 1), withHead(200, sigV4aHead))
+	env.putMultipart(t, bkt, "mp-clean", filler(partSize, 1), filler(1<<20, 1))
+
+	row := func(key string, offsets ...int64) string {
+		t.Helper()
+		fields := []string{bkt, key, env.headETag(t, bkt, key)}
+		for _, off := range offsets {
+			fields = append(fields, strconv.FormatInt(off, 10))
+		}
+		return strings.Join(fields, rowSep)
+	}
+	var buf bytes.Buffer
+
+	// 1. The scan, multipart check off: every regular object with a header
+	// is corrupted, the clean one is not, and the multipart ones are
+	// recorded unverified.
+	scanDir := t.TempDir()
+	cfg := env.config()
+	cfg.OutputDir, cfg.IsCheck, cfg.IsSuccessLog = scanDir, true, true
+	buf.Reset()
+	if err := run(cfg, bkt, "", "", "", "", "", &buf); err != nil {
+		t.Fatalf("scan: %v\n%s", err, buf.String())
+	}
+	if out := buf.String(); !strings.Contains(out, "list_all: 9 (list_obj: 6 list_mp: 3)") ||
+		!strings.Contains(out, "ok_obj: 1 corrupt_obj: 5") || !strings.Contains(out, "check_failed: 0") {
+		t.Fatalf("the scan did not end as expected:\n%s", buf.String())
+	}
+	var wantCorrupt []string
+	for _, o := range regular {
+		if o.corrupt {
+			wantCorrupt = append(wantCorrupt, row(o.key))
+		}
+	}
+	assertRows(t, scanDir, "corrupted_objects.txt", wantCorrupt...)
+	assertRows(t, scanDir, "ok_objects.txt", row("reg-clean"))
+	assertRows(t, scanDir, "mp.txt", row("mp-sigv4a-part"), row("mp-sigv4a-short-last"), row("mp-clean"))
+
+	// 2. -check-file on the multipart objects, with their part offsets.
+	checkDir := t.TempDir()
+	list := filepath.Join(t.TempDir(), "list.txt")
+	rows := []string{row("mp-sigv4a-part", 0, partSize), row("mp-sigv4a-short-last", 0, partSize), row("mp-clean", 0, partSize)}
+	if err := os.WriteFile(list, []byte(strings.Join(rows, "\n")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg = env.config()
+	cfg.OutputDir, cfg.IsCheck = checkDir, true
+	buf.Reset()
+	if err := run(cfg, bkt, "", "", list, "", "", &buf); err != nil {
+		t.Fatalf("-check-file: %v\n%s", err, buf.String())
+	}
+	if out := buf.String(); !strings.Contains(out, "ok_mp: 1 corrupt_mp: 2 check_failed: 0 mp_check_failed: 0 parse_failed: 0") {
+		t.Fatalf("-check-file did not end as expected:\n%s", buf.String())
+	}
+	assertRows(t, checkDir, "corrupted_mp.txt", row("mp-sigv4a-part", 0, partSize), row("mp-sigv4a-short-last", 0, partSize))
+	assertRows(t, checkDir, "ok_mp.txt", row("mp-clean", 0, partSize))
+}

@@ -614,6 +614,8 @@ S3_ENDPOINT=127.0.0.1:9100 S3_AK=minioadmin S3_SK=minioadmin123 \
 
 `TestScanPagesWithV1RealS3`（`real_s3_test.go`，2026-11-30 加）是工具自己的翻页第一次对着真实服务端跑；上面两个测试的桶都只有一页，从不翻页。它把 `max_keys` 设成 1，`pg/` 下 6 个对象（一个目录加五个对象），每个条目一页，开着和不开 `encoding_type_url` 各扫一遍，核对每个对象恰好出现一次、LIST 一共 7 次。对象名是挑过的：`pg/a one/` 是排在最前的目录，`pg/a two` 恰好排在它和它编码后的名字 `pg/a+one/` 之间，marker 不解码就回传会把它漏掉；其余名字含 `+ ~ %`。把实现改坏两处它都失败：不读 `NextMarker`，停在第一页；marker 不解码就回传，30 秒后失败并报「同一页被反复列举」（这时 minio 把同一页原样再返回一次，扫描不会结束，所以测试带 30 秒的看门狗）。桶名默认 `rows-paging`，可以用 `S3_PAGING_BUCKET` 换。
 
+`TestLongChunkHeaderRealS3`（`real_s3_test.go`，2026-12-10 加）在真实端点上核对超过 128 字节的分块头能被认出来（见不变量 16）。桶里有 6 个普通对象和 3 个多段对象。普通对象：开头是 .NET 写出的 SigV4a 分块头（168 字节）的大小各为 4096、1024、1025 字节，分别走开头加尾部探测、一次读全、刚超过阈值三条路径；开头是大写长度的 HMAC 分块头；结尾是 trailer 标记；一个干净对象。多段对象：第二段开头是 SigV4a 分块头（第二段 1 MiB，以及只有 200 字节的最后一段），加一个干净的多段对象，用 `-check-file` 带分段偏移检查。它不在默认的 `go test ./...` 里，没有设 `S3_ENDPOINT` 时跳过；桶名默认 `rows-long-header`，可以用 `S3_LONG_HEADER_BUCKET` 换。把实现改坏两处（开头探测改回 128 字节、签名改回固定 64 位），在本地 minio 上它都失败。
+
 ### 7.4 kill -9 + -resume-list 冒烟（复用 7.1/7.2 环境）
 
 验证扫描被 SIGKILL 后从 journal 快照断点续跑的闭环（进程不拦截信号，Ctrl-C / kill / kill -9 效果相同：都不执行收尾代码；`list_checkpoint.txt` 是唯一的续跑依据）。步骤已按覆盖式快照改写，断言是从设计和代码推出来的；**在本地 minio 上的重跑待做**，用假 S3 的等价端到端实跑记录附在本节末尾。
