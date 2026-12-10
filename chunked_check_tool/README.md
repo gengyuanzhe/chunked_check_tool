@@ -112,6 +112,9 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | `latency_window_sec` | `60` | 进度行上耗时字段的周期长度（秒）：LIST 的 `list_avg_ms`/`list_max_ms` 和 GET 的 `get_avg_ms`/`get_max_ms` 都只统计这么长时间内返回的请求，每过一个周期清零重算，反映**当前批次**的情况。从运行开始累计的平均耗时不再记录（它会被早期 spike 稀释、掩盖当前批次问题）。0 与不配相同取默认 60，负值启动报错 |
 | `multipart_check_mode` | `0` | 多段对象损坏检查模式：`0`=关闭（全部写 `mp.txt` 不检查）；`1`=offset 检查（LIST 带 `internal-list-mp-offset: true` header，服务端返回 `<md5>-<partcnt>-<off0>\|<off1>\|...` 格式 ETag（注：ETag 内部分隔符仍是 `\|`，由服务端生成），按真实 part 边界逐段检查；解析不出 offsets 的对象回落 `list_parse_failed.txt`，配套 `list_parse_failed.log` 记录完整 ETag） |
 | `whole_object_probe_threshold` | `1024` | 小对象全读阈值（字节）。`0 < Size <= 该值` 时走快路径：单次 RangeGet 读全对象，1 请求覆盖段首+段尾两种损坏；超过该值走多探测：普通对象先读 head@0，head 以 chunk 长度行 `<hexlen>\r\n` 开头才再读 tail@Size-128（否则 1 请求即判干净）；多段每 part offset 一次 `[off_i, off_i+128]` 探测（N 请求，无 tail probe）。普通对象两种路径是同一条规则：开头是签名头，或者以 chunk 长度行开头且尾部有 trailer 标记，才算损坏。`0` 与不配相同取默认 1024；负值启动报错 |
+| `chunk_sig_regex` | （内置） | 段首签名头的正则（Go regexp 语法）。不写或写空串用内置值 `^[0-9a-fA-F]+;chunk-signature=[0-9a-fA-F]{64}\r\n`；编译不过启动报错。原样使用，不自动补 `^` |
+| `trailer_regex` | （内置） | 对象尾 trailer 标记的正则（只对单次 PUT 生效）。不写或写空串用内置值 `0\r\nx-amz-checksum-[a-z0-9]+:[^\r\n]*\n?(?:\r\n){2,}$`（值后面可以有一个 `\n`，标记后面只可能再有 `\r\n`）；编译不过启动报错。原样使用，不自动补结尾锚 |
+| `chunk_size_line_regex` | （内置） | chunk 长度行的正则，本身不算判据，只作 `trailer_regex` 的前提。不写或写空串用内置值 `^[0-9a-fA-F]+\r\n`；编译不过启动报错。原样使用 |
 | `is_multipart_success_log` | `false` | 主扫描：`true` 时把干净的多段对象 key 写入 `<ownerID>/ok_mp.txt`。`-check-file` 模式恒记录，不受此项控制 |
 | `failure_threshold` | `3` | 同一个 worker 连续失败多少次进入慢速模式：达到后每做下一项之前先等 `slow_mode_interval_sec` 秒，成功一次恢复正常速度。只有节点出故障才算失败：请求没有拿到应答（超时、连接不上）或应答是 5xx。4xx 不算（404 对象已经不在了、403 没有权限，照常写失败文件）——节点在应答，和一次成功一样把连续失败清零、结束慢速模式。不发请求就落定的对象（空对象、没有分段边界的多段对象）既不算失败、也不结束慢速模式，上一项是这类对象时下一项之前也不等。不配或 0 用默认 3，负值启动报错 |
 | `slow_mode_interval_sec` | `60` | 慢速模式下两次请求之间至少隔多少秒（上一项没有发请求时，下一项之前不等）。不配或 0 用默认 60，负值、NaN、无穷大启动报错 |

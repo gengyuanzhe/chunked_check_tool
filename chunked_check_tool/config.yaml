@@ -53,6 +53,18 @@ multipart_check_mode: 0
 # 主扫描里 multipart_check_mode != 0 时生效；-check-file 模式恒记录，不受此项控制
 is_multipart_success_log: false
 
+# 判断对象是否损坏的三条正则（Go regexp 语法）。不写或写空串就用下面的内置默认值；
+# 编译不过启动即报错。正则里有反斜杠，用单引号写：单引号里反斜杠原样保留（\r\n 就是
+# 正则的 \r\n）；用双引号的话 YAML 会先把 \r、\n 解释成真正的回车换行，要写成 \\r\\n，
+# 其它转义（\d、\. 之类）也都要多写一个反斜杠。
+#   chunk_sig_regex       段首的签名头 <hexlen>;chunk-signature=<64hex>\r\n
+#   trailer_regex         对象尾的 trailer 标记（只对单次 PUT 生效）
+#   chunk_size_line_regex chunk 长度行：本身不算判据，只作 trailer_regex 的前提
+# 原样使用：不自动补开头的 ^，也不自动补结尾的 $。
+# chunk_sig_regex: '^[0-9a-fA-F]+;chunk-signature=[0-9a-fA-F]{64}\r\n'
+# trailer_regex: '0\r\nx-amz-checksum-[a-z0-9]+:[^\r\n]*\n?(?:\r\n){2,}$'
+# chunk_size_line_regex: '^[0-9a-fA-F]+\r\n'
+
 # 同一个 worker 连续失败多少次后进入慢速模式：之后两次请求之间先等 slow_mode_interval_sec
 # 秒，节点应答过一次（成功或任何 4xx）就恢复正常速度。只有节点出故障才算失败：请求没有
 # 拿到应答（超时、连接不上），或者应答是 5xx。404、403 这类 4xx 不算（404 是对象已经不在

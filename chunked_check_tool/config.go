@@ -160,6 +160,12 @@ type Config struct {
 	// two requests. A float so that tests can use fractions of a second.
 	// Default 60; 0 (absent) = default, negative, NaN and infinity rejected.
 	SlowModeIntervalSec float64 `yaml:"slow_mode_interval_sec"`
+	// The three regexes a run decides corruption with (checker.go). An
+	// absent or empty key keeps the built-in pattern; one that does not
+	// compile is rejected by LoadConfig.
+	ChunkSigRegex      string `yaml:"chunk_sig_regex"`
+	TrailerRegex       string `yaml:"trailer_regex"`
+	ChunkSizeLineRegex string `yaml:"chunk_size_line_regex"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -317,6 +323,11 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.SlowModeIntervalSec == 0 {
 		cfg.SlowModeIntervalSec = defaultSlowModeIntervalSec
+	}
+	// The corruption regexes. Absent or empty keeps the built-in pattern;
+	// one that does not compile stops the run here, before any worker.
+	if _, err := compilePatterns(&cfg); err != nil {
+		return nil, err
 	}
 	return &cfg, nil
 }

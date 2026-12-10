@@ -1049,3 +1049,83 @@ func TestPrintConfigNamesTheSlowModeSettings(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadConfig_CorruptionRegexes — the three regexes a run decides with
+// come from the config file; a key that is absent or empty keeps the built-in
+// default, and one that does not compile stops the run before any worker
+// starts.
+func TestLoadConfig_CorruptionRegexes(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		yaml         string
+		wantChunkSig string
+		wantTrailer  string
+		wantSizeLine string
+		err          string
+	}{
+		{"absent", "", defaultChunkSigPattern, defaultTrailerPattern, defaultChunkSizeLinePattern, ""},
+		{"empty", "chunk_sig_regex: ''\ntrailer_regex: ''\nchunk_size_line_regex: ''\n",
+			defaultChunkSigPattern, defaultTrailerPattern, defaultChunkSizeLinePattern, ""},
+		{"explicit", "chunk_sig_regex: '^CORRUPT'\ntrailer_regex: 'TAIL$'\nchunk_size_line_regex: '^HDR'\n",
+			"^CORRUPT", "TAIL$", "^HDR", ""},
+		{"one of three", "trailer_regex: 'TAIL$'\n",
+			defaultChunkSigPattern, "TAIL$", defaultChunkSizeLinePattern, ""},
+		{"uncompilable chunk_sig_regex", "chunk_sig_regex: '('\n", "", "", "", "chunk_sig_regex"},
+		{"uncompilable trailer_regex", "trailer_regex: 'a{2,1}'\n", "", "", "", "trailer_regex"},
+		{"uncompilable chunk_size_line_regex", "chunk_size_line_regex: '['\n", "", "", "", "chunk_size_line_regex"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "cfg.yaml")
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			if err := os.WriteFile(path, content, 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("expected %q error, got %v", tc.err, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := cfg.patterns()
+			for _, got := range []struct {
+				field, pattern, want string
+			}{
+				{"chunk_sig_regex", p.chunkSig.String(), tc.wantChunkSig},
+				{"trailer_regex", p.trailer.String(), tc.wantTrailer},
+				{"chunk_size_line_regex", p.chunkSizeLine.String(), tc.wantSizeLine},
+			} {
+				if got.pattern != got.want {
+					t.Errorf("%s = %q, want %q", got.field, got.pattern, got.want)
+				}
+			}
+		})
+	}
+}
+
+// TestPrintConfigNamesTheCorruptionRegexes — the snapshot shows the three
+// regexes as they are in effect (the defaults when the file names none), so
+// run.log says what a run actually decided with.
+func TestPrintConfigNamesTheCorruptionRegexes(t *testing.T) {
+	var buf bytes.Buffer
+	printConfig(&buf, "cfg.yaml", &Config{}, "bkt", "", "", "", "", "", "", "", "")
+	for _, want := range []string{
+		"\n    chunk_sig_regex: " + defaultChunkSigPattern + "\n",
+		"\n    trailer_regex: " + defaultTrailerPattern + "\n",
+		"\n    chunk_size_line_regex: " + defaultChunkSizeLinePattern + "\n",
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
+		}
+	}
+
+	buf.Reset()
+	printConfig(&buf, "cfg.yaml", &Config{TrailerRegex: "TAIL$"}, "bkt", "", "", "", "", "", "", "", "")
+	if want := "\n    trailer_regex: TAIL$\n"; !strings.Contains(buf.String(), want) {
+		t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
+	}
+}

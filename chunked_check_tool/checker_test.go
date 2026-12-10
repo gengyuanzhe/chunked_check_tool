@@ -54,6 +54,24 @@ func TestChunkSigRegex(t *testing.T) {
 	}
 }
 
+// TestTrailerRegexMatchesEveryDocumentedEnding — the three endings of an
+// unsigned-trailer body that the AWS user guide and the SDKs give: the
+// value followed by CRLF CRLF (aws-sdk-go-v2, botocore), the value followed
+// by a line feed and CRLF CRLF (minio-go, the guide's "optional \n"), and
+// the guide's Example 1, which lists one more CRLF after the trailer chunk.
+func TestTrailerRegexMatchesEveryDocumentedEnding(t *testing.T) {
+	const head = "2000\r\n<object bytes>\r\n0\r\n"
+	for name, body := range map[string]string{
+		"aws-sdk-go-v2 and botocore": head + "x-amz-checksum-sha256:abc=\r\n\r\n",
+		"minio-go":                   head + "x-amz-checksum-sha256:abc=\n\r\n\r\n",
+		"AWS user guide example 1":   head + "x-amz-checksum-crc32:YABb/g==\n\r\n\r\n\r\n",
+	} {
+		if !trailerRe.Match([]byte(body)) {
+			t.Errorf("trailerRe does not match the %s ending %q", name, body)
+		}
+	}
+}
+
 func TestCheckerHandleNormal(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir}
@@ -512,6 +530,23 @@ func TestTrailerRegex(t *testing.T) {
 		// directly (aws-sdk-go-v2, botocore). Both end a corrupted upload.
 		{"\r\n0\r\nx-amz-checksum-crc32:YABb/g==\n\r\n\r\n", true},
 		{"0\r\nx-amz-checksum-crc32:YABb/g==\n\r\n\r\n", true}, // empty payload: no leading \r\n
+		// The marker ends the upload, so it ends the body. The AWS user
+		// guide's Example 1 lists one more CRLF after the trailer chunk
+		// ("Every chunked upload must end with a final CRLF"); any number
+		// of those is still the end of the body.
+		{"\r\n0\r\nx-amz-checksum-sha256:abc=\r\n\r\n\r\n", true},
+		{"\r\n0\r\nx-amz-checksum-crc32:YABb/g==\n\r\n\r\n\r\n", true},
+		{"\r\n0\r\nx-amz-checksum-sha256:abc=\r\n\r\n\r\n\r\n\r\n", true},
+		// Anything but CRLFs after the marker is object data, not the end
+		// of an upload: the same text inside a body is not corruption.
+		{"\r\n0\r\nx-amz-checksum-sha256:abc=\r\n\r\nxyz", false},
+		{"\r\n0\r\nx-amz-checksum-sha256:abc=\r\n\r\n\r\nx", false},
+		{"\r\n0\r\nx-amz-checksum-sha256:abc=\r\n\r\n\n", false}, // a bare line feed is not a CRLF
+		// One line feed after the value is the documented form; two are
+		// not (no client writes them).
+		{"\r\n0\r\nx-amz-checksum-sha256:abc=\n\n\r\n\r\n", false},
+		// Line endings that are line feeds only are not the framing.
+		{"\n0\nx-amz-checksum-sha256:abc=\n\n", false},
 		// Missing the full framing — must not match.
 		{"x-amz-checksum-sha256:abc=", false},  // no 0\r\n prefix, no \r\n\r\n suffix
 		{"\r\n0\r\nx-amz-checksum-sha256:abc=", false}, // no trailing \r\n\r\n
@@ -898,6 +933,90 @@ func TestCheckerSinglePutRunsTrailerRe(t *testing.T) {
 	}
 }
 
+// TestCheckerSinglePutMarkerNotAtTheEndIsClean — the trailer marker ends an
+// upload, so it ends the body. A body that opens with a chunk-size line and
+// carries the marker text with object bytes after it is object data, not a
+// truncated upload.
+func TestCheckerSinglePutMarkerNotAtTheEndIsClean(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{OutputDir: dir, IsCheck: true, WholeObjectProbeThreshold: 0}
+	out, _ := NewOutput(cfg, "test-bkt", FileInputNone)
+	defer out.Close()
+	s := NewStats()
+	const size int64 = 4096
+	tail := []byte("\r\n0\r\nx-amz-checksum-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\nand more object bytes")
+	body := make([]byte, size)
+	for i := range body {
+		body[i] = 'x'
+	}
+	copy(body, "1000\r\n")
+	copy(body[size-int64(len(tail)):], tail)
+	worker := &FakeS3{RangeGetHandler: func(offset, length int64) ([]byte, error) {
+		end := offset + length
+		if end > size {
+			end = size
+		}
+		if offset >= size {
+			return nil, nil
+		}
+		return body[offset:end], nil
+	}}
+	c := NewChecker(worker, out, s, cfg)
+	c.Handle(VerifyTask{Key: "k", IsMultipart: false, Size: size, Offsets: nil})
+	if got := s.Snapshot().CorruptedObjects; got != 0 {
+		t.Errorf("corrupted=%d want 0 (the marker does not end the body)", got)
+	}
+}
+
+// TestCheckerUsesTheConfiguredRegexes — the regexes a run decides with are
+// the ones the config names, not the built-in ones. Each case gives a body
+// the defaults read as clean and a config whose regexes read it as corrupted.
+func TestCheckerUsesTheConfiguredRegexes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		cfg  Config
+	}{
+		{
+			name: "chunk_sig_regex",
+			body: "CORRUPT object bytes",
+			cfg:  Config{ChunkSigRegex: `^CORRUPT`},
+		},
+		{
+			name: "trailer_regex",
+			body: "HDR\r\nobject bytes\r\nTAIL",
+			cfg:  Config{ChunkSizeLineRegex: `^HDR\r\n`, TrailerRegex: `TAIL$`},
+		},
+		{
+			name: "chunk_size_line_regex gates the default trailer_regex",
+			body: "HDR\r\nobject bytes\r\n0\r\nx-amz-checksum-sha256:abc=\r\n\r\n",
+			cfg:  Config{ChunkSizeLineRegex: `^HDR\r\n`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, want := range []int64{0, 1} {
+				dir := t.TempDir()
+				cfg := tc.cfg
+				cfg.OutputDir = dir
+				cfg.IsCheck = true
+				cfg.WholeObjectProbeThreshold = 1024
+				if want == 0 {
+					// the same body under the defaults
+					cfg.ChunkSigRegex, cfg.TrailerRegex, cfg.ChunkSizeLineRegex = "", "", ""
+				}
+				out, _ := NewOutput(&cfg, "test-bkt", FileInputNone)
+				s := NewStats()
+				NewChecker(&FakeS3{Body: []byte(tc.body)}, out, s, &cfg).Handle(
+					VerifyTask{Key: "k", Size: int64(len(tc.body))})
+				if got := s.Snapshot().CorruptedObjects; got != want {
+					t.Errorf("corrupted=%d want %d (configured regexes in effect: %v)", got, want, want == 1)
+				}
+				out.Close()
+			}
+		})
+	}
+}
+
 // TestRunProbesThreeStates — runProbes returns probeClean / probeCorrupted
 // / probeFailed directly so list-check and -check-file share the same
 // detection. This test pins the three return paths independently of any
@@ -906,7 +1025,7 @@ func TestRunProbesThreeStates(t *testing.T) {
 	t.Run("clean", func(t *testing.T) {
 		f := &FakeS3{Body: []byte("nothing signature-like in here")}
 		task := VerifyTask{Key: "k", Size: 40, IsMultipart: false}
-		result, err := runProbes(context.Background(), f, task, 1024)
+		result, err := runProbes(context.Background(), f, task, 1024, (&Config{}).patterns())
 		if err != nil {
 			t.Errorf("err = %v, want nil", err)
 		}
@@ -917,7 +1036,7 @@ func TestRunProbesThreeStates(t *testing.T) {
 	t.Run("corrupted by chunkSigRe", func(t *testing.T) {
 		f := &FakeS3{Body: []byte(corruptBody)}
 		task := VerifyTask{Key: "k", Size: int64(len(corruptBody)), IsMultipart: false}
-		result, _ := runProbes(context.Background(), f, task, 1024)
+		result, _ := runProbes(context.Background(), f, task, 1024, (&Config{}).patterns())
 		if result != probeCorrupted {
 			t.Errorf("result = %v, want probeCorrupted", result)
 		}
@@ -925,7 +1044,7 @@ func TestRunProbesThreeStates(t *testing.T) {
 	t.Run("corrupted by trailerRe", func(t *testing.T) {
 		f := &FakeS3{Body: trailerBody}
 		task := VerifyTask{Key: "k", Size: int64(len(trailerBody)), IsMultipart: false}
-		result, _ := runProbes(context.Background(), f, task, 1024)
+		result, _ := runProbes(context.Background(), f, task, 1024, (&Config{}).patterns())
 		if result != probeCorrupted {
 			t.Errorf("result = %v, want probeCorrupted (unsigned-trailer has no chunk-signature, only trailer marker)", result)
 		}
@@ -933,7 +1052,7 @@ func TestRunProbesThreeStates(t *testing.T) {
 	t.Run("failed on GET error", func(t *testing.T) {
 		f := &FakeS3{Err: context.DeadlineExceeded}
 		task := VerifyTask{Key: "k", Size: 40, IsMultipart: false}
-		result, err := runProbes(context.Background(), f, task, 1024)
+		result, err := runProbes(context.Background(), f, task, 1024, (&Config{}).patterns())
 		if result != probeFailed {
 			t.Errorf("result = %v, want probeFailed", result)
 		}

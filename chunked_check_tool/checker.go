@@ -3,11 +3,21 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"regexp"
 
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/smithy-go"
+)
+
+// The built-in patterns. The config file can replace any of them
+// (chunk_sig_regex / trailer_regex / chunk_size_line_regex); an absent or
+// empty key keeps these.
+const (
+	defaultChunkSigPattern      = `^[0-9a-fA-F]+;chunk-signature=[0-9a-fA-F]{64}\r\n`
+	defaultTrailerPattern       = `0\r\nx-amz-checksum-[a-z0-9]+:[^\r\n]*\n?(?:\r\n){2,}$`
+	defaultChunkSizeLinePattern = `^[0-9a-fA-F]+\r\n`
 )
 
 // chunkSigRe matches the streaming chunked-upload signature header embedded
@@ -17,7 +27,7 @@ import (
 // Anchored: the header only counts at the first byte of the object or of a
 // part, where a corrupted body puts it. The same text elsewhere in a probe
 // is object data. matchFunc lines the anchor up with each part head.
-var chunkSigRe = regexp.MustCompile(`^[0-9a-fA-F]+;chunk-signature=[0-9a-fA-F]{64}\r\n`)
+var chunkSigRe = regexp.MustCompile(defaultChunkSigPattern)
 
 // trailerRe matches the aws-chunked trailer end-structure of a
 // STREAMING-UNSIGNED-PAYLOAD-TRAILER upload:
@@ -39,12 +49,19 @@ var chunkSigRe = regexp.MustCompile(`^[0-9a-fA-F]+;chunk-signature=[0-9a-fA-F]{6
 // algorithms won't evade detection; <value> is [^\r\n]* (bounded by ':' and
 // the line ending after it).
 //
+// The marker ends the upload, so it ends the body: after the value (and at
+// most one line feed) come two or more CRLFs and then nothing. The AWS user
+// guide's Example 1 lists one more CRLF after the trailer chunk ("Every
+// chunked upload must end with a final CRLF"), so the count is open-ended;
+// any other byte after the marker is object data, and the same text there is
+// not corruption.
+//
 // Only single-PUT trailer uploads land on private storage; multipart parts
 // encoded as trailer uploads are rejected (root AGENTS.md §1), so trailerRe
 // runs only on single-PUT probe paths (see matchFunc). The signed -TRAILER
 // variant is not matched (its value is followed by x-amz-trailer-signature,
 // not the end of the upload) but is caught by chunkSigRe.
-var trailerRe = regexp.MustCompile(`0\r\nx-amz-checksum-[a-z0-9]+:[^\r\n]*\n?\r\n\r\n`)
+var trailerRe = regexp.MustCompile(defaultTrailerPattern)
 
 // chunkSizeLineRe matches the chunk-size line that opens every
 // STREAMING-UNSIGNED-PAYLOAD-TRAILER body: <hex-size>\r\n, with no
@@ -55,7 +72,53 @@ var trailerRe = regexp.MustCompile(`0\r\nx-amz-checksum-[a-z0-9]+:[^\r\n]*\n?\r\
 // the request body verbatim, so an unsigned-trailer body always opens with
 // this line, and only such a body ends with the trailer marker. The marker
 // in an object whose head lacks the line is not counted.
-var chunkSizeLineRe = regexp.MustCompile(`^[0-9a-fA-F]+\r\n`)
+var chunkSizeLineRe = regexp.MustCompile(defaultChunkSizeLinePattern)
+
+// corruptionPatterns are the three compiled regexes a run decides with: the
+// chunk-signature header, the trailer marker, and the chunk-size line that
+// gates the trailer marker.
+type corruptionPatterns struct {
+	chunkSig      *regexp.Regexp
+	trailer       *regexp.Regexp
+	chunkSizeLine *regexp.Regexp
+}
+
+// compilePatterns compiles the regexes cfg names, taking the built-in
+// pattern for every one it leaves empty. LoadConfig calls it to reject a
+// regex that does not compile before any worker starts; the Checker calls it
+// to get the ones to decide with.
+func compilePatterns(cfg *Config) (*corruptionPatterns, error) {
+	p := &corruptionPatterns{}
+	var err error
+	if p.chunkSig, err = compileOrDefault(cfg.ChunkSigRegex, defaultChunkSigPattern); err != nil {
+		return nil, fmt.Errorf("chunk_sig_regex: %w", err)
+	}
+	if p.trailer, err = compileOrDefault(cfg.TrailerRegex, defaultTrailerPattern); err != nil {
+		return nil, fmt.Errorf("trailer_regex: %w", err)
+	}
+	if p.chunkSizeLine, err = compileOrDefault(cfg.ChunkSizeLineRegex, defaultChunkSizeLinePattern); err != nil {
+		return nil, fmt.Errorf("chunk_size_line_regex: %w", err)
+	}
+	return p, nil
+}
+
+func compileOrDefault(pattern, def string) (*regexp.Regexp, error) {
+	if pattern == "" {
+		return regexp.MustCompile(def), nil
+	}
+	return regexp.Compile(pattern)
+}
+
+// patterns returns the regexes to decide with. LoadConfig has already
+// rejected an uncompilable one, so a panic here can only come from a Config
+// built by hand that never went through it.
+func (c *Config) patterns() *corruptionPatterns {
+	p, err := compilePatterns(c)
+	if err != nil {
+		panic(err)
+	}
+	return p
+}
 
 // extractHTTPStatusCode pulls the HTTP status code off err if it wraps an
 // *awshttp.ResponseError (every S3 protocol error from the aws SDK does).
@@ -118,13 +181,16 @@ type Checker struct {
 	out    *Output
 	stats  *Stats
 	cfg    *Config
+	// patterns are the corruption regexes this checker decides with: the
+	// ones the config names, or the built-in defaults.
+	patterns *corruptionPatterns
 	// journal tracks scan progress for kill -9 resume (S3 listing only;
 	// nil = off).
 	journal *JournalTracker
 }
 
 func NewChecker(worker S3API, out *Output, stats *Stats, cfg *Config) *Checker {
-	return &Checker{worker: worker, out: out, stats: stats, cfg: cfg}
+	return &Checker{worker: worker, out: out, stats: stats, cfg: cfg, patterns: cfg.patterns()}
 }
 
 // SetJournal wires the progress tracker. Setter (not a constructor param)
@@ -305,7 +371,7 @@ func (c *Checker) verify(task VerifyTask, headAnswered bool) (nodeVerdict, error
 		}
 		return noRequestVerdict(headAnswered), nil
 	}
-	result, err := runProbes(context.Background(), c.worker, task, c.cfg.WholeObjectProbeThreshold)
+	result, err := runProbes(context.Background(), c.worker, task, c.cfg.WholeObjectProbeThreshold, c.patterns)
 	switch result {
 	case probeCorrupted:
 		if task.IsMultipart {
@@ -359,17 +425,18 @@ const (
 // all clean → probeClean; any RangeGet error → probeFailed (no further
 // probes); an object settled as corrupted → probeCorrupted.
 //
-// Single PUT follows probeSinglePut. Multipart matches chunkSigRe only, at
-// each part head (matchFunc).
+// Single PUT follows probeSinglePut. Multipart matches the chunk-signature
+// pattern only, at each part head (matchFunc).
 //
 // Shared by list-check and the file-input check mode (-check-file). Backup
-// mode does not probe. threshold is WholeObjectProbeThreshold from cfg.
-func runProbes(ctx context.Context, worker S3API, task VerifyTask, threshold int) (probeResult, error) {
+// mode does not probe. threshold is WholeObjectProbeThreshold from cfg; pat
+// are the regexes the run decides with.
+func runProbes(ctx context.Context, worker S3API, task VerifyTask, threshold int, pat *corruptionPatterns) (probeResult, error) {
 	probes := buildProbesStatic(task, threshold)
 	if !task.IsMultipart {
-		return probeSinglePut(ctx, worker, task, probes)
+		return probeSinglePut(ctx, worker, task, probes, pat)
 	}
-	match := matchFunc(task, probes)
+	match := matchFunc(task, probes, pat)
 	for _, p := range probes {
 		body, err := worker.RangeGetAt(ctx, task.Key, p.start, p.length)
 		if err != nil {
@@ -391,17 +458,17 @@ func runProbes(ctx context.Context, worker S3API, task VerifyTask, threshold int
 // tail probe. The first read settles everything but a trailer still out of
 // its reach, so the tail probe is only sent when the head opens with a
 // chunk-size line and holds no marker itself.
-func probeSinglePut(ctx context.Context, worker S3API, task VerifyTask, probes []probeSpec) (probeResult, error) {
+func probeSinglePut(ctx context.Context, worker S3API, task VerifyTask, probes []probeSpec, pat *corruptionPatterns) (probeResult, error) {
 	head, err := worker.RangeGetAt(ctx, task.Key, probes[0].start, probes[0].length)
 	if err != nil {
 		return probeFailed, err
 	}
 	switch {
-	case chunkSigRe.Match(head):
+	case pat.chunkSig.Match(head):
 		return probeCorrupted, nil
-	case !chunkSizeLineRe.Match(head):
+	case !pat.chunkSizeLine.Match(head):
 		return probeClean, nil
-	case trailerRe.Match(head):
+	case pat.trailer.Match(head):
 		return probeCorrupted, nil
 	case len(probes) == 1:
 		return probeClean, nil
@@ -410,7 +477,7 @@ func probeSinglePut(ctx context.Context, worker S3API, task VerifyTask, probes [
 	if err != nil {
 		return probeFailed, err
 	}
-	if trailerRe.Match(tail) {
+	if pat.trailer.Match(tail) {
 		return probeCorrupted, nil
 	}
 	return probeClean, nil
@@ -425,13 +492,13 @@ func probeSinglePut(ctx context.Context, worker S3API, task VerifyTask, probes [
 //     header is at byte 0.
 //   - the one-read plan: all part heads are inside the single body, each at
 //     its offset.
-func matchFunc(task VerifyTask, probes []probeSpec) func([]byte) bool {
+func matchFunc(task VerifyTask, probes []probeSpec, pat *corruptionPatterns) func([]byte) bool {
 	if len(probes) > 1 {
-		return chunkSigRe.Match
+		return pat.chunkSig.Match
 	}
 	return func(body []byte) bool {
 		for _, off := range task.Offsets {
-			if off < int64(len(body)) && chunkSigRe.Match(body[off:]) {
+			if off < int64(len(body)) && pat.chunkSig.Match(body[off:]) {
 				return true
 			}
 		}
