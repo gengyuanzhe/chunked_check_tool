@@ -101,6 +101,9 @@ func TestTheShippedConfigTemplateLoads(t *testing.T) {
 	if got, want := strings.Join(wayNames(cfg.uploadWays()), ","), strings.Join(wayNames(ways), ","); got != want {
 		t.Errorf("the template uploads %s, want it to name every combination: %s", got, want)
 	}
+	if len(cfg.bodyBytes) == 0 {
+		t.Error("the template names no content bytes")
+	}
 }
 
 // content_bytes names the bytes an object's content is made of, each as
@@ -208,6 +211,21 @@ func TestLoadConfigRejectsAWayItCannotUpload(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The config echo says which bytes the content is made of.
+func TestConfigLinesNameTheContentBytes(t *testing.T) {
+	cfg := &Config{
+		Endpoints: []string{"10.0.0.1:8080"}, Scheme: "https", AK: "ABCDEFGHIJKLMNOPQRST", SK: "0123456789abcdef",
+		Prefix: "p/", ObjectSize: 4096, Count: 2, ContentBytes: []string{"a", "0xff"},
+	}
+	if got := strings.Join(configLines(cfg), "\n"); !strings.Contains(got, "content_bytes: a, 0xff") {
+		t.Errorf("the config echo does not name the content bytes:\n%s", got)
+	}
+	cfg.ContentBytes = nil
+	if got := strings.Join(configLines(cfg), "\n"); !strings.Contains(got, "content_bytes: all byte values") {
+		t.Errorf("the config echo does not say the content is every byte value:\n%s", got)
 	}
 }
 

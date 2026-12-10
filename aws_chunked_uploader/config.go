@@ -150,6 +150,10 @@ func configLines(cfg *Config) []string {
 	if named == "" {
 		named = "every combination"
 	}
+	content := strings.Join(cfg.ContentBytes, ", ")
+	if content == "" {
+		content = "all byte values"
+	}
 	return []string{
 		fmt.Sprintf("endpoints: %s", strings.Join(cfg.Endpoints, ", ")),
 		"scheme: " + cfg.Scheme,
@@ -158,6 +162,7 @@ func configLines(cfg *Config) []string {
 		fmt.Sprintf("object_size: %d", cfg.ObjectSize),
 		fmt.Sprintf("count: %d", cfg.Count),
 		"ways: " + named,
+		"content_bytes: " + content,
 	}
 }
 

@@ -34,3 +34,12 @@ ways:
   - minio/unsigned-trailer
   - minio/signed
   - minio/signed-trailer
+
+# 对象内容由哪些字节组成，按顺序循环填满 object_size。每一项是一个字节：
+# 写字符本身（a、b），或 0x 加两位十六进制（0xff）。数字和十六进制不加引号也能读对，
+# "?" 必须加引号。删掉这一段，内容就是 0-255 全部字节值循环。
+content_bytes:
+  - a
+  - b
+  - "?"
+  - 0xff

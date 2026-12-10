@@ -44,6 +44,11 @@ count: 2              # 每种组合上传几个对象
 ways:                 # 上传哪几种组合，按写的顺序
   - minio/signed
   - aws/unsigned-trailer
+content_bytes:        # 对象内容由哪些字节组成，可以不写
+  - a
+  - b
+  - "?"
+  - 0xff
 ```
 
 `endpoints`、`ak`、`sk` 必填。其余不写时是：`scheme: http`、`prefix: aws-chunked/`、`object_size: 204800`、`count: 1`。`prefix` 不以 `/` 结尾时会补上。
@@ -56,6 +61,13 @@ ways:                 # 上传哪几种组合，按写的顺序
 - `minio/signed-trailer`
 
 不写 `ways` 时四种都传。`count` 和 `object_size` 对 `ways` 里的每种组合都一样。
+
+`content_bytes` 指定对象内容由哪些字节组成，按数组顺序循环填满 `object_size`。每一项是一个字节，两种写法：
+
+- 字符本身：`a`、`b`、`?`。
+- `0x` 加两位十六进制：`0xff`、`0x0d`。
+
+数字和十六进制不加引号也能读对。`?` 必须加引号，否则 YAML 会把它读成空的键，启动时报错。0x80 及以上的字节只能写十六进制，因为 YAML 字符串是 UTF-8，写不出单个高字节。一项多于一个字节（`ab`、`0d0a`）时启动报错。不写 `content_bytes` 时，内容是 0–255 全部字节值循环。
 
 对象名是 `<prefix><SDK>/<方式>/<序号>`，例如 `aws-chunked/minio/signed/000001`，序号从 0 开始。
 
