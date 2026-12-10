@@ -69,6 +69,7 @@
 5. **上传不重试**。aws-sdk-go-v2 设了 `Retryer: aws.NopRetryer{}`，minio-go 设了 `MaxRetries: 1`。存储不应答或者拒绝请求时当场报出来。
 6. **上传是依次做的**。`wire.header` 只有一份，上传返回之后才读。要加并发的话，每个上传得有自己的一份记录。
 7. **请求体要能回到开头**。两种 SDK 拿到的都是 `bytes.Reader`。aws-sdk-go-v2 对不能回到开头的请求体，在 http 端点下直接报错。
+8. **SDK 留在对象名里**。对象名是 `{prefix}{SDK}_{类型}_{序号}`，例如 `aws-chunked/aws_unsigned-trailer_000000`，只由 `objectKey` 生成。`aws/unsigned-trailer` 和 `minio/unsigned-trailer` 是同一个类型，名字里去掉 SDK 两者就重名，后传的覆盖先传的（用户 2026-12-10 选定留着 SDK）。类型名保留连字符，序号 6 位、从 0 开始。
 
 ## 5. 命令行与配置
 
@@ -80,6 +81,8 @@
 配置字段和默认值见 `README.md`。目录里的 `config.yaml` 是带注释的配置模板，密钥是占位符；`TestTheShippedConfigTemplateLoads` 保证工具能原样读入它，并且它列出了全部四种组合。改配置字段时一起改模板。`LoadConfig` 对做不了的情况报错：没有 `endpoints`、`scheme` 不是 `http` 或 `https`、没有 `ak` 或 `sk`、`object_size` 小于 1、`count` 小于 1、`ways` 里有四种组合之外的名字、`content_bytes` 里有一项不是恰好一个字节。空对象不报错上传的话，两种 SDK 都不会带分帧编码，所以不算这三种里的任何一种。
 
 `Config.Ways` 是配置里写的名字，`Config.ways` 是它们对应的组合，`LoadConfig` 在检查通过之后填。`uploadWays` 返回要上传的组合：配置里写了就是那几种，按写的顺序；没写就是全部四种。`run` 只按它返回的组合上传和汇总。
+
+`Config.ContentBytes` 是配置里 `content_bytes` 写的每一项，`Config.bodyBytes` 是它们对应的字节，同样在检查通过之后填。`content()` 按这些字节循环填满 `object_size`；一项都没有时，内容是 0–255 全部字节值循环。所有对象的内容相同。
 
 ## 6. 输出
 
@@ -98,6 +101,10 @@ Go 1.27 二进制路径：`/Users/gengyuanzhe/sdk/go1.27.1/bin/go`。
 - `TestUploadsAreAcceptedByARealStorage`：需要一个会校验签名和校验和的存储，由 `S3_ENDPOINT`、`S3_AK`、`S3_SK` 指定，不设时跳过。四种组合都上传成功，再把每个对象读回来，内容要和上传的一致。启动本地 minio 的做法见仓库其他工具的说明。
 - `TestAFailedUploadIsNotRetried`：存储回 503 时，每种 SDK 只发一次请求。
 - `TestRunUploadsOnlyTheNamedWaysInTheOrderNamed`：配置了 `ways` 时只上传写到的组合，顺序和配置一致。`TestLoadConfigWays`、`TestLoadConfigRejectsAWayItCannotUpload` 管配置的读取和检查。
+- `TestLoadConfigContentBytes`、`TestLoadConfigWithoutContentBytes`、`TestLoadConfigRejectsAContentByteThatIsNotOneByte`、`TestLoadConfigNamesTheBytesOfAnEntryWithSeveralBytes`：`content_bytes` 的读入和检查，每项恰好一个字节。一项有多个字节时，报错里列出这些字节该怎么写。
+- `TestContentRepeatsTheBytes`、`TestRunUploadsTheConfiguredBytes`：内容按配置的字节循环填满 `object_size`，没配置时是全部字节值。
+- `TestConfigLinesNameTheContentBytes`、`TestConfigLinesQuoteAnEntryThatWouldBreakTheLine`：配置回显写出 `content_bytes`。含换行、空格这类字符的项加引号显示，回显的每一行都不被截断。
+- `TestObjectKeyNamesTheSdkTheWayAndTheObject`、`TestObjectNamesOfTheWaysAreAllDifferent`：对象名逐字比对；同一个序号上四种组合的名字互不相同。
 
 ## 8. 没有验证的
 
