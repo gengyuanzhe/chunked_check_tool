@@ -27,7 +27,7 @@ go build -o aws_chunked_uploader .
 ./aws_chunked_uploader -c config.yaml -bkt <桶名>
 ```
 
-桶要事先建好。
+桶要事先建好。目录里带了一份带注释的配置模板 `config.yaml`，把它复制一份、填上地址和密钥就能用。
 
 ### config.yaml
 

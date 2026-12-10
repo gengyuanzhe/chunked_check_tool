@@ -77,7 +77,7 @@
 -bkt <bucket>      # 桶名，必填；桶要事先建好
 ```
 
-配置字段和默认值见 `README.md`。`LoadConfig` 对做不了的情况报错：没有 `endpoints`、`scheme` 不是 `http` 或 `https`、没有 `ak` 或 `sk`、`object_size` 小于 1、`count` 小于 1、`ways` 里有四种组合之外的名字。空对象不报错上传的话，两种 SDK 都不会带分帧编码，所以不算这三种里的任何一种。
+配置字段和默认值见 `README.md`。目录里的 `config.yaml` 是带注释的配置模板，密钥是占位符；`TestTheShippedConfigTemplateLoads` 保证工具能原样读入它，并且它列出了全部四种组合。改配置字段时一起改模板。`LoadConfig` 对做不了的情况报错：没有 `endpoints`、`scheme` 不是 `http` 或 `https`、没有 `ak` 或 `sk`、`object_size` 小于 1、`count` 小于 1、`ways` 里有四种组合之外的名字。空对象不报错上传的话，两种 SDK 都不会带分帧编码，所以不算这三种里的任何一种。
 
 `Config.Ways` 是配置里写的名字，`Config.ways` 是它们对应的组合，`LoadConfig` 在检查通过之后填。`uploadWays` 返回要上传的组合：配置里写了就是那几种，按写的顺序；没写就是全部四种。`run` 只按它返回的组合上传和汇总。
 

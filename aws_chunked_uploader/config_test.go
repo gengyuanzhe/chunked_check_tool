@@ -88,6 +88,19 @@ func TestLoadConfigReportsAnUnreadableFile(t *testing.T) {
 	}
 }
 
+// The config.yaml shipped with the tool is a starting point for the
+// user's own config, so the tool must be able to read it as it is, and it
+// names every combination there is.
+func TestTheShippedConfigTemplateLoads(t *testing.T) {
+	cfg, err := LoadConfig("config.yaml")
+	if err != nil {
+		t.Fatalf("LoadConfig of the shipped config.yaml: %v", err)
+	}
+	if got, want := strings.Join(wayNames(cfg.uploadWays()), ","), strings.Join(wayNames(ways), ","); got != want {
+		t.Errorf("the template uploads %s, want it to name every combination: %s", got, want)
+	}
+}
+
 // ways names the combinations to upload, each as the SDK and the kind.
 // Left out, every combination is uploaded; named, they are kept in the
 // order of the file.

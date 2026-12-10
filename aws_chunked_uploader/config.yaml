@@ -1,0 +1,36 @@
+# aws_chunked_uploader 配置模板
+# 用法: ./aws_chunked_uploader -c config.yaml -bkt testbucket
+# 桶要事先建好。
+
+# S3 节点 ip:port 列表，至少 1 个；多个节点时，对象依次分给各个节点
+endpoints:
+  - 10.0.0.1:9000
+
+# 存储实际用 http 还是 https 访问；https 时不校验证书（InsecureSkipVerify=true）
+scheme: http
+
+# AK/SK
+ak: <access-key>
+sk: <secret-key>
+
+# 对象名前缀，所有对象都挂在 prefix/ 下；不以 / 结尾时会补上
+prefix: aws-chunked/
+
+# 每个对象的内容有多少字节。上传时内容外面还会加上编码，所以请求体比这个数大
+object_size: 204800
+
+# 每种组合上传几个对象
+count: 1
+
+# 上传哪几种组合，按这里写的顺序。可以写的只有下面四种：
+#   aws/unsigned-trailer     数据块不带签名，结尾带校验和
+#   minio/unsigned-trailer   数据块不带签名，结尾带校验和
+#   minio/signed             每个数据块带签名
+#   minio/signed-trailer     每个数据块带签名，结尾带校验和
+# 带签名的两种只有 minio-go 会发，aws-sdk-go-v2 发不了，所以没有 aws/signed。
+# 不写 ways 时四种都传。
+ways:
+  - aws/unsigned-trailer
+  - minio/unsigned-trailer
+  - minio/signed
+  - minio/signed-trailer
