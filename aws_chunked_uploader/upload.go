@@ -78,9 +78,11 @@ func wayNames(ws []way) []string {
 }
 
 // objectKey is the name of object idx of a way: the prefix, then the SDK,
-// the kind and the number, each in a directory of its own.
+// the kind and the number as one name, joined by underscores, like
+// prefix/minio_signed-trailer_000001. The SDK is part of the name because
+// two ways share the kind unsigned-trailer.
 func objectKey(prefix string, w way, idx int) string {
-	return fmt.Sprintf("%s%s/%s/%06d", prefix, w.sdk, w.kind.name, idx)
+	return fmt.Sprintf("%s%s_%s_%06d", prefix, w.sdk, w.kind.name, idx)
 }
 
 // sdkUploader is what one SDK does for the tool: it uploads one object

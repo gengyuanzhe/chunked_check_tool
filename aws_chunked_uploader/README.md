@@ -69,15 +69,20 @@ content_bytes:        # 对象内容由哪些字节组成，可以不写
 
 数字和十六进制不加引号也能读对。`?` 必须加引号，否则 YAML 会把它读成空的键，启动时报错。0x80 及以上的字节只能写十六进制，因为 YAML 字符串是 UTF-8，写不出单个高字节。一项多于一个字节（`ab`、`0d0a`）时启动报错。不写 `content_bytes` 时，内容是 0–255 全部字节值循环。
 
-对象名是 `<prefix><SDK>/<方式>/<序号>`，例如 `aws-chunked/minio/signed/000001`，序号从 0 开始。
+对象名是 `<prefix><SDK>_<方式>_<序号>`，各段之间用下划线连接，不分目录。例如 `aws-chunked/minio_signed_000001`，序号从 0 开始，共 6 位。SDK 留在名字里，所以同一个序号上四种组合的名字互不相同，没有一次上传会覆盖另一次：
+
+- `aws-chunked/aws_unsigned-trailer_000001`
+- `aws-chunked/minio_unsigned-trailer_000001`
+- `aws-chunked/minio_signed_000001`
+- `aws-chunked/minio_signed-trailer_000001`
 
 ## 输出
 
 每个上传一行，写到标准输出，带时间：
 
 ```
-2026/12/10 14:55:14 ok aws-chunked/aws/unsigned-trailer/000000 etag=0dc70e7e16bbf09a7fd2ced0d7b72376
-2026/12/10 14:55:14 FAIL aws-chunked/minio/signed/000000: <存储返回的错误>
+2026/12/10 14:55:14 ok aws-chunked/aws_unsigned-trailer_000000 etag=0dc70e7e16bbf09a7fd2ced0d7b72376
+2026/12/10 14:55:14 FAIL aws-chunked/minio_signed_000000: <存储返回的错误>
 ```
 
 最后是 `ways` 里每种组合一行汇总和一行总数：

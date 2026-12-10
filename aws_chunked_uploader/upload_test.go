@@ -235,11 +235,27 @@ func TestRunUploadsTheConfiguredBytes(t *testing.T) {
 }
 
 func TestObjectKeyNamesTheSdkTheWayAndTheObject(t *testing.T) {
-	if got, want := objectKey("p/", ways[0], 1), "p/aws/unsigned-trailer/000001"; got != want {
+	if got, want := objectKey("p/", ways[0], 1), "p/aws_unsigned-trailer_000001"; got != want {
 		t.Errorf("objectKey = %q, want %q", got, want)
 	}
-	if got, want := objectKey("", ways[3], 20), "minio/signed-trailer/000020"; got != want {
+	if got, want := objectKey("", ways[3], 20), "minio_signed-trailer_000020"; got != want {
 		t.Errorf("objectKey = %q, want %q", got, want)
+	}
+	// A number wider than six digits is not cut, so that names stay apart.
+	if got, want := objectKey("p/", ways[1], 1234567), "p/minio_unsigned-trailer_1234567"; got != want {
+		t.Errorf("objectKey = %q, want %q", got, want)
+	}
+}
+
+// Two ways share the kind unsigned-trailer and differ by their SDK. The
+// SDK is part of the name, so that no upload overwrites another.
+func TestObjectNamesOfTheWaysAreAllDifferent(t *testing.T) {
+	seen := map[string]bool{}
+	for _, w := range ways {
+		seen[objectKey("p/", w, 0)] = true
+	}
+	if len(seen) != len(ways) {
+		t.Errorf("the ways name %d different objects for one number, want %d", len(seen), len(ways))
 	}
 }
 
@@ -276,8 +292,8 @@ func TestRunUploadsOnlyTheNamedWaysInTheOrderNamed(t *testing.T) {
 		t.Fatalf("run reports %d failed uploads:\n%s", failed, strings.Join(lines, "\n"))
 	}
 	want := []string{
-		"aws-chunked/minio/signed-trailer/000000", "aws-chunked/aws/unsigned-trailer/000000",
-		"aws-chunked/minio/signed-trailer/000001", "aws-chunked/aws/unsigned-trailer/000001",
+		"aws-chunked/minio_signed-trailer_000000", "aws-chunked/aws_unsigned-trailer_000000",
+		"aws-chunked/minio_signed-trailer_000001", "aws-chunked/aws_unsigned-trailer_000001",
 	}
 	if strings.Join(up.keys, ",") != strings.Join(want, ",") {
 		t.Errorf("the objects uploaded are %v, want %v", up.keys, want)
@@ -396,7 +412,7 @@ func TestRunReportsAFailedUploadAndGoesOn(t *testing.T) {
 		t.Errorf("%d uploads were tried, want %d", len(up.keys), 2*len(ways))
 	}
 	all := strings.Join(lines, "\n")
-	if !strings.Contains(all, "503 ServiceUnavailable") || !strings.Contains(all, "aws/unsigned-trailer/000001") {
+	if !strings.Contains(all, "503 ServiceUnavailable") || !strings.Contains(all, "aws_unsigned-trailer_000001") {
 		t.Errorf("the report does not name the object and the error:\n%s", all)
 	}
 }
