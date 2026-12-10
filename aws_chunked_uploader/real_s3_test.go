@@ -62,7 +62,7 @@ func TestUploadsAreAcceptedByARealStorage(t *testing.T) {
 		t.Fatalf("%d uploads failed:\n%s", failed, strings.Join(lines, "\n"))
 	}
 
-	want := content(cfg.ObjectSize)
+	want := content(cfg.ObjectSize, cfg.bodyBytes)
 	for _, w := range ways {
 		t.Run(w.sdk+"/"+w.kind.name, func(t *testing.T) {
 			out, err := reader.client(endpoint).GetObject(ctx, &s3.GetObjectInput{

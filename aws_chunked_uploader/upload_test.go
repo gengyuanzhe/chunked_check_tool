@@ -192,6 +192,48 @@ func testContent(size int) []byte {
 	return b
 }
 
+// The content is the bytes given, repeated to the size asked for. With
+// none given it is what it has always been: every byte value in turn.
+func TestContentRepeatsTheBytes(t *testing.T) {
+	cases := []struct {
+		size  int64
+		bytes []byte
+		want  []byte
+	}{
+		{7, []byte("ab"), []byte("abababa")},
+		{2, []byte("abc"), []byte("ab")}, // shorter than the list: cut short
+		{3, nil, []byte{0, 7, 14}},
+	}
+	for _, c := range cases {
+		if got := content(c.size, c.bytes); !bytes.Equal(got, c.want) {
+			t.Errorf("content(%d, % x) = % x, want % x", c.size, c.bytes, got, c.want)
+		}
+	}
+}
+
+// Every object of a run carries the configured bytes, the same for all.
+func TestRunUploadsTheConfiguredBytes(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, "endpoints:\n  - 10.0.0.1:8080\nak: a\nsk: b\nobject_size: 6\ncount: 2\n"+
+		"content_bytes: [a, b, \"0x0d\", \"0x0a\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := &fakeUploader{}
+	var lines []string
+	if failed := run(context.Background(), cfg, "bkt", up, logLines(&lines)); failed != 0 {
+		t.Fatalf("run reports %d failed uploads:\n%s", failed, strings.Join(lines, "\n"))
+	}
+	want := []byte("ab\r\nab")
+	if len(up.bodies) != 2*len(ways) {
+		t.Fatalf("%d uploads were made, want %d", len(up.bodies), 2*len(ways))
+	}
+	for i, b := range up.bodies {
+		if !bytes.Equal(b, want) {
+			t.Errorf("upload %d carries % x, want % x", i, b, want)
+		}
+	}
+}
+
 func TestObjectKeyNamesTheSdkTheWayAndTheObject(t *testing.T) {
 	if got, want := objectKey("p/", ways[0], 1), "p/aws/unsigned-trailer/000001"; got != want {
 		t.Errorf("objectKey = %q, want %q", got, want)
@@ -281,10 +323,12 @@ type fakeUploader struct {
 	header string // what each upload is reported to have gone out as, when set
 	err    error  // what each upload fails with, when set
 	keys   []string
+	bodies [][]byte
 }
 
-func (f *fakeUploader) upload(_ context.Context, _, _, key string, _ []byte, w way) (string, string, error) {
+func (f *fakeUploader) upload(_ context.Context, _, _, key string, body []byte, w way) (string, string, error) {
 	f.keys = append(f.keys, key)
+	f.bodies = append(f.bodies, body)
 	if f.err != nil {
 		return "", "", f.err
 	}

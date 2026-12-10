@@ -138,7 +138,7 @@ func (t *tool) upload(ctx context.Context, endpoint, bucket, key string, body []
 // of failed uploads is returned.
 func run(ctx context.Context, cfg *Config, bucket string, up wayUploader, report func(format string, args ...any)) int {
 	named := cfg.uploadWays()
-	body := content(cfg.ObjectSize)
+	body := content(cfg.ObjectSize, cfg.bodyBytes)
 	uploaded := make([]int, len(named))
 	failed := make([]int, len(named))
 	n := 0
@@ -169,12 +169,16 @@ func run(ctx context.Context, cfg *Config, bucket string, up wayUploader, report
 	return totalFailed
 }
 
-// content is the content of every object: size bytes that cycle through
-// all byte values.
-func content(size int64) []byte {
+// content is the content of every object: size bytes that repeat bs. With
+// no bs it cycles through all byte values.
+func content(size int64, bs []byte) []byte {
 	b := make([]byte, size)
 	for i := range b {
-		b[i] = byte(i * 7)
+		if len(bs) == 0 {
+			b[i] = byte(i * 7)
+		} else {
+			b[i] = bs[i%len(bs)]
+		}
 	}
 	return b
 }
