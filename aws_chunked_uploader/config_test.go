@@ -88,6 +88,54 @@ func TestLoadConfigReportsAnUnreadableFile(t *testing.T) {
 	}
 }
 
+// ways names the combinations to upload, each as the SDK and the kind.
+// Left out, every combination is uploaded; named, they are kept in the
+// order of the file.
+func TestLoadConfigWays(t *testing.T) {
+	const good = "endpoints:\n  - 127.0.0.1:9100\nak: a\nsk: b\n"
+	all := []string{"aws/unsigned-trailer", "minio/unsigned-trailer", "minio/signed", "minio/signed-trailer"}
+
+	cfg, err := LoadConfig(writeConfig(t, good))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got := wayNames(cfg.uploadWays()); strings.Join(got, ",") != strings.Join(all, ",") {
+		t.Errorf("without ways, the combinations are %v, want %v", got, all)
+	}
+
+	cfg, err = LoadConfig(writeConfig(t, good+"ways:\n  - minio/signed\n  - aws/unsigned-trailer\n"))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got := wayNames(cfg.uploadWays()); strings.Join(got, ",") != "minio/signed,aws/unsigned-trailer" {
+		t.Errorf("the combinations are %v, want them in the order of the file", got)
+	}
+}
+
+// A combination the tool cannot upload stops the run before anything is
+// sent, and the error says which combinations there are.
+func TestLoadConfigRejectsAWayItCannotUpload(t *testing.T) {
+	cases := []struct{ name, ways, bad string }{
+		{"the AWS SDK with a signed kind", "ways:\n  - aws/signed\n", `"aws/signed"`},
+		{"a kind without its SDK", "ways:\n  - signed\n", `"signed"`},
+		{"an SDK without a kind", "ways:\n  - minio\n", `"minio"`},
+		{"nothing at all", "ways:\n  - \"\"\n", `""`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := LoadConfig(writeConfig(t, "endpoints:\n  - 127.0.0.1:9100\nak: a\nsk: b\n"+c.ways))
+			if err == nil {
+				t.Fatal("LoadConfig returned no error")
+			}
+			for _, want := range []string{"ways", c.bad, "aws/unsigned-trailer, minio/unsigned-trailer, minio/signed, minio/signed-trailer"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the error does not say %s:\n%v", want, err)
+				}
+			}
+		})
+	}
+}
+
 // The config is echoed at the start of a run. The secret key stays out of
 // it, and the access key is shown only by its ends.
 func TestConfigLinesHideTheKeys(t *testing.T) {

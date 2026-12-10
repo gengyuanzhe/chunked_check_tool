@@ -55,6 +55,28 @@ type way struct {
 	kind kind
 }
 
+// name is the combination as the config names it: the SDK, a slash, the kind.
+func (w way) name() string {
+	return w.sdk + "/" + w.kind.name
+}
+
+func wayByName(name string) (way, bool) {
+	for _, w := range ways {
+		if w.name() == name {
+			return w, true
+		}
+	}
+	return way{}, false
+}
+
+func wayNames(ws []way) []string {
+	names := make([]string, len(ws))
+	for i, w := range ws {
+		names[i] = w.name()
+	}
+	return names
+}
+
 // objectKey is the name of object idx of a way: the prefix, then the SDK,
 // the kind and the number, each in a directory of its own.
 func objectKey(prefix string, w way, idx int) string {
@@ -109,18 +131,19 @@ func (t *tool) upload(ctx context.Context, endpoint, bucket, key string, body []
 	return t.sdks[w.sdk].upload(ctx, endpoint, bucket, key, body, w.kind)
 }
 
-// run uploads cfg.Count objects for every way, one at a time, and reports
-// each upload through report. An object goes to each node in turn. An
-// upload that fails, or that goes out as another kind than its way, is
-// reported as failed and the run goes on. The number of failed uploads is
-// returned.
+// run uploads cfg.Count objects for each combination the config names, one
+// upload at a time, and reports each upload through report. An object goes
+// to each node in turn. An upload that fails, or that goes out as another
+// kind than its way, is reported as failed and the run goes on. The number
+// of failed uploads is returned.
 func run(ctx context.Context, cfg *Config, bucket string, up wayUploader, report func(format string, args ...any)) int {
+	named := cfg.uploadWays()
 	body := content(cfg.ObjectSize)
-	uploaded := make([]int, len(ways))
-	failed := make([]int, len(ways))
+	uploaded := make([]int, len(named))
+	failed := make([]int, len(named))
 	n := 0
 	for i := 0; i < cfg.Count; i++ {
-		for j, w := range ways {
+		for j, w := range named {
 			key := objectKey(cfg.Prefix, w, i)
 			etag, wentOutAs, err := up.upload(ctx, cfg.Endpoints[n%len(cfg.Endpoints)], bucket, key, body, w)
 			n++
@@ -138,7 +161,7 @@ func run(ctx context.Context, cfg *Config, bucket string, up wayUploader, report
 		}
 	}
 	totalFailed := 0
-	for j, w := range ways {
+	for j, w := range named {
 		totalFailed += failed[j]
 		report("summary: %s/%s uploaded=%d failed=%d", w.sdk, w.kind.name, uploaded[j], failed[j])
 	}

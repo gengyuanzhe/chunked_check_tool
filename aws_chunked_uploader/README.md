@@ -41,9 +41,21 @@ sk: <私有密钥>
 prefix: aws-chunked/  # 对象名的前缀
 object_size: 200000   # 每个对象的内容有多少字节
 count: 2              # 每种组合上传几个对象
+ways:                 # 上传哪几种组合，按写的顺序
+  - minio/signed
+  - aws/unsigned-trailer
 ```
 
 `endpoints`、`ak`、`sk` 必填。其余不写时是：`scheme: http`、`prefix: aws-chunked/`、`object_size: 204800`、`count: 1`。`prefix` 不以 `/` 结尾时会补上。
+
+`ways` 可以写这四种，写别的启动时会报错并列出这四种：
+
+- `aws/unsigned-trailer`
+- `minio/unsigned-trailer`
+- `minio/signed`
+- `minio/signed-trailer`
+
+不写 `ways` 时四种都传。`count` 和 `object_size` 对 `ways` 里的每种组合都一样。
 
 对象名是 `<prefix><SDK>/<方式>/<序号>`，例如 `aws-chunked/minio/signed/000001`，序号从 0 开始。
 
@@ -56,7 +68,7 @@ count: 2              # 每种组合上传几个对象
 2026/12/10 14:55:14 FAIL aws-chunked/minio/signed/000000: <存储返回的错误>
 ```
 
-最后是每种组合一行汇总和一行总数：
+最后是 `ways` 里每种组合一行汇总和一行总数：
 
 ```
 summary: minio/signed uploaded=2 failed=0

@@ -219,6 +219,38 @@ func TestTheAwsUploaderRefusesAKindItDoesNotSend(t *testing.T) {
 
 // fakeUploader stands in for the SDKs in the tests of run. With no
 // header of its own, every upload goes out as its way's kind.
+// Only the combinations named in the config are uploaded, in the order
+// they are named there.
+func TestRunUploadsOnlyTheNamedWaysInTheOrderNamed(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, ""+
+		"endpoints:\n  - 10.0.0.1:8080\nak: a\nsk: b\ncount: 2\n"+
+		"ways:\n  - minio/signed-trailer\n  - aws/unsigned-trailer\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := &fakeUploader{}
+	var lines []string
+	if failed := run(context.Background(), cfg, "bkt", up, logLines(&lines)); failed != 0 {
+		t.Fatalf("run reports %d failed uploads:\n%s", failed, strings.Join(lines, "\n"))
+	}
+	want := []string{
+		"aws-chunked/minio/signed-trailer/000000", "aws-chunked/aws/unsigned-trailer/000000",
+		"aws-chunked/minio/signed-trailer/000001", "aws-chunked/aws/unsigned-trailer/000001",
+	}
+	if strings.Join(up.keys, ",") != strings.Join(want, ",") {
+		t.Errorf("the objects uploaded are %v, want %v", up.keys, want)
+	}
+	all := strings.Join(lines, "\n")
+	if strings.Contains(all, "minio/signed uploaded") {
+		t.Errorf("a combination that was not named has a summary line:\n%s", all)
+	}
+	if !strings.Contains(all, "summary: minio/signed-trailer uploaded=2 failed=0") ||
+		!strings.Contains(all, "summary: aws/unsigned-trailer uploaded=2 failed=0") ||
+		!strings.Contains(all, "summary: 4 uploaded, 0 failed") {
+		t.Errorf("the summary lines are not what was uploaded:\n%s", all)
+	}
+}
+
 // An upload the storage does not take is reported at once and is not
 // tried again, so that a node that is down does not hold the run up.
 func TestAFailedUploadIsNotRetried(t *testing.T) {

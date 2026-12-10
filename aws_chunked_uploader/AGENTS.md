@@ -14,7 +14,7 @@
 | `signed` | `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` | 每块以 `<十六进制字节数>;chunk-signature=<签名>\r\n` 开头 |
 | `signed-trailer` | `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` | 和 `signed` 一样，最后再多一段校验和与 `x-amz-trailer-signature` |
 
-一共四种组合（`ways`）：aws/`unsigned-trailer`、minio/`unsigned-trailer`、minio/`signed`、minio/`signed-trailer`。
+一共四种组合（`ways`）：aws/`unsigned-trailer`、minio/`unsigned-trailer`、minio/`signed`、minio/`signed-trailer`。配置里的 `ways` 可以只选其中几种（写法是 `sdk/kind`），不写时四种都传；`count` 和 `object_size` 对选中的每种组合一样。
 
 **不在本工具范围**：建桶、多段上传、并发、重试、结果文件。
 
@@ -77,7 +77,9 @@
 -bkt <bucket>      # 桶名，必填；桶要事先建好
 ```
 
-配置字段和默认值见 `README.md`。`LoadConfig` 对做不了的情况报错：没有 `endpoints`、`scheme` 不是 `http` 或 `https`、没有 `ak` 或 `sk`、`object_size` 小于 1、`count` 小于 1。空对象不报错上传的话，两种 SDK 都不会带分帧编码，所以不算这三种里的任何一种。
+配置字段和默认值见 `README.md`。`LoadConfig` 对做不了的情况报错：没有 `endpoints`、`scheme` 不是 `http` 或 `https`、没有 `ak` 或 `sk`、`object_size` 小于 1、`count` 小于 1、`ways` 里有四种组合之外的名字。空对象不报错上传的话，两种 SDK 都不会带分帧编码，所以不算这三种里的任何一种。
+
+`Config.Ways` 是配置里写的名字，`Config.ways` 是它们对应的组合，`LoadConfig` 在检查通过之后填。`uploadWays` 返回要上传的组合：配置里写了就是那几种，按写的顺序；没写就是全部四种。`run` 只按它返回的组合上传和汇总。
 
 ## 6. 输出
 
@@ -95,6 +97,7 @@ Go 1.27 二进制路径：`/Users/gengyuanzhe/sdk/go1.27.1/bin/go`。
 - `TestEveryWayGoesOutInTheShapeOfItsKind`：四种组合 × 存储是 http 和 https，共八格。对着测试里的记录服务器，核对请求头、`x-amz-decoded-content-length`、请求体解出来的内容、开头的块、结尾的样式。
 - `TestUploadsAreAcceptedByARealStorage`：需要一个会校验签名和校验和的存储，由 `S3_ENDPOINT`、`S3_AK`、`S3_SK` 指定，不设时跳过。四种组合都上传成功，再把每个对象读回来，内容要和上传的一致。启动本地 minio 的做法见仓库其他工具的说明。
 - `TestAFailedUploadIsNotRetried`：存储回 503 时，每种 SDK 只发一次请求。
+- `TestRunUploadsOnlyTheNamedWaysInTheOrderNamed`：配置了 `ways` 时只上传写到的组合，顺序和配置一致。`TestLoadConfigWays`、`TestLoadConfigRejectsAWayItCannotUpload` 管配置的读取和检查。
 
 ## 8. 没有验证的
 

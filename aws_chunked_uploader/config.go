@@ -24,6 +24,13 @@ type Config struct {
 	ObjectSize int64 `yaml:"object_size"`
 	// Count is how many objects are uploaded for each way of uploading.
 	Count int `yaml:"count"`
+	// Ways names the combinations to upload, each as the SDK and the kind
+	// of upload, like minio/signed. Left out, every combination is
+	// uploaded.
+	Ways []string `yaml:"ways"`
+
+	// ways is Ways as the combinations themselves.
+	ways []way
 }
 
 const (
@@ -56,6 +63,10 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.Prefix != "" && !strings.HasSuffix(cfg.Prefix, "/") {
 		cfg.Prefix += "/"
 	}
+	for _, name := range cfg.Ways {
+		w, _ := wayByName(name)
+		cfg.ways = append(cfg.ways, w)
+	}
 	return cfg, nil
 }
 
@@ -85,12 +96,31 @@ func (cfg *Config) check() error {
 	if cfg.Count < 1 {
 		return fmt.Errorf("count must be at least 1, not %d", cfg.Count)
 	}
+	for _, name := range cfg.Ways {
+		if _, ok := wayByName(name); !ok {
+			return fmt.Errorf("ways: %q is not a combination the tool uploads; the combinations are %s",
+				name, strings.Join(wayNames(ways), ", "))
+		}
+	}
 	return nil
+}
+
+// uploadWays returns the combinations to upload, in the order the config
+// names them. That is every combination when it names none.
+func (cfg *Config) uploadWays() []way {
+	if len(cfg.ways) > 0 {
+		return cfg.ways
+	}
+	return ways
 }
 
 // configLines describes a run's settings, one setting to a line. The
 // secret key is left out and the access key is shown by its two ends only.
 func configLines(cfg *Config) []string {
+	named := strings.Join(cfg.Ways, ", ")
+	if named == "" {
+		named = "every combination"
+	}
 	return []string{
 		fmt.Sprintf("endpoints: %s", strings.Join(cfg.Endpoints, ", ")),
 		"scheme: " + cfg.Scheme,
@@ -98,6 +128,7 @@ func configLines(cfg *Config) []string {
 		"prefix: " + cfg.Prefix,
 		fmt.Sprintf("object_size: %d", cfg.ObjectSize),
 		fmt.Sprintf("count: %d", cfg.Count),
+		"ways: " + named,
 	}
 }
 
