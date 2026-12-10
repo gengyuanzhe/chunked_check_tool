@@ -103,7 +103,7 @@ func NewProgressPrinter(w io.Writer, mode RunMode) *ProgressPrinter {
 // progress line names the worker (the inflight line). It is
 // inflight_threshold_sec. Call it before the ticker starts.
 //
-// Requests normally take milliseconds — a LIST page, a 128-byte range GET,
+// Requests normally take milliseconds — a LIST page, a range GET of at most 256 bytes,
 // one part of a relayed multipart object — so one open this long is usually
 // a worker not getting an answer. Each request counts on its own: a relayed
 // multipart object is one PUT per part, so a long object made of short

@@ -30,21 +30,40 @@ func TestIsNormalETag(t *testing.T) {
 }
 
 func TestChunkSigRegex(t *testing.T) {
+	// sig is a 64-character signature: the HMAC-SHA256 that SigV4 produces.
+	const sig = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 	cases := []struct {
 		body  string
 		match bool
 	}{
-		{"1000;chunk-signature=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\r\n", true},
+		{"1000;chunk-signature=" + sig + "\r\n", true},
 		{"ff;chunk-signature=0000000000000000000000000000000000000000000000000000000000000000\r\n", true},
 		{"hello world", false},
-		{"1000;chunk-signature=short\r\n", false}, // signature not 64
+		{"1000;chunk-signature=short\r\n", false}, // not hexadecimal characters
 		{";chunk-signature=abcdef\r\n", false},    // empty chunk size
 		{"1000;notchunk-signature=abc\r\n", false},
 		{"ff;chunk-signature=0000000000000000000000000000000000000000000000000000000000000000\n", false}, // bare \n not CRLF — protocol mandates CRLF
 		// Anchored: the header must be the first bytes of the probe. Every
 		// probe starts at the object or at a part, where a corrupted body
 		// puts it; the same text inside a probe is object data.
-		{"garbage prefix 1000;chunk-signature=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\r\n", false},
+		{"garbage prefix 1000;chunk-signature=" + sig + "\r\n", false},
+		// The chunk size is hexadecimal in either case: the AWS SDK for .NET
+		// writes it in uppercase (300 bytes is "12C").
+		{"12C;chunk-signature=" + sig + "\r\n", true},
+		// The signature is not always 64 characters. A chunk can also be
+		// signed with SigV4a (AWS4-ECDSA-P256-SHA256): the AWS SDK for .NET
+		// writes that signature in hex, padded with '*' to 144 characters.
+		{"14000;chunk-signature=" + strings.Repeat("ab", 70) + "****\r\n", true},
+		{"14000;chunk-signature=" + strings.Repeat("a", 142) + "\r\n", true}, // the same without padding
+		// The bounds of the signature field: 32 to 256 characters.
+		{"1000;chunk-signature=" + strings.Repeat("a", 32) + "\r\n", true},
+		{"1000;chunk-signature=" + strings.Repeat("a", 31) + "\r\n", false},
+		{"1000;chunk-signature=" + strings.Repeat("a", 256) + "\r\n", true},
+		{"1000;chunk-signature=" + strings.Repeat("a", 257) + "\r\n", false},
+		// A chunk is smaller than one upload (5 GB, 9 hex digits), so the
+		// chunk size has at most 10 digits here.
+		{"5000000000;chunk-signature=" + sig + "\r\n", true},
+		{"50000000000;chunk-signature=" + sig + "\r\n", false},
 	}
 	for _, c := range cases {
 		got := chunkSigRe.Match([]byte(c.body))
@@ -684,7 +703,7 @@ func TestCheckerSinglePutTrailerMarkerNeedsChunkSizeHead(t *testing.T) {
 				count := 0
 				// RangeGetAt slices the body by [offset, offset+length): the
 				// one read gets the whole object, the head probe its first
-				// 128 bytes and the tail probe its last 128.
+				// 256 bytes and the tail probe its last 128.
 				worker := &rangeGetCountingS3{
 					FakeS3: &FakeS3{RangeGetHandler: func(offset, length int64) ([]byte, error) {
 						end := offset + length
@@ -1014,6 +1033,131 @@ func TestCheckerUsesTheConfiguredRegexes(t *testing.T) {
 				out.Close()
 			}
 		})
+	}
+}
+
+// sigV4aHead is the chunk header the AWS SDK for .NET writes for a chunk
+// signed with SigV4a: the chunk size in uppercase hex, ";chunk-signature=",
+// and the signature in hex padded with '*' to 144 characters. It is 168
+// bytes, where a SigV4 header is 88 — more than a 128-byte read can hold.
+var sigV4aHead = "14000;chunk-signature=" + strings.Repeat("ab", 70) + strings.Repeat("*", 4) + "\r\n"
+
+// recordingS3 serves body by [offset, offset+length) and records every read
+// as its offset and length.
+type recordingS3 struct {
+	*FakeS3
+	reads [][2]int64
+}
+
+func newRecordingS3(body []byte) *recordingS3 {
+	r := &recordingS3{}
+	size := int64(len(body))
+	r.FakeS3 = &FakeS3{RangeGetHandler: func(offset, length int64) ([]byte, error) {
+		r.reads = append(r.reads, [2]int64{offset, length})
+		end := offset + length
+		if end > size {
+			end = size
+		}
+		return body[offset:end], nil
+	}}
+	return r
+}
+
+// TestCheckerHeadProbeHoldsALongChunkHeader — the head probe reads enough
+// bytes to hold a whole chunk-signature header. A SigV4a header is 168
+// bytes (the AWS SDK for .NET), 173 with a 10-digit chunk size; a 128-byte
+// read cut it off before its CRLF and the object read clean.
+func TestCheckerHeadProbeHoldsALongChunkHeader(t *testing.T) {
+	heads := []struct {
+		name string
+		head string
+	}{
+		{"SigV4a header, 168 bytes", sigV4aHead},
+		{"longest header, 173 bytes", "5000000000;chunk-signature=" + strings.Repeat("a", 144) + "\r\n"},
+	}
+	plans := []struct {
+		name string
+		size int64
+		thr  int
+	}{
+		{"head and tail", 4096, 1024},
+		{"head and tail, fast path off", 4096, 0},
+	}
+	for _, h := range heads {
+		for _, pl := range plans {
+			t.Run(pl.name+"/"+h.name, func(t *testing.T) {
+				worker := newRecordingS3(bodyWithTail(pl.size, h.head, nil))
+				dir := t.TempDir()
+				cfg := &Config{OutputDir: dir, IsCheck: true, WholeObjectProbeThreshold: pl.thr}
+				out, _ := NewOutput(cfg, "test-bkt", FileInputNone)
+				defer out.Close()
+				s := NewStats()
+				NewChecker(worker, out, s, cfg).Handle(VerifyTask{Key: "k", Size: pl.size})
+				if got := s.Snapshot().CorruptedObjects; got != 1 {
+					t.Errorf("corrupted=%d want 1", got)
+				}
+				// The head probe reads the whole header and settles the
+				// object, so no tail read follows.
+				if len(worker.reads) != 1 || worker.reads[0] != [2]int64{0, 256} {
+					t.Errorf("reads=%v want one read of [0, 256)", worker.reads)
+				}
+			})
+		}
+	}
+}
+
+// TestCheckerTailProbeReads128Bytes — the tail probe looks for the
+// unsigned-trailer marker, which is 76 bytes at most for the checksum
+// algorithms the AWS user guide lists, so it goes on reading 128 bytes while
+// the head probe reads 256.
+func TestCheckerTailProbeReads128Bytes(t *testing.T) {
+	const size int64 = 4096
+	worker := newRecordingS3(bodyWithTail(size, "2000\r\n", trailerTail))
+	dir := t.TempDir()
+	cfg := &Config{OutputDir: dir, IsCheck: true}
+	out, _ := NewOutput(cfg, "test-bkt", FileInputNone)
+	defer out.Close()
+	s := NewStats()
+	NewChecker(worker, out, s, cfg).Handle(VerifyTask{Key: "k", Size: size})
+	if got := s.Snapshot().CorruptedObjects; got != 1 {
+		t.Errorf("corrupted=%d want 1", got)
+	}
+	want := [][2]int64{{0, 256}, {size - 128, 128}}
+	if len(worker.reads) != len(want) {
+		t.Errorf("reads=%v want %v", worker.reads, want)
+	}
+	for i := range want {
+		if i < len(worker.reads) && worker.reads[i] != want[i] {
+			t.Errorf("reads=%v want %v", worker.reads, want)
+		}
+	}
+}
+
+// TestCheckerMultipartPartHeadHoldsALongChunkHeader — every part's head
+// probe reads as much as a single-PUT object's, so a part uploaded with a
+// SigV4a header is corrupted as well.
+func TestCheckerMultipartPartHeadHoldsALongChunkHeader(t *testing.T) {
+	const size, second = int64(4096), int64(2048)
+	body := bodyWithTail(size, "", nil)
+	copy(body[second:], sigV4aHead)
+	worker := newRecordingS3(body)
+	dir := t.TempDir()
+	cfg := &Config{OutputDir: dir, IsCheck: true, MultipartCheckMode: MultipartCheckModeOffset}
+	out, _ := NewOutput(cfg, "test-bkt", FileInputNone)
+	defer out.Close()
+	s := NewStats()
+	NewChecker(worker, out, s, cfg).Handle(VerifyTask{Key: "k", IsMultipart: true, Size: size, Offsets: []int64{0, second}})
+	if got := s.Snapshot().CorruptedMp; got != 1 {
+		t.Errorf("corrupted_mp=%d want 1", got)
+	}
+	want := [][2]int64{{0, 256}, {second, 256}}
+	if len(worker.reads) != len(want) {
+		t.Errorf("reads=%v want %v", worker.reads, want)
+	}
+	for i := range want {
+		if i < len(worker.reads) && worker.reads[i] != want[i] {
+			t.Errorf("reads=%v want %v", worker.reads, want)
+		}
 	}
 }
 

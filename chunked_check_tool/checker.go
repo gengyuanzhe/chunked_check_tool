@@ -15,18 +15,26 @@ import (
 // (chunk_sig_regex / trailer_regex / chunk_size_line_regex); an absent or
 // empty key keeps these.
 const (
-	defaultChunkSigPattern      = `^[0-9a-fA-F]+;chunk-signature=[0-9a-fA-F]{64}\r\n`
+	defaultChunkSigPattern      = `^[0-9a-fA-F]{1,10};chunk-signature=[0-9a-fA-F*]{32,256}\r\n`
 	defaultTrailerPattern       = `0\r\nx-amz-checksum-[a-z0-9]+:[^\r\n]*\n?(?:\r\n){2,}$`
 	defaultChunkSizeLinePattern = `^[0-9a-fA-F]+\r\n`
 )
 
 // chunkSigRe matches the streaming chunked-upload signature header embedded
-// in object bodies when a client uploads via streaming SigV4 with chunked
-// transfer encoding. Format: <hex-size>;chunk-signature=<64-hex>\r\n
+// in object bodies when a client uploads via streaming signing with chunked
+// transfer encoding. Format: <hex-size>;chunk-signature=<signature>\r\n
 // CRLF is mandatory (RFC 7230 chunked; the server writes the body verbatim).
 // Anchored: the header only counts at the first byte of the object or of a
 // part, where a corrupted body puts it. The same text elsewhere in a probe
 // is object data. matchFunc lines the anchor up with each part head.
+//
+// The signature is not one fixed length. Chunks signed with SigV4 carry an
+// HMAC-SHA256 signature, 64 hex characters. They can also be signed with
+// SigV4a (STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD): the AWS SDK for .NET
+// writes that signature in hex and pads it with '*' to 144 characters, and
+// writes the chunk size in uppercase. So the signature field is 32 to 256
+// hex characters or '*', and the chunk size 1 to 10 digits (a chunk is
+// smaller than one upload, 5 GB, which is 9 digits).
 var chunkSigRe = regexp.MustCompile(defaultChunkSigPattern)
 
 // trailerRe matches the aws-chunked trailer end-structure of a
@@ -512,8 +520,19 @@ type probeSpec struct {
 	length int64
 }
 
-// probeWindow is the read size for head/tail/part probes (bytes).
-const probeWindow int64 = 128
+// chunkHeadWindow is the read size of a probe that looks for a
+// chunk-signature header: the head of a single-PUT object and the head of
+// every multipart part (bytes). The read has to hold the whole header, which
+// only ends at its CRLF: a SigV4 header is 88 bytes, a SigV4a one — the AWS
+// SDK for .NET pads the signature to 144 characters — is 168, or 173 with a
+// 10-digit chunk size. A 128-byte read cut a SigV4a header before its end,
+// and the object read clean.
+const chunkHeadWindow int64 = 256
+
+// trailerWindow is the read size of the tail probe, which looks for the
+// unsigned-trailer marker (bytes). The marker is 76 bytes at most for the
+// checksum algorithms the AWS user guide lists, sha256 being the longest.
+const trailerWindow int64 = 128
 
 // buildProbes returns the probe plan for task:
 //   - 0 < Size <= WholeObjectProbeThreshold → single RangeGetAt(0, thr)
@@ -539,7 +558,7 @@ func buildProbesStatic(task VerifyTask, threshold int) []probeSpec {
 		return []probeSpec{{0, thr}}
 	}
 	if !task.IsMultipart {
-		return headTail(task.Size, probeWindow)
+		return headTail(task.Size)
 	}
 	// Multipart: one probe per part offset, each reading [off, off+W).
 	// chunkSigRe matches chunk heads, so each part's head is covered by its
@@ -547,7 +566,7 @@ func buildProbesStatic(task VerifyTask, threshold int) []probeSpec {
 	offs := task.Offsets
 	out := make([]probeSpec, 0, len(offs))
 	for _, off := range offs {
-		e := off + probeWindow
+		e := off + chunkHeadWindow
 		if task.Size > 0 && e > task.Size {
 			e = task.Size
 		}
@@ -558,9 +577,11 @@ func buildProbesStatic(task VerifyTask, threshold int) []probeSpec {
 	return out
 }
 
-// headTail returns the head and tail probes for a single-PUT object.
-func headTail(size, probe int64) []probeSpec {
-	return []probeSpec{{0, probe}, tailProbe(size, probe)}
+// headTail returns the head and tail probes for a single-PUT object: the
+// head is read for a chunk-signature header, the tail for the trailer
+// marker, so the two reads are not the same size.
+func headTail(size int64) []probeSpec {
+	return []probeSpec{{0, chunkHeadWindow}, tailProbe(size, trailerWindow)}
 }
 
 // tailProbe returns the tail probe spec. Used only by headTail (single-PUT);

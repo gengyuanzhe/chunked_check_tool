@@ -57,11 +57,11 @@ is_multipart_success_log: false
 # 编译不过启动即报错。正则里有反斜杠，用单引号写：单引号里反斜杠原样保留（\r\n 就是
 # 正则的 \r\n）；用双引号的话 YAML 会先把 \r、\n 解释成真正的回车换行，要写成 \\r\\n，
 # 其它转义（\d、\. 之类）也都要多写一个反斜杠。
-#   chunk_sig_regex       段首的签名头 <hexlen>;chunk-signature=<64hex>\r\n
+#   chunk_sig_regex       段首的签名头 <hexlen>;chunk-signature=<签名>\r\n（签名 32 到 256 位，兼容 SigV4 和 SigV4a）
 #   trailer_regex         对象尾的 trailer 标记（只对单次 PUT 生效）
 #   chunk_size_line_regex chunk 长度行：本身不算判据，只作 trailer_regex 的前提
 # 原样使用：不自动补开头的 ^，也不自动补结尾的 $。
-# chunk_sig_regex: '^[0-9a-fA-F]+;chunk-signature=[0-9a-fA-F]{64}\r\n'
+# chunk_sig_regex: '^[0-9a-fA-F]{1,10};chunk-signature=[0-9a-fA-F*]{32,256}\r\n'
 # trailer_regex: '0\r\nx-amz-checksum-[a-z0-9]+:[^\r\n]*\n?(?:\r\n){2,}$'
 # chunk_size_line_regex: '^[0-9a-fA-F]+\r\n'
 
