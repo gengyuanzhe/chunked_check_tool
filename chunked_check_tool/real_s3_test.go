@@ -329,7 +329,7 @@ func TestScanPagesWithV1RealS3(t *testing.T) {
 		// Six entries under pg/, the directory and five objects, one page each,
 		// and one page inside the directory.
 		out := buf.String()
-		for _, have := range []string{"list_calls: 7 ", "ok_obj: 6 ", "list_failed: 0 ", "check_failed: 0 "} {
+		for _, have := range []string{"list_calls: 7\n", "ok_obj: 6 ", "list_failed: 0 ", "check_failed: 0 "} {
 			if !strings.Contains(out, have) {
 				t.Errorf("scan (encoding_type_url=%t): summary lacks %q:\n%s", enc, have, out)
 			}
