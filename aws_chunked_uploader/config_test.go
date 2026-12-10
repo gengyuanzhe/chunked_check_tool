@@ -229,6 +229,25 @@ func TestConfigLinesNameTheContentBytes(t *testing.T) {
 	}
 }
 
+// An entry that holds a character which would not show on a line, such as
+// a line break, is shown quoted, so that every line of the output stays
+// one line with the time at its start.
+func TestConfigLinesQuoteAnEntryThatWouldBreakTheLine(t *testing.T) {
+	cfg := &Config{
+		Endpoints: []string{"10.0.0.1:8080"}, AK: "a", SK: "b",
+		ContentBytes: []string{"a", "\r", "\n", " ", "0x0d", "?"},
+	}
+	for _, line := range configLines(cfg) {
+		if strings.ContainsAny(line, "\r\n") {
+			t.Errorf("a line of the config echo holds a line break: %q", line)
+		}
+	}
+	want := `content_bytes: a, "\r", "\n", " ", 0x0d, ?`
+	if got := strings.Join(configLines(cfg), "\n"); !strings.Contains(got, want) {
+		t.Errorf("the config echo does not show the entries as %s:\n%s", want, got)
+	}
+}
+
 // The config is echoed at the start of a run. The secret key stays out of
 // it, and the access key is shown only by its ends.
 func TestConfigLinesHideTheKeys(t *testing.T) {

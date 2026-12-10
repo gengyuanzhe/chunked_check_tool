@@ -99,6 +99,19 @@ func parseContentByte(s string) (byte, error) {
 	return 0, fmt.Errorf("%q is not one byte: write the character itself, or 0x and two hex digits", s)
 }
 
+// shownContentByte is an entry of content_bytes as the config echo shows
+// it: as it was written, unless it holds a character that would not show
+// on a line of its own, such as a line break or a space. Such an entry is
+// shown in quotes, as "\r" is, so that the line stays one line.
+func shownContentByte(entry string) string {
+	for i := 0; i < len(entry); i++ {
+		if entry[i] < 0x21 || entry[i] > 0x7e {
+			return strconv.Quote(entry)
+		}
+	}
+	return entry
+}
+
 func (cfg *Config) check() error {
 	if len(cfg.Endpoints) == 0 {
 		return fmt.Errorf("endpoints must name at least one node")
@@ -150,7 +163,11 @@ func configLines(cfg *Config) []string {
 	if named == "" {
 		named = "every combination"
 	}
-	content := strings.Join(cfg.ContentBytes, ", ")
+	shown := make([]string, len(cfg.ContentBytes))
+	for i, entry := range cfg.ContentBytes {
+		shown[i] = shownContentByte(entry)
+	}
+	content := strings.Join(shown, ", ")
 	if content == "" {
 		content = "all byte values"
 	}
