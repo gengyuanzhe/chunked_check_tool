@@ -245,6 +245,10 @@ func TestObjectKeyNamesTheSdkTheWayAndTheObject(t *testing.T) {
 	if got, want := objectKey("p/", ways[1], 1234567), "p/minio_unsigned-trailer_1234567"; got != want {
 		t.Errorf("objectKey = %q, want %q", got, want)
 	}
+	// The fourth combination, named as the README names it.
+	if got, want := objectKey("aws-chunked/", ways[2], 1), "aws-chunked/minio_signed_000001"; got != want {
+		t.Errorf("objectKey = %q, want %q", got, want)
+	}
 }
 
 // Two ways share the kind unsigned-trailer and differ by their SDK. The
