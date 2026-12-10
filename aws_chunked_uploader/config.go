@@ -85,16 +85,25 @@ func LoadConfig(path string) (*Config, error) {
 }
 
 // parseContentByte reads one entry of content_bytes: a byte written as
-// 0x and two hex digits, or one byte written as itself.
+// 0x and two hex digits, or one byte written as itself. A character such
+// as 中 takes more than one byte in the file, so it cannot be an entry.
 func parseContentByte(s string) (byte, error) {
+	if len(s) == 1 {
+		return s[0], nil
+	}
 	if len(s) > 2 && (s[:2] == "0x" || s[:2] == "0X") {
 		if len(s) == 4 {
 			if v, err := strconv.ParseUint(s[2:], 16, 8); err == nil {
 				return byte(v), nil
 			}
 		}
-	} else if len(s) == 1 {
-		return s[0], nil
+	} else if len(s) > 1 {
+		// The error names the bytes as the entries that upload them.
+		entries := make([]string, len(s))
+		for i := range entries {
+			entries[i] = fmt.Sprintf("0x%02x", s[i])
+		}
+		return 0, fmt.Errorf("%q is %d bytes, and an entry is one byte: write its bytes as %s", s, len(s), strings.Join(entries, ", "))
 	}
 	return 0, fmt.Errorf("%q is not one byte: write the character itself, or 0x and two hex digits", s)
 }

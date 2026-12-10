@@ -156,6 +156,23 @@ func TestLoadConfigRejectsAContentByteThatIsNotOneByte(t *testing.T) {
 	}
 }
 
+// An entry of several bytes, such as a character that takes more than one
+// byte in the file, is reported with the bytes it holds, named as the
+// entries to write. Asking for the character itself would not help: that
+// is what was written.
+func TestLoadConfigNamesTheBytesOfAnEntryWithSeveralBytes(t *testing.T) {
+	const good = "endpoints:\n  - 127.0.0.1:9100\nak: a\nsk: b\n"
+	for entry, want := range map[string]string{
+		"中":    `"中" is 3 bytes, and an entry is one byte: write its bytes as 0xe4, 0xb8, 0xad`,
+		"\r\n": `"\r\n" is 2 bytes, and an entry is one byte: write its bytes as 0x0d, 0x0a`,
+	} {
+		_, err := LoadConfig(writeConfig(t, good+"content_bytes: ["+strconv.Quote(entry)+"]\n"))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("LoadConfig of %s: error = %v, want one that says %s", strconv.Quote(entry), err, want)
+		}
+	}
+}
+
 // A question mark without quotes is an empty key to YAML, not a byte, so
 // it cannot be uploaded by accident.
 func TestLoadConfigRejectsAnUnquotedQuestionMark(t *testing.T) {
