@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -28,9 +29,15 @@ type Config struct {
 	// of upload, like minio/signed. Left out, every combination is
 	// uploaded.
 	Ways []string `yaml:"ways"`
+	// ContentBytes names the bytes an object's content is made of, each
+	// as the character itself or as 0x and two hex digits. Left out, the
+	// content cycles through all byte values.
+	ContentBytes []string `yaml:"content_bytes"`
 
 	// ways is Ways as the combinations themselves.
 	ways []way
+	// bodyBytes is ContentBytes as the bytes themselves.
+	bodyBytes []byte
 }
 
 const (
@@ -67,7 +74,29 @@ func LoadConfig(path string) (*Config, error) {
 		w, _ := wayByName(name)
 		cfg.ways = append(cfg.ways, w)
 	}
+	for _, entry := range cfg.ContentBytes {
+		b, err := parseContentByte(entry)
+		if err != nil {
+			return nil, fmt.Errorf("content_bytes: %w", err)
+		}
+		cfg.bodyBytes = append(cfg.bodyBytes, b)
+	}
 	return cfg, nil
+}
+
+// parseContentByte reads one entry of content_bytes: a byte written as
+// 0x and two hex digits, or one byte written as itself.
+func parseContentByte(s string) (byte, error) {
+	if len(s) > 2 && (s[:2] == "0x" || s[:2] == "0X") {
+		if len(s) == 4 {
+			if v, err := strconv.ParseUint(s[2:], 16, 8); err == nil {
+				return byte(v), nil
+			}
+		}
+	} else if len(s) == 1 {
+		return s[0], nil
+	}
+	return 0, fmt.Errorf("%q is not one byte: write the character itself, or 0x and two hex digits", s)
 }
 
 func (cfg *Config) check() error {

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -98,6 +100,66 @@ func TestTheShippedConfigTemplateLoads(t *testing.T) {
 	}
 	if got, want := strings.Join(wayNames(cfg.uploadWays()), ","), strings.Join(wayNames(ways), ","); got != want {
 		t.Errorf("the template uploads %s, want it to name every combination: %s", got, want)
+	}
+}
+
+// content_bytes names the bytes an object's content is made of, each as
+// the character itself or as 0x and two hex digits. A number written
+// without quotes reaches the tool as its text, so it works as it is.
+func TestLoadConfigContentBytes(t *testing.T) {
+	const good = "endpoints:\n  - 127.0.0.1:9100\nak: a\nsk: b\n"
+	cfg, err := LoadConfig(writeConfig(t, good+
+		"content_bytes: [a, b, 1, 2, \"?\", 0xff, \"0X0D\", 0x80]\n"))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	want := []byte{'a', 'b', '1', '2', '?', 0xff, 0x0d, 0x80}
+	if !bytes.Equal(cfg.bodyBytes, want) {
+		t.Errorf("content_bytes = % x, want % x", cfg.bodyBytes, want)
+	}
+}
+
+// Left out, or written with nothing in it, the content is what it has
+// always been: every byte value.
+func TestLoadConfigWithoutContentBytes(t *testing.T) {
+	const good = "endpoints:\n  - 127.0.0.1:9100\nak: a\nsk: b\n"
+	for _, yaml := range []string{good, good + "content_bytes: []\n", good + "content_bytes:\n"} {
+		cfg, err := LoadConfig(writeConfig(t, yaml))
+		if err != nil {
+			t.Fatalf("LoadConfig of %q: %v", yaml, err)
+		}
+		if len(cfg.bodyBytes) != 0 {
+			t.Errorf("LoadConfig of %q gave content bytes % x, want none", yaml, cfg.bodyBytes)
+		}
+	}
+}
+
+// An entry that is not exactly one byte stops the run before anything is
+// sent, and the error names the entry as it was written.
+func TestLoadConfigRejectsAContentByteThatIsNotOneByte(t *testing.T) {
+	const good = "endpoints:\n  - 127.0.0.1:9100\nak: a\nsk: b\n"
+	for _, entry := range []string{"", "ab", "ff", "0d0a", "0x", "0x1", "0xfff", "0xzz", "255", "\r\n", "é", "\t "} {
+		t.Run(strconv.Quote(entry), func(t *testing.T) {
+			_, err := LoadConfig(writeConfig(t, good+"content_bytes: ["+strconv.Quote(entry)+"]\n"))
+			if err == nil {
+				t.Fatal("LoadConfig returned no error")
+			}
+			for _, want := range []string{"content_bytes", strconv.Quote(entry)} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the error does not say %s:\n%v", want, err)
+				}
+			}
+		})
+	}
+}
+
+// A question mark without quotes is an empty key to YAML, not a byte, so
+// it cannot be uploaded by accident.
+func TestLoadConfigRejectsAnUnquotedQuestionMark(t *testing.T) {
+	const good = "endpoints:\n  - 127.0.0.1:9100\nak: a\nsk: b\n"
+	_, err := LoadConfig(writeConfig(t, good+"content_bytes:\n  - ?\n"))
+	if err == nil {
+		t.Fatal("LoadConfig of an unquoted ? returned no error")
 	}
 }
 
