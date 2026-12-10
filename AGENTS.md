@@ -1,6 +1,6 @@
 # AGENTS.md — 私有存储约定
 
-本仓库下所有工具（`chunked_check_tool`、`delete_marker_list_tool`、`delete_marker_cleanup_tool`、`list_only`、`list_sub`、`verify_tool`、`data_generator`）都对接同一台**私有 S3 存储**。这里只记录这台存储上**与标准 S3 不一致、或尚未验证**的行为约定，按需补充。其他行为一律按 S3 规范建模。
+本仓库下所有工具（`chunked_check_tool`、`delete_marker_list_tool`、`delete_marker_cleanup_tool`、`list_only`、`list_sub`、`verify_tool`、`data_generator`、`aws_chunked_uploader`）都对接同一台**私有 S3 存储**。这里只记录这台存储上**与标准 S3 不一致、或尚未验证**的行为约定，按需补充。其他行为一律按 S3 规范建模。
 
 换服务端、或得知服务端行为有变时，先对照本表再动代码。
 

@@ -1,0 +1,90 @@
+# aws_chunked_uploader
+
+往一个 S3 存储上传单次 PUT 的普通对象，把请求体的三种编码方式各上传一遍。对象内容相同，区别只在请求体怎么编码。
+
+本仓库针对的私有存储有一个 BUG：它把上传请求体里的分帧格式、尾部校验和、分块签名当作对象内容原样存下来（见上一级目录的 `AGENTS.md` 第 5 节）。这个工具用来给这样的存储造测试数据，每个上传用的都是真实的客户端库。
+
+## 上传哪几种
+
+| 对象名里的方式 | 请求头 `x-amz-content-sha256` | aws-sdk-go-v2 | minio-go |
+|---|---|---|---|
+| `unsigned-trailer` | `STREAMING-UNSIGNED-PAYLOAD-TRAILER` | 上传 | 上传 |
+| `signed` | `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` | 不支持 | 上传 |
+| `signed-trailer` | `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` | 不支持 | 上传 |
+
+所以一共四种组合。AWS SDK for Go 只会发第一种：它没有给数据块签名的代码。
+
+一个 200000 字节的对象，请求体分别是：
+
+- `unsigned-trailer`：每个数据块以 `<字节数的十六进制>\r\n` 开头，最后是 `0\r\n` 和 `x-amz-checksum-sha256:<值>`。
+- `signed`：每个数据块以 `<字节数>;chunk-signature=<签名>\r\n` 开头。
+- `signed-trailer`：和 `signed` 一样，最后再多一段校验和与它的签名。
+
+## 用法
+
+```bash
+go build -o aws_chunked_uploader .
+./aws_chunked_uploader -c config.yaml -bkt <桶名>
+```
+
+桶要事先建好。
+
+### config.yaml
+
+```yaml
+endpoints:
+  - 10.0.0.1:8080
+  - 10.0.0.2:8080
+scheme: http          # 存储实际用 http 还是 https 访问；https 时不校验证书
+ak: <访问密钥>
+sk: <私有密钥>
+prefix: aws-chunked/  # 对象名的前缀
+object_size: 200000   # 每个对象的内容有多少字节
+count: 2              # 每种组合上传几个对象
+```
+
+`endpoints`、`ak`、`sk` 必填。其余不写时是：`scheme: http`、`prefix: aws-chunked/`、`object_size: 204800`、`count: 1`。`prefix` 不以 `/` 结尾时会补上。
+
+对象名是 `<prefix><SDK>/<方式>/<序号>`，例如 `aws-chunked/minio/signed/000001`，序号从 0 开始。
+
+## 输出
+
+每个上传一行，写到标准输出，带时间：
+
+```
+2026/12/10 14:55:14 ok aws-chunked/aws/unsigned-trailer/000000 etag=0dc70e7e16bbf09a7fd2ced0d7b72376
+2026/12/10 14:55:14 FAIL aws-chunked/minio/signed/000000: <存储返回的错误>
+```
+
+最后是每种组合一行汇总和一行总数：
+
+```
+summary: minio/signed uploaded=2 failed=0
+summary: 8 uploaded, 0 failed
+```
+
+- 上传失败，或者请求发出去时的编码方式不是这一种组合应有的那一种，都记为失败。所以即使存储把请求收下了，方式不对也会报出来。
+- 没有失败时退出码是 0，有失败时是 1；配置或参数有问题时是 2。
+- 上传失败不重试，存储不应答、拒绝请求时当场报出来，接着上传下一个。
+- AWS SDK 报错时会写「https response error」，即使存储是用 http 访问的。这是 SDK 的措辞，原因见 `AGENTS.md`。
+
+## 限制
+
+- minio-go 只接受 3 到 63 个字符的桶名。桶名更短时，minio-go 的三种组合都会失败，AWS SDK 的那一种不受影响。
+- 上传是一个接一个做的，没有并发。
+- 在会解掉这些编码的存储上（例如 minio），存下来的是对象内容本身，四种组合的 ETag 相同。只有在把请求体原样保存的存储上，对象里才会留下编码。
+
+## 测试
+
+```bash
+go test -race ./...
+```
+
+`TestEveryWayGoesOutInTheShapeOfItsKind` 对着测试里的记录服务器检查四种组合在 http 和 https 下的请求。`TestUploadsAreAcceptedByARealStorage` 需要一个会校验签名和校验和的存储，不设环境变量时跳过：
+
+```bash
+go test -exec "env S3_ENDPOINT=127.0.0.1:9110 S3_AK=minioadmin S3_SK=minioadmin123" \
+  . -run TestUploadsAreAcceptedByARealStorage -v
+```
+
+桶名默认 `uploader-test`，可以用 `S3_BUCKET` 换。

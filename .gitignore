@@ -12,6 +12,7 @@
 /delete_marker_cleanup_tool/delete_marker_cleanup_tool
 /delete_marker_cleanup_tool/delete_marker_cleanup_tool.exe
 /delete_marker_cleanup_tool/._*/
+/aws_chunked_uploader/aws_chunked_uploader
 .claude/
 .cac/
 .worktrees/
