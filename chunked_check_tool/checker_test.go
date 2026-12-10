@@ -1318,3 +1318,30 @@ func TestCheckerCheckFileMultipartWithoutOffsetsAlwaysWritesMpTxt(t *testing.T) 
 		}
 	}
 }
+
+// TestCheckerWithRegexesFromAConfigFile — the regexes a run decides with
+// come from the config file: LoadConfig compiles them and the Checker uses
+// what it compiled. TestCheckerUsesTheConfiguredRegexes builds the Config
+// by hand; this one goes through the file.
+func TestCheckerWithRegexesFromAConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cfg.yaml")
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\n" +
+		"output_dir: " + dir + "\noutput_dir_timestamp: false\n" +
+		"chunk_sig_regex: '^MYMARKER'\n")
+	if err := os.WriteFile(path, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := NewOutput(cfg, "test-bkt", FileInputNone)
+	defer out.Close()
+	s := NewStats()
+	body := "MYMARKER and some bytes"
+	NewChecker(&FakeS3{Body: []byte(body)}, out, s, cfg).Handle(VerifyTask{Key: "k", Size: int64(len(body))})
+	if got := s.Snapshot().CorruptedObjects; got != 1 {
+		t.Errorf("corrupted=%d want 1 (the config file's chunk_sig_regex)", got)
+	}
+}
