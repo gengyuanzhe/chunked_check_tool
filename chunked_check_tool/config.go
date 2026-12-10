@@ -166,6 +166,11 @@ type Config struct {
 	ChunkSigRegex      string `yaml:"chunk_sig_regex"`
 	TrailerRegex       string `yaml:"trailer_regex"`
 	ChunkSizeLineRegex string `yaml:"chunk_size_line_regex"`
+	// corruption is the three regexes above, compiled. LoadConfig compiles
+	// them once and keeps them here, so a run has this one set: every
+	// checker and the config snapshot use it (Config.patterns). A Config
+	// built without LoadConfig leaves it nil.
+	corruption *corruptionPatterns
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -325,8 +330,10 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.SlowModeIntervalSec = defaultSlowModeIntervalSec
 	}
 	// The corruption regexes. Absent or empty keeps the built-in pattern;
-	// one that does not compile stops the run here, before any worker.
-	if _, err := compilePatterns(&cfg); err != nil {
+	// one that does not compile stops the run here, before any worker. The
+	// set compiled here is the one the whole run decides with.
+	cfg.corruption, err = compilePatterns(&cfg)
+	if err != nil {
 		return nil, err
 	}
 	return &cfg, nil

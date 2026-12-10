@@ -85,3 +85,27 @@
 **回归钉**
 
 `TestChunkSigRegex`、`TestCheckerHeadProbeHoldsALongChunkHeader`、`TestCheckerTailProbeReads128Bytes`、`TestCheckerMultipartPartHeadHoldsALongChunkHeader`。四处故意改坏（签名改回固定 64 位、开头改回 128、尾部改成 256、去掉长度的位数上限）都被抓住。
+
+## 第三次改动：一轮只编译一组正则，三个名字就是这一组的字段名
+
+**起因**：用户问 `chunkSigRe` 这个变量还有没有用。第一次改动之后，判定代码从配置取正则，每个检查 worker 启动时各编译一份（默认 16 个 worker，一轮一共 54 个正则对象）；原来的三个包级变量 `chunkSigRe` / `trailerRe` / `chunkSizeLineRe` 留在原处，只有三个测试还在用。改动之前整个进程只有这三个正则对象，所有 worker 共用。
+
+**现在的做法**
+
+- 三个包级变量删除。它们是 `corruptionPatterns` 的三个字段，字段名不变，仍是 `chunkSigRe` / `trailerRe` / `chunkSizeLineRe`。
+- `LoadConfig` 编译一组，存在 `Config.corruption`；`cfg.patterns()` 返回这一组，每个 `Checker` 和配置快照用的都是它。一轮运行只有这三个正则对象。
+- 不经 `LoadConfig` 构造的 `Config`（测试）没有这一份，`cfg.patterns()` 每次调用现编译，和第一次改动之后的行为相同。
+- 测默认正则的三个测试（`TestChunkSigRegex`、`TestTrailerRegex`、`TestTrailerRegexMatchesEveryDocumentedEnding`）改为测「配置里没写时运行实际用的那一条」。
+
+**用户的两个决定（2026-12-10）**
+
+- `AGENTS.md` 保留这三个名字，不换成配置项的名字。
+- 这三个名字同时是代码里这一组实例的字段名，这样搜名字就能找到配置里的正则实例和所有使用它的地方。
+
+**共用一组正则是安全的**
+
+Go 1.27.1 的 `src/regexp/regexp.go` 在 `Regexp` 类型上方写明：A Regexp is safe for concurrent use by multiple goroutines, except for configuration methods, such as [Regexp.Longest]. 本工具不调用 `Longest`。
+
+**回归钉**
+
+`TestARunSharesOneSetOfRegexes`。

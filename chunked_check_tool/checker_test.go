@@ -30,6 +30,8 @@ func TestIsNormalETag(t *testing.T) {
 }
 
 func TestChunkSigRegex(t *testing.T) {
+	// The chunk-signature pattern a run uses when the config names none.
+	re := (&Config{}).patterns().chunkSigRe
 	// sig is a 64-character signature: the HMAC-SHA256 that SigV4 produces.
 	const sig = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 	cases := []struct {
@@ -66,7 +68,7 @@ func TestChunkSigRegex(t *testing.T) {
 		{"50000000000;chunk-signature=" + sig + "\r\n", false},
 	}
 	for _, c := range cases {
-		got := chunkSigRe.Match([]byte(c.body))
+		got := re.Match([]byte(c.body))
 		if got != c.match {
 			t.Errorf("Match(%q)=%v want %v", c.body, got, c.match)
 		}
@@ -79,13 +81,15 @@ func TestChunkSigRegex(t *testing.T) {
 // by a line feed and CRLF CRLF (minio-go, the guide's "optional \n"), and
 // the guide's Example 1, which lists one more CRLF after the trailer chunk.
 func TestTrailerRegexMatchesEveryDocumentedEnding(t *testing.T) {
+	// The trailer pattern a run uses when the config names none.
+	re := (&Config{}).patterns().trailerRe
 	const head = "2000\r\n<object bytes>\r\n0\r\n"
 	for name, body := range map[string]string{
 		"aws-sdk-go-v2 and botocore": head + "x-amz-checksum-sha256:abc=\r\n\r\n",
 		"minio-go":                   head + "x-amz-checksum-sha256:abc=\n\r\n\r\n",
 		"AWS user guide example 1":   head + "x-amz-checksum-crc32:YABb/g==\n\r\n\r\n\r\n",
 	} {
-		if !trailerRe.Match([]byte(body)) {
+		if !re.Match([]byte(body)) {
 			t.Errorf("trailerRe does not match the %s ending %q", name, body)
 		}
 	}
@@ -524,6 +528,8 @@ func (c *rangeGetCountingS3) RangeGetAt(ctx context.Context, key string, offset,
 var trailerBody = []byte("b\r\nhello world\r\n0\r\nx-amz-checksum-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n")
 
 func TestTrailerRegex(t *testing.T) {
+	// The trailer pattern a run uses when the config names none.
+	re := (&Config{}).patterns().trailerRe
 	cases := []struct {
 		body  string
 		match bool
@@ -573,7 +579,7 @@ func TestTrailerRegex(t *testing.T) {
 		{"hello world", false},
 	}
 	for _, c := range cases {
-		got := trailerRe.Match([]byte(c.body))
+		got := re.Match([]byte(c.body))
 		if got != c.match {
 			t.Errorf("trailerRe.Match(%q)=%v want %v", c.body, got, c.match)
 		}

@@ -162,9 +162,9 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, listF
 	// The corruption regexes as they are in effect, not as the file spells
 	// them: a key the file leaves out shows the built-in pattern.
 	patterns := cfg.patterns()
-	fmt.Fprintf(w, "    chunk_sig_regex: %s\n", patterns.chunkSig)
-	fmt.Fprintf(w, "    trailer_regex: %s\n", patterns.trailer)
-	fmt.Fprintf(w, "    chunk_size_line_regex: %s\n", patterns.chunkSizeLine)
+	fmt.Fprintf(w, "    chunk_sig_regex: %s\n", patterns.chunkSigRe)
+	fmt.Fprintf(w, "    trailer_regex: %s\n", patterns.trailerRe)
+	fmt.Fprintf(w, "    chunk_size_line_regex: %s\n", patterns.chunkSizeLineRe)
 	fmt.Fprintf(w, "    dial_timeout: %d\n", cfg.DialTimeout)
 	fmt.Fprintf(w, "    response_header_timeout: %d\n", cfg.ResponseHeaderTimeout)
 	fmt.Fprintf(w, "    progress_interval_sec: %g\n", cfg.ProgressIntervalSec)

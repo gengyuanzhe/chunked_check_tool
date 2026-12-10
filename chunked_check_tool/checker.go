@@ -20,91 +20,87 @@ const (
 	defaultChunkSizeLinePattern = `^[0-9a-fA-F]+\r\n`
 )
 
-// chunkSigRe matches the streaming chunked-upload signature header embedded
-// in object bodies when a client uploads via streaming signing with chunked
-// transfer encoding. Format: <hex-size>;chunk-signature=<signature>\r\n
-// CRLF is mandatory (RFC 7230 chunked; the server writes the body verbatim).
-// Anchored: the header only counts at the first byte of the object or of a
-// part, where a corrupted body puts it. The same text elsewhere in a probe
-// is object data. matchFunc lines the anchor up with each part head.
-//
-// The signature is not one fixed length. Chunks signed with SigV4 carry an
-// HMAC-SHA256 signature, 64 hex characters. They can also be signed with
-// SigV4a (STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD): the AWS SDK for .NET
-// writes that signature in hex and pads it with '*' to 144 characters, and
-// writes the chunk size in uppercase. So the signature field is 32 to 256
-// hex characters or '*', and the chunk size 1 to 10 digits (a chunk is
-// smaller than one upload, 5 GB, which is 9 digits).
-var chunkSigRe = regexp.MustCompile(defaultChunkSigPattern)
-
-// trailerRe matches the aws-chunked trailer end-structure of a
-// STREAMING-UNSIGNED-PAYLOAD-TRAILER upload:
-//
-//	0\r\nx-amz-checksum-<algo>:<value>\r\n\r\n
-//
-// or, equally, with a line feed after the value:
-//
-//	0\r\nx-amz-checksum-<algo>:<value>\n\r\n\r\n
-//
-// The AWS user guide gives both (the use of the \n varies by client):
-// minio-go writes the second, aws-sdk-go-v2 and botocore the first.
-// [^\r\n]* stops the value at either line ending, so the \n is matched
-// on its own.
-//
-// No leading \r\n: an empty payload (payloadSize==0) has no data chunk, so
-// AWS SDK v2 emits it with no preceding CRLF — requiring one would miss
-// empty objects. <algo> is [a-z0-9]+ (not an explicit list) so future AWS
-// algorithms won't evade detection; <value> is [^\r\n]* (bounded by ':' and
-// the line ending after it).
-//
-// The marker ends the upload, so it ends the body: after the value (and at
-// most one line feed) come two or more CRLFs and then nothing. The AWS user
-// guide's Example 1 lists one more CRLF after the trailer chunk ("Every
-// chunked upload must end with a final CRLF"), so the count is open-ended;
-// any other byte after the marker is object data, and the same text there is
-// not corruption.
-//
-// Only single-PUT trailer uploads land on private storage; multipart parts
-// encoded as trailer uploads are rejected (root AGENTS.md §1), so trailerRe
-// runs only on single-PUT probe paths (see matchFunc). The signed -TRAILER
-// variant is not matched (its value is followed by x-amz-trailer-signature,
-// not the end of the upload) but is caught by chunkSigRe.
-var trailerRe = regexp.MustCompile(defaultTrailerPattern)
-
-// chunkSizeLineRe matches the chunk-size line that opens every
-// STREAMING-UNSIGNED-PAYLOAD-TRAILER body: <hex-size>\r\n, with no
-// chunk-signature after the size.
-//
-// A weak feature on its own — any text starting with hex digits and a CRLF
-// matches — so it is never a verdict. It gates trailerRe: the server writes
-// the request body verbatim, so an unsigned-trailer body always opens with
-// this line, and only such a body ends with the trailer marker. The marker
-// in an object whose head lacks the line is not counted.
-var chunkSizeLineRe = regexp.MustCompile(defaultChunkSizeLinePattern)
-
-// corruptionPatterns are the three compiled regexes a run decides with: the
-// chunk-signature header, the trailer marker, and the chunk-size line that
-// gates the trailer marker.
+// corruptionPatterns is the set of three compiled regexes a run decides
+// with: the chunk-signature header, the trailer marker, and the chunk-size
+// line that gates the trailer marker. The fields carry the names AGENTS.md
+// gives the three rules. LoadConfig compiles one set and keeps it in the
+// Config; every checker of the run uses that set (Config.patterns).
 type corruptionPatterns struct {
-	chunkSig      *regexp.Regexp
-	trailer       *regexp.Regexp
-	chunkSizeLine *regexp.Regexp
+	// chunkSigRe matches the streaming chunked-upload signature header embedded
+	// in object bodies when a client uploads via streaming signing with chunked
+	// transfer encoding. Format: <hex-size>;chunk-signature=<signature>\r\n
+	// CRLF is mandatory (RFC 7230 chunked; the server writes the body verbatim).
+	// Anchored: the header only counts at the first byte of the object or of a
+	// part, where a corrupted body puts it. The same text elsewhere in a probe
+	// is object data. matchFunc lines the anchor up with each part head.
+	//
+	// The signature is not one fixed length. Chunks signed with SigV4 carry an
+	// HMAC-SHA256 signature, 64 hex characters. They can also be signed with
+	// SigV4a (STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD): the AWS SDK for .NET
+	// writes that signature in hex and pads it with '*' to 144 characters, and
+	// writes the chunk size in uppercase. So the signature field is 32 to 256
+	// hex characters or '*', and the chunk size 1 to 10 digits (a chunk is
+	// smaller than one upload, 5 GB, which is 9 digits).
+	chunkSigRe *regexp.Regexp
+	// trailerRe matches the aws-chunked trailer end-structure of a
+	// STREAMING-UNSIGNED-PAYLOAD-TRAILER upload:
+	//
+	//	0\r\nx-amz-checksum-<algo>:<value>\r\n\r\n
+	//
+	// or, equally, with a line feed after the value:
+	//
+	//	0\r\nx-amz-checksum-<algo>:<value>\n\r\n\r\n
+	//
+	// The AWS user guide gives both (the use of the \n varies by client):
+	// minio-go writes the second, aws-sdk-go-v2 and botocore the first.
+	// [^\r\n]* stops the value at either line ending, so the \n is matched
+	// on its own.
+	//
+	// No leading \r\n: an empty payload (payloadSize==0) has no data chunk, so
+	// AWS SDK v2 emits it with no preceding CRLF — requiring one would miss
+	// empty objects. <algo> is [a-z0-9]+ (not an explicit list) so future AWS
+	// algorithms won't evade detection; <value> is [^\r\n]* (bounded by ':' and
+	// the line ending after it).
+	//
+	// The marker ends the upload, so it ends the body: after the value (and at
+	// most one line feed) come two or more CRLFs and then nothing. The AWS user
+	// guide's Example 1 lists one more CRLF after the trailer chunk ("Every
+	// chunked upload must end with a final CRLF"), so the count is open-ended;
+	// any other byte after the marker is object data, and the same text there is
+	// not corruption.
+	//
+	// Only single-PUT trailer uploads land on private storage; multipart parts
+	// encoded as trailer uploads are rejected (root AGENTS.md §1), so trailerRe
+	// runs only on single-PUT probe paths (see matchFunc). The signed -TRAILER
+	// variant is not matched (its value is followed by x-amz-trailer-signature,
+	// not the end of the upload) but is caught by chunkSigRe.
+	trailerRe *regexp.Regexp
+	// chunkSizeLineRe matches the chunk-size line that opens every
+	// STREAMING-UNSIGNED-PAYLOAD-TRAILER body: <hex-size>\r\n, with no
+	// chunk-signature after the size.
+	//
+	// A weak feature on its own — any text starting with hex digits and a CRLF
+	// matches — so it is never a verdict. It gates trailerRe: the server writes
+	// the request body verbatim, so an unsigned-trailer body always opens with
+	// this line, and only such a body ends with the trailer marker. The marker
+	// in an object whose head lacks the line is not counted.
+	chunkSizeLineRe *regexp.Regexp
 }
 
 // compilePatterns compiles the regexes cfg names, taking the built-in
 // pattern for every one it leaves empty. LoadConfig calls it to reject a
-// regex that does not compile before any worker starts; the Checker calls it
-// to get the ones to decide with.
+// regex that does not compile before any worker starts, and keeps the set
+// it compiled.
 func compilePatterns(cfg *Config) (*corruptionPatterns, error) {
 	p := &corruptionPatterns{}
 	var err error
-	if p.chunkSig, err = compileOrDefault(cfg.ChunkSigRegex, defaultChunkSigPattern); err != nil {
+	if p.chunkSigRe, err = compileOrDefault(cfg.ChunkSigRegex, defaultChunkSigPattern); err != nil {
 		return nil, fmt.Errorf("chunk_sig_regex: %w", err)
 	}
-	if p.trailer, err = compileOrDefault(cfg.TrailerRegex, defaultTrailerPattern); err != nil {
+	if p.trailerRe, err = compileOrDefault(cfg.TrailerRegex, defaultTrailerPattern); err != nil {
 		return nil, fmt.Errorf("trailer_regex: %w", err)
 	}
-	if p.chunkSizeLine, err = compileOrDefault(cfg.ChunkSizeLineRegex, defaultChunkSizeLinePattern); err != nil {
+	if p.chunkSizeLineRe, err = compileOrDefault(cfg.ChunkSizeLineRegex, defaultChunkSizeLinePattern); err != nil {
 		return nil, fmt.Errorf("chunk_size_line_regex: %w", err)
 	}
 	return p, nil
@@ -117,10 +113,15 @@ func compileOrDefault(pattern, def string) (*regexp.Regexp, error) {
 	return regexp.Compile(pattern)
 }
 
-// patterns returns the regexes to decide with. LoadConfig has already
-// rejected an uncompilable one, so a panic here can only come from a Config
-// built by hand that never went through it.
+// patterns returns the regexes to decide with: the set LoadConfig compiled
+// and kept, or — for a Config built without LoadConfig, as the tests do —
+// the set its values compile to at this call. LoadConfig has already
+// rejected an uncompilable regex, so the panic can only come from such a
+// Config.
 func (c *Config) patterns() *corruptionPatterns {
+	if c.corruption != nil {
+		return c.corruption
+	}
 	p, err := compilePatterns(c)
 	if err != nil {
 		panic(err)
@@ -472,11 +473,11 @@ func probeSinglePut(ctx context.Context, worker S3API, task VerifyTask, probes [
 		return probeFailed, err
 	}
 	switch {
-	case pat.chunkSig.Match(head):
+	case pat.chunkSigRe.Match(head):
 		return probeCorrupted, nil
-	case !pat.chunkSizeLine.Match(head):
+	case !pat.chunkSizeLineRe.Match(head):
 		return probeClean, nil
-	case pat.trailer.Match(head):
+	case pat.trailerRe.Match(head):
 		return probeCorrupted, nil
 	case len(probes) == 1:
 		return probeClean, nil
@@ -485,7 +486,7 @@ func probeSinglePut(ctx context.Context, worker S3API, task VerifyTask, probes [
 	if err != nil {
 		return probeFailed, err
 	}
-	if pat.trailer.Match(tail) {
+	if pat.trailerRe.Match(tail) {
 		return probeCorrupted, nil
 	}
 	return probeClean, nil
@@ -502,11 +503,11 @@ func probeSinglePut(ctx context.Context, worker S3API, task VerifyTask, probes [
 //     its offset.
 func matchFunc(task VerifyTask, probes []probeSpec, pat *corruptionPatterns) func([]byte) bool {
 	if len(probes) > 1 {
-		return pat.chunkSig.Match
+		return pat.chunkSigRe.Match
 	}
 	return func(body []byte) bool {
 		for _, off := range task.Offsets {
-			if off < int64(len(body)) && pat.chunkSig.Match(body[off:]) {
+			if off < int64(len(body)) && pat.chunkSigRe.Match(body[off:]) {
 				return true
 			}
 		}

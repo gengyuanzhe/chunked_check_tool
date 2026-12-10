@@ -1095,9 +1095,9 @@ func TestLoadConfig_CorruptionRegexes(t *testing.T) {
 			for _, got := range []struct {
 				field, pattern, want string
 			}{
-				{"chunk_sig_regex", p.chunkSig.String(), tc.wantChunkSig},
-				{"trailer_regex", p.trailer.String(), tc.wantTrailer},
-				{"chunk_size_line_regex", p.chunkSizeLine.String(), tc.wantSizeLine},
+				{"chunk_sig_regex", p.chunkSigRe.String(), tc.wantChunkSig},
+				{"trailer_regex", p.trailerRe.String(), tc.wantTrailer},
+				{"chunk_size_line_regex", p.chunkSizeLineRe.String(), tc.wantSizeLine},
 			} {
 				if got.pattern != got.want {
 					t.Errorf("%s = %q, want %q", got.field, got.pattern, got.want)
@@ -1127,5 +1127,28 @@ func TestPrintConfigNamesTheCorruptionRegexes(t *testing.T) {
 	printConfig(&buf, "cfg.yaml", &Config{TrailerRegex: "TAIL$"}, "bkt", "", "", "", "", "", "", "", "")
 	if want := "\n    trailer_regex: TAIL$\n"; !strings.Contains(buf.String(), want) {
 		t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
+	}
+}
+
+// TestARunSharesOneSetOfRegexes — LoadConfig compiles the three regexes
+// once and keeps them, and every checker of the run uses that one set, as
+// the whole process shared three regexes before they became configurable.
+func TestARunSharesOneSetOfRegexes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cfg.yaml")
+	if err := os.WriteFile(path, []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := cfg.patterns()
+	if cfg.patterns() != shared {
+		t.Errorf("two calls of patterns() returned two sets")
+	}
+	a, b := NewChecker(nil, nil, nil, cfg), NewChecker(nil, nil, nil, cfg)
+	if a.patterns != shared || b.patterns != shared {
+		t.Errorf("two checkers do not share the set LoadConfig compiled")
 	}
 }
