@@ -24,18 +24,27 @@ var chunkSigRe = regexp.MustCompile(`^[0-9a-fA-F]+;chunk-signature=[0-9a-fA-F]{6
 //
 //	0\r\nx-amz-checksum-<algo>:<value>\r\n\r\n
 //
+// or, equally, with a line feed after the value:
+//
+//	0\r\nx-amz-checksum-<algo>:<value>\n\r\n\r\n
+//
+// The AWS user guide gives both (the use of the \n varies by client):
+// minio-go writes the second, aws-sdk-go-v2 and botocore the first.
+// [^\r\n]* stops the value at either line ending, so the \n is matched
+// on its own.
+//
 // No leading \r\n: an empty payload (payloadSize==0) has no data chunk, so
 // AWS SDK v2 emits it with no preceding CRLF — requiring one would miss
 // empty objects. <algo> is [a-z0-9]+ (not an explicit list) so future AWS
 // algorithms won't evade detection; <value> is [^\r\n]* (bounded by ':' and
-// \r\n\r\n).
+// the line ending after it).
 //
 // Only single-PUT trailer uploads land on private storage; multipart parts
 // encoded as trailer uploads are rejected (root AGENTS.md §1), so trailerRe
 // runs only on single-PUT probe paths (see matchFunc). The signed -TRAILER
 // variant is not matched (its value is followed by x-amz-trailer-signature,
-// not \r\n\r\n) but is caught by chunkSigRe.
-var trailerRe = regexp.MustCompile(`0\r\nx-amz-checksum-[a-z0-9]+:[^\r\n]*\r\n\r\n`)
+// not the end of the upload) but is caught by chunkSigRe.
+var trailerRe = regexp.MustCompile(`0\r\nx-amz-checksum-[a-z0-9]+:[^\r\n]*\n?\r\n\r\n`)
 
 // chunkSizeLineRe matches the chunk-size line that opens every
 // STREAMING-UNSIGNED-PAYLOAD-TRAILER body: <hex-size>\r\n, with no

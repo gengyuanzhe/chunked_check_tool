@@ -505,6 +505,13 @@ func TestTrailerRegex(t *testing.T) {
 		// Signed -TRAILER variant: base64 is followed by \r\nx-amz-trailer-signature,
 		// not \r\n\r\n — this pattern must NOT match it (chunkSigRe catches it instead).
 		{"\r\n0\r\nx-amz-checksum-sha256:abc=\r\nx-amz-trailer-signature:deadbeef\r\n\r\n", false},
+		{"\r\n0\r\nx-amz-checksum-sha256:abc=\n\r\nx-amz-trailer-signature:deadbeef\r\n\r\n", false}, // the same with the line feed
+		// The checksum value may end with a line feed before the CRLF CRLF —
+		// the form the AWS user guide shows for an unsigned-trailer upload
+		// and the one minio-go writes — or be followed by the CRLF CRLF
+		// directly (aws-sdk-go-v2, botocore). Both end a corrupted upload.
+		{"\r\n0\r\nx-amz-checksum-crc32:YABb/g==\n\r\n\r\n", true},
+		{"0\r\nx-amz-checksum-crc32:YABb/g==\n\r\n\r\n", true}, // empty payload: no leading \r\n
 		// Missing the full framing — must not match.
 		{"x-amz-checksum-sha256:abc=", false},  // no 0\r\n prefix, no \r\n\r\n suffix
 		{"\r\n0\r\nx-amz-checksum-sha256:abc=", false}, // no trailing \r\n\r\n
@@ -662,6 +669,75 @@ func TestCheckerSinglePutTrailerMarkerNeedsChunkSizeHead(t *testing.T) {
 				defer out.Close()
 				s := NewStats()
 				NewChecker(worker, out, s, cfg).Handle(VerifyTask{Key: "k", Size: size})
+				if got := s.Snapshot().CorruptedObjects; (got == 1) != tc.wantCorrupted {
+					t.Errorf("corrupted=%d, want corrupted=%v", got, tc.wantCorrupted)
+				}
+				wantCalls := 1
+				if pl.headTail && tc.chunkSizeHead {
+					wantCalls = 2
+				}
+				if count != wantCalls {
+					t.Errorf("RangeGetAt calls=%d want %d", count, wantCalls)
+				}
+			})
+		}
+	}
+}
+
+// trailerTailWithLF is the unsigned-trailer end-structure with a line feed
+// after the checksum value: the form the AWS user guide shows in its
+// examples and minio-go writes. trailerTail is the other form, the CRLF CRLF
+// directly after the value (aws-sdk-go-v2, botocore).
+var trailerTailWithLF = []byte("\r\n0\r\nx-amz-checksum-crc32:YABb/g==\n\r\n\r\n")
+
+// TestCheckerSinglePutTrailerEndedByALineFeed — an unsigned-trailer upload
+// whose checksum value ends with a line feed is corrupted on every plan,
+// like one whose value is followed by the CRLF CRLF directly; and its marker
+// is still no verdict without a chunk-size head.
+func TestCheckerSinglePutTrailerEndedByALineFeed(t *testing.T) {
+	plans := []struct {
+		name     string
+		size     int64
+		thr      int
+		headTail bool // a head probe, then a tail probe on demand
+	}{
+		{"one read", 900, 1024, false},
+		{"head+tail", 4096, 1024, true},
+		{"head+tail, fast path off", 4096, 0, true},
+	}
+	cases := []struct {
+		name          string
+		head          string
+		chunkSizeHead bool // the head is a chunk-size line, so a tail read has something to find
+		wantCorrupted bool
+	}{
+		{"chunk-size head", "2000\r\n", true, true},
+		{"plain head", "plain text\r\n", false, false},
+	}
+	for _, pl := range plans {
+		for _, tc := range cases {
+			t.Run(pl.name+"/"+tc.name, func(t *testing.T) {
+				body := bodyWithTail(pl.size, tc.head, trailerTailWithLF)
+				count := 0
+				worker := &rangeGetCountingS3{
+					FakeS3: &FakeS3{RangeGetHandler: func(offset, length int64) ([]byte, error) {
+						end := offset + length
+						if end > pl.size {
+							end = pl.size
+						}
+						if offset >= pl.size {
+							return nil, nil
+						}
+						return body[offset:end], nil
+					}},
+					count: &count,
+				}
+				dir := t.TempDir()
+				cfg := &Config{OutputDir: dir, IsCheck: true, WholeObjectProbeThreshold: pl.thr}
+				out, _ := NewOutput(cfg, "test-bkt", FileInputNone)
+				defer out.Close()
+				s := NewStats()
+				NewChecker(worker, out, s, cfg).Handle(VerifyTask{Key: "k", Size: pl.size})
 				if got := s.Snapshot().CorruptedObjects; (got == 1) != tc.wantCorrupted {
 					t.Errorf("corrupted=%d, want corrupted=%v", got, tc.wantCorrupted)
 				}
