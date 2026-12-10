@@ -23,9 +23,18 @@
 ## 用法
 
 ```bash
+# 当前平台
 go build -o aws_chunked_uploader .
 ./aws_chunked_uploader -c config.yaml -bkt <桶名>
+
+# Linux amd64（交叉编译，目标机不需要 Go）
+GOOS=linux GOARCH=amd64 go build -o aws_chunked_uploader_amd64 .
+
+# Linux arm64
+GOOS=linux GOARCH=arm64 go build -o aws_chunked_uploader_arm64 .
 ```
+
+交叉编译出的二进制可以直接复制到 Linux 服务器上运行（例如用 `scp`），目标机不需要安装 Go 或其他运行时依赖（静态编译）。运行时的参数和上面一样。
 
 桶要事先建好。目录里带了一份带注释的配置模板 `config.yaml`，把它复制一份、填上地址和密钥就能用。
 
