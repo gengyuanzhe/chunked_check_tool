@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/xml"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -33,11 +36,16 @@ type Config struct {
 	// as the character itself or as 0x and two hex digits. Left out, the
 	// content cycles through all byte values.
 	ContentBytes []string `yaml:"content_bytes"`
+	// Tagging names the tags of a POST upload, each by its name and
+	// value. Left out, a POST upload carries no tag.
+	Tagging map[string]string `yaml:"tagging"`
 
 	// ways is Ways as the combinations themselves.
 	ways []way
 	// bodyBytes is ContentBytes as the bytes themselves.
 	bodyBytes []byte
+	// taggingXML is Tagging as the XML of a POST upload's tagging field.
+	taggingXML string
 }
 
 const (
@@ -81,7 +89,36 @@ func LoadConfig(path string) (*Config, error) {
 		}
 		cfg.bodyBytes = append(cfg.bodyBytes, b)
 	}
+	cfg.taggingXML = taggingXML(cfg.Tagging)
 	return cfg, nil
+}
+
+// xmlTagging and xmlTag are a tag set as the tagging field of a POST
+// upload carries it.
+type xmlTagging struct {
+	XMLName xml.Name `xml:"Tagging"`
+	TagSet  []xmlTag `xml:"TagSet>Tag"`
+}
+
+type xmlTag struct {
+	Key   string `xml:"Key"`
+	Value string `xml:"Value"`
+}
+
+// taggingXML is tags as the tagging field of a POST upload carries them: a
+// Tag for each, in the order of their names, so that the same tags always
+// make the same request. It is empty when there is no tag.
+func taggingXML(tags map[string]string) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	set := xmlTagging{}
+	for _, name := range slices.Sorted(maps.Keys(tags)) {
+		set.TagSet = append(set.TagSet, xmlTag{Key: name, Value: tags[name]})
+	}
+	// Strings in a fixed structure: xml.Marshal cannot fail on them.
+	b, _ := xml.Marshal(set)
+	return string(b)
 }
 
 // parseContentByte reads one entry of content_bytes: a byte written as
@@ -119,6 +156,19 @@ func shownContentByte(entry string) string {
 		}
 	}
 	return entry
+}
+
+// shownTag is a tag as the config echo shows it, as name=value. A tag
+// holding a control character, such as a line break, is shown in quotes,
+// so that the line stays one line. A space stays as it is: it shows.
+func shownTag(name, value string) string {
+	s := name + "=" + value
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return strconv.Quote(s)
+		}
+	}
+	return s
 }
 
 func (cfg *Config) check() error {
@@ -180,6 +230,15 @@ func configLines(cfg *Config) []string {
 	if content == "" {
 		content = "all byte values"
 	}
+	names := slices.Sorted(maps.Keys(cfg.Tagging))
+	shownTags := make([]string, len(names))
+	for i, name := range names {
+		shownTags[i] = shownTag(name, cfg.Tagging[name])
+	}
+	tags := strings.Join(shownTags, ", ")
+	if tags == "" {
+		tags = "none"
+	}
 	return []string{
 		fmt.Sprintf("endpoints: %s", strings.Join(cfg.Endpoints, ", ")),
 		"scheme: " + cfg.Scheme,
@@ -189,6 +248,7 @@ func configLines(cfg *Config) []string {
 		fmt.Sprintf("count: %d", cfg.Count),
 		"ways: " + named,
 		"content_bytes: " + content,
+		"tagging: " + tags,
 	}
 }
 

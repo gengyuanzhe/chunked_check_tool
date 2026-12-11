@@ -265,6 +265,72 @@ func TestConfigLinesQuoteAnEntryThatWouldBreakTheLine(t *testing.T) {
 	}
 }
 
+// tagging names the tags of a POST upload. Each pair becomes one Tag in
+// the tagging field of the form, in the order of the tag names, so that
+// the same config always makes the same request.
+func TestLoadConfigTagging(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, "endpoints:\n  - 127.0.0.1:9100\nak: a\nsk: b\n"+
+		"tagging:\n  purpose: post test\n  owner: cct\n  version: 2\n"))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	want := "<Tagging><TagSet>" +
+		"<Tag><Key>owner</Key><Value>cct</Value></Tag>" +
+		"<Tag><Key>purpose</Key><Value>post test</Value></Tag>" +
+		"<Tag><Key>version</Key><Value>2</Value></Tag>" +
+		"</TagSet></Tagging>"
+	if cfg.taggingXML != want {
+		t.Errorf("the tags are %s, want %s", cfg.taggingXML, want)
+	}
+}
+
+// Left out, or written with nothing in it, a POST upload carries no tag.
+func TestLoadConfigWithoutTagging(t *testing.T) {
+	const good = "endpoints:\n  - 127.0.0.1:9100\nak: a\nsk: b\n"
+	for _, yaml := range []string{good, good + "tagging: {}\n", good + "tagging:\n"} {
+		cfg, err := LoadConfig(writeConfig(t, yaml))
+		if err != nil {
+			t.Fatalf("LoadConfig of %q: %v", yaml, err)
+		}
+		if cfg.taggingXML != "" {
+			t.Errorf("LoadConfig of %q gave the tags %s, want none", yaml, cfg.taggingXML)
+		}
+	}
+}
+
+// A tag's name or value can hold a character that means something in XML.
+// It is written escaped, so that it reads back as that character.
+func TestTaggingXMLEscapesItsCharacters(t *testing.T) {
+	got := taggingXML(map[string]string{"a&b": "1 < 2"})
+	want := "<Tagging><TagSet><Tag><Key>a&amp;b</Key><Value>1 &lt; 2</Value></Tag></TagSet></Tagging>"
+	if got != want {
+		t.Errorf("taggingXML = %s, want %s", got, want)
+	}
+}
+
+// The config echo names the tags. A tag holding a character that would not
+// show on a line of its own, such as a line break, is shown in quotes, as
+// the bytes of content_bytes are.
+func TestConfigLinesNameTheTags(t *testing.T) {
+	cfg := &Config{Endpoints: []string{"10.0.0.1:8080"}, Tagging: map[string]string{"purpose": "post test", "owner": "cct"}}
+	if got := strings.Join(configLines(cfg), "\n"); !strings.Contains(got, "tagging: owner=cct, purpose=post test") {
+		t.Errorf("the config echo does not name the tags:\n%s", got)
+	}
+	cfg.Tagging = map[string]string{"note": "two\nlines"}
+	for _, line := range configLines(cfg) {
+		if strings.ContainsAny(line, "\r\n") {
+			t.Errorf("a line of the config echo holds a line break: %q", line)
+		}
+	}
+	if got := strings.Join(configLines(cfg), "\n"); !strings.Contains(got, `tagging: "note=two\nlines"`) {
+		t.Errorf("the tag with a line break is not shown quoted:\n%s", got)
+	}
+	cfg.Tagging = nil
+	if got := strings.Join(configLines(cfg), "\n"); !strings.Contains(got, "tagging: none") {
+		t.Errorf("the config echo does not say there are no tags:\n%s", got)
+	}
+}
+
 // The config is echoed at the start of a run. The secret key stays out of
 // it, and the access key is shown only by its ends.
 func TestConfigLinesHideTheKeys(t *testing.T) {
