@@ -3,7 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"fmt"
+	"errors"
 	"io"
 	"maps"
 	"mime/multipart"
@@ -88,7 +88,7 @@ func minioPost(ctx context.Context, c *minio.Client, w *wire, bucket, key string
 // It returns the ETag of the storage's answer when it has one, and what
 // marks the request as it went out: POST when it was a POST of a form,
 // else its method and Content-Type. An answer that is not a success is an
-// error naming its status and its first bytes.
+// error naming its status and the start of its body, on one line.
 func postForm(ctx context.Context, w *wire, bucketURL string, fields map[string]string, key string, body []byte) (etag, wentOutAs string, err error) {
 	var form bytes.Buffer
 	writer := multipart.NewWriter(&form)
@@ -126,7 +126,18 @@ func postForm(ctx context.Context, w *wire, bucketURL string, fields map[string]
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		answer, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return "", wentOutAs, fmt.Errorf("%s: %s", resp.Status, bytes.TrimSpace(answer))
+		// The rest of the answer is read too. Left unread, it would be
+		// taken for a stray answer when the connection carries the next
+		// request.
+		_, _ = io.Copy(io.Discard, resp.Body)
+		// The answer goes on the report line on one line, with its white
+		// space collapsed: a line of the report starts with the time, and
+		// a second line would not.
+		status := resp.Status
+		if text := strings.Join(strings.Fields(string(answer)), " "); text != "" {
+			status += ": " + text
+		}
+		return "", wentOutAs, errors.New(status)
 	}
 	// The answer is read to its end, so that the connection can carry the
 	// next request.

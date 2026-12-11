@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -67,6 +68,48 @@ func policySaysTaggingEquals(policy []byte, tagging string) bool {
 		}
 	}
 	return false
+}
+
+// A failed upload is reported on one line, as every upload is: each line of
+// the report starts with the time. So the storage's answer, which can hold
+// line breaks, goes into the error on one line. An answer with no body
+// leaves the error at the status.
+func TestAFailedPostUploadsErrorIsOneLine(t *testing.T) {
+	const answer = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error>\n  <Code>MalformedPOSTRequest</Code>\n</Error>\n"
+	for _, c := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"an answer on several lines", http.StatusBadRequest, answer,
+			`400 Bad Request: <?xml version="1.0" encoding="UTF-8"?> <Error> <Code>MalformedPOSTRequest</Code> </Error>`},
+		{"an answer with no body", http.StatusServiceUnavailable, "", "503 Service Unavailable"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(c.status)
+				_, _ = io.WriteString(w, c.body)
+			}))
+			t.Cleanup(srv.Close)
+			up, err := newUploader("aws", "http", "minioadmin", "minioadmin123")
+			if err != nil {
+				t.Fatalf("newUploader: %v", err)
+			}
+			_, _, err = up.upload(context.Background(), srv.Listener.Addr().String(),
+				"testbucket", "some/key", []byte("x"), kindPost, "")
+			if err == nil {
+				t.Fatal("an upload the storage did not take returned no error")
+			}
+			if err.Error() != c.want {
+				t.Errorf("the error is %q, want %q", err, c.want)
+			}
+			if strings.ContainsAny(err.Error(), "\r\n") {
+				t.Errorf("the error is on several lines, so the report line would be too:\n%s", err)
+			}
+		})
+	}
 }
 
 // The two POST ways are named in the object's name like the other ways.
