@@ -18,7 +18,7 @@ POST 上传和现有的三种方式不是一回事。现有的三种是 PUT 请�
 - PUT 的四种组合不带 tag。
 - 工具不检查 tag 有没有存到对象上，也就是上传之后不去读对象的 tag。
 - 不在表单里加 `success_action_status`，不让存储在应答里返回 ETag。
-- 不检查 tag 的数量、长度和字符。
+- 工具自己不检查 tag 的数量、长度和字符。minio-go 会检查（见「约束」），`minio/post` 因此受它的检查约束。
 - 不改 `count`、`object_size`、`content_bytes` 的含义，它们对 POST 上传一样适用。
 
 ## 约束（调研结论，2026-12-11）
@@ -28,7 +28,7 @@ POST 上传和现有的三种方式不是一回事。现有的三种是 PUT 请�
 - POST Object（`developerguide/RESTObjectPOST.html`）：参数用表单字段传；`file` 必须是最后一个字段；tag 用名为 `tagging` 的字段传，值是 XML：`<Tagging><TagSet><Tag><Key>名字</Key><Value>值</Value></Tag></TagSet></Tagging>`。
 - POST Policy（`developerguide/sigv4-HTTPPOSTConstructPolicy.html`）：除了 `x-amz-signature`、`file`、`policy`，每个表单字段都要在策略里有一条和它匹配的条件，所以 `tagging` 也要写进策略。策略是一份 JSON，经过 base64 编码后放在 `policy` 字段里，再用私有密钥对它签名。
 - `developerguide/sigv4-post-example.html`：表单字段的名字不分大小写。
-- POST Object 页的 `success_action_status` 一项：不写这个字段时，上传成功后存储回 204 和一个空的应答，应答里没有 ETag。
+- POST Object 页的 `success_action_status` 一项：不写这个字段时，上传成功后回 204 和一个空的应答，应答里没有 ETag。（2026-12-11 实测：minio 对 POST 上传的应答里有 `ETag` 头，所以在 minio 上结果行带 `etag=`。工具对两种情况都处理。）
 
 **aws-sdk-go-v2 v1.114.10**（`service/s3/presign_post.go`）
 
@@ -39,6 +39,7 @@ POST 上传和现有的三种方式不是一回事。现有的三种是 PUT 请�
 
 - 用 `NewPostPolicy`、`SetBucket`、`SetKey`、`SetTagging` 组出策略，再调 `PresignedPostPolicy`，它返回桶的地址和表单字段。
 - `SetTagging` 做两件事：把 `tagging` 字段放进表单，把「`tagging` 的值等于这段 XML」的条件写进策略。
+- `SetTagging` 先检查 tag（`pkg/tags/tags.go`）：名字和值只能含字母、数字、空格和 `+ - = . _ : / @`，最多 10 个。不符合时返回错误，不发请求。aws-sdk-go-v2 不做这个检查。（实现时发现，2026-12-11。）
 - 发送留给调用方。它自己的功能测试 `testPresignedPostPolicy`（`functional_tests.go`）用 `mime/multipart` 拼表单，再用 `http.Client` 发出去。
 - 桶名要满 3 个字符，和现有的三种 minio 组合一样。
 

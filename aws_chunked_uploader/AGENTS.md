@@ -4,9 +4,9 @@
 
 ## 1. 项目意图
 
-往一个 S3 存储上传单次 PUT 的普通对象，把请求体的三种编码方式各上传一遍，用来给私有存储造测试数据：私有存储把 aws-chunked 上传的分帧格式、尾部校验和、分块签名当作对象内容原样存下（根 `AGENTS.md` 第 5 节），而 `chunked_check_tool` 要找出这样的对象。每个上传都用真实的客户端库发出。
+往一个 S3 存储上传普通的对象，每个对象一次传完，用来给私有存储造测试数据：私有存储把 aws-chunked 上传的分帧格式、尾部校验和、分块签名当作对象内容原样存下（根 `AGENTS.md` 第 5 节），而 `chunked_check_tool` 要找出这样的对象。每个上传的签名都由真实的客户端库完成。
 
-三种编码方式按请求头 `x-amz-content-sha256` 的值区分：
+PUT 请求的请求体有三种编码方式，按请求头 `x-amz-content-sha256` 的值区分：
 
 | 工具里的名字 | `x-amz-content-sha256` | 请求体的样子 |
 |---|---|---|
@@ -14,7 +14,9 @@
 | `signed` | `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` | 每块以 `<十六进制字节数>;chunk-signature=<签名>\r\n` 开头 |
 | `signed-trailer` | `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` | 和 `signed` 一样，最后再多一段校验和与 `x-amz-trailer-signature` |
 
-一共四种组合（`ways`）：aws/`unsigned-trailer`、minio/`unsigned-trailer`、minio/`signed`、minio/`signed-trailer`。配置里的 `ways` 可以只选其中几种（写法是 `sdk/kind`），不写时四种都传；`count` 和 `object_size` 对选中的每种组合一样。
+除这三种之外，还有一种 POST 上传，名字是 `post`。它不是请求体的编码方式，而是另一种请求：发到桶的地址，请求体是一个表单（`multipart/form-data`），对象内容是表单的最后一个字段 `file`，其余字段是对象名、签名相关的字段和策略（`policy`，一份列出上传必须满足的条件的 JSON）。带 tag 时表单里还有 `tagging` 字段。两个 SDK 都只给 POST 上传签名，请求由工具发送（见第 2 节的「POST 上传」）。
+
+一共六种组合（`ways`）：aws/`unsigned-trailer`、minio/`unsigned-trailer`、minio/`signed`、minio/`signed-trailer`、aws/`post`、minio/`post`。配置里的 `ways` 可以只选其中几种（写法是 `sdk/kind`），不写时六种都传；`count` 和 `object_size` 对选中的每种组合一样。POST 上传可以带 tag，由配置项 `tagging` 决定（见第 5 节）。
 
 **不在本工具范围**：建桶、多段上传、并发、重试、结果文件。
 
@@ -48,19 +50,47 @@
 
 所以要凑齐三种方式，minio-go 得同时走 http 和 https 两条路。
 
+### POST 上传（2026-12-11）
+
+同样查了三个来源。结论先来自读源码，然后由 `TestEveryWayGoesOutInTheShapeOfItsKind`、`TestAPostUploadCarriesItsTagsInTheFormAndInThePolicy` 对着记录服务器跑了一遍，再由 `TestUploadsAreAcceptedByARealStorage`、`TestTagsOfAPostUploadAreStored` 在本地 minio 上跑了一遍（minio 会校验策略和它的签名）。
+
+**AWS 文档**（这几页在 Developer Guide 下，旧的 `API/` 地址会跳到首页）
+
+- `https://docs.aws.amazon.com/AmazonS3/latest/developerguide/RESTObjectPOST.html`（POST Object）：参数用表单字段传，不放在请求头里；`file` 必须是最后一个字段。tag 用名为 `tagging` 的字段传，值是 XML：`<Tagging><TagSet><Tag><Key>名字</Key><Value>值</Value></Tag></TagSet></Tagging>`。不写 `success_action_status` 时，上传成功后回 204 和一个空的应答，应答里没有 ETag。
+- `https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-HTTPPOSTConstructPolicy.html`（POST Policy）：除了 `x-amz-signature`、`file`、`policy`，每个表单字段都要在策略里有一条和它匹配的条件，所以 `tagging` 也要写进策略。
+- `https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-post-example.html`：表单字段的名字不分大小写。
+- `https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html`（Tagging objects）：一个对象最多 10 个 tag，tag 的名字互不相同。
+
+**aws-sdk-go-v2 v1.48.0**（`service/s3` v1.114.10）
+
+- `presign_post.go` 的 `PresignClient.PresignPostObject` 返回桶的地址（`URL`）和表单字段（`Values`）。它的注释写明这些值是给表单用的，不是可以直接发出的请求。整个模块里没有发送 POST 上传的代码。
+- `PutObjectInput.Tagging` 在这里不起作用。`createPolicyDocument` 只往策略里写算法、桶、密钥标识、日期，以及调用方通过 `PresignPostOptions.Conditions` 传进来的条件。
+- 它写的字段名首字母大写（`X-Amz-Algorithm`、`X-Amz-Signature`），到期时间写成 RFC3339（例如 `2026-12-11T08:30:00Z`）。默认 15 分钟后到期。
+- 它不检查 tag：条件原样写进策略，由存储判断接不接受。
+
+**minio-go v7.4.1**
+
+- `post-policy.go` 的 `NewPostPolicy`、`SetBucket`、`SetKey`、`SetTagging` 组出策略，`api-presigned.go` 的 `PresignedPostPolicy` 对它签名，返回桶的地址和表单字段。发送留给调用方；它自己的功能测试 `testPresignedPostPolicy`（`functional_tests.go`）用 `mime/multipart` 拼表单，再用 `http.Client` 发出去。
+- `SetTagging` 做两件事：把 `tagging` 字段放进表单，把 `["eq","$tagging","<XML>"]` 这条条件写进策略。
+- `SetTagging` 会先用 `pkg/tags/tags.go` 的 `ParseObjectXML` 检查 tag：名字和值只能含字母、数字、空格和 `+ - = . _ : / @`（`validTagKeyValue`），最多 10 个（`maxObjectTagCount`）。不符合时返回错误，不发请求。
+- 它写的字段名全小写（`x-amz-algorithm`、`x-amz-signature`），到期时间带毫秒（`2006-01-02T15:04:05.000Z`）。桶的地址带结尾的 `/`（`/bucket/`），aws-sdk-go-v2 的不带。
+
+所以两个 SDK 各有一种 POST 组合，签名之后的发送由工具完成，两种组合共用 `post.go` 的 `postForm`。
+
 ## 3. 模块布局
 
 | 文件 | 职责 |
 |---|---|
 | `main.go` | 参数解析、读配置、打印配置、调用 `run`，有失败时退出码 1 |
-| `config.go` | `Config` 和 `LoadConfig`（YAML，补默认值，检查能不能做）、`configLines`（打印配置，不打印密钥） |
-| `upload.go` | `kind`（一种编码方式）、`ways`（四种组合）、`objectKey`、`run`（依次上传并汇报）、`wire`（把请求送到存储）、`awsUploader`、`minioUploader` |
+| `config.go` | `Config` 和 `LoadConfig`（YAML，补默认值，检查能不能做）、`configLines`（打印配置，不打印密钥）、`taggingXML`（tag 转成 XML） |
+| `upload.go` | `kind`（一种上传方式）、`ways`（六种组合）、`objectKey`、`run`（依次上传并汇报）、`wire`（把请求送到存储）、`awsUploader`、`minioUploader` |
+| `post.go` | `kindPost`、`awsUploader.post`（aws 签名）、`minioPost`（minio 签名）、`postForm`（拼表单并发送，两种组合共用） |
 
 ## 4. 关键不变量
 
-1. **SDK被告知的 scheme 和存储实际的 scheme 是两回事**。两个 SDK 都按端点的 scheme 选编码方式（见第 2 节），而存储可能只有 http 或只有 https。所以 `awsUploader` 把端点写成 `https://…`，`minioUploader` 按 `kind.signed` 设置 `Secure`；`wire.RoundTrip` 在发请求之前把 URL 的 scheme 换成配置里的 `scheme`，请求头和请求体原样不动。签名和 scheme 无关，所以换掉之后请求仍然有效。去掉这次替换，存储只开一种 scheme 时，四种组合里有两种发不出去。
-2. **每个上传都核对请求头**。`wire` 记下最近一个请求的 `X-Amz-Content-Sha256`，`run` 拿它和这种组合应有的值比。不一样时记为失败，即使存储把请求收下了。SDK 换了版本、选方式的规则变了，靠这一条发现。
-3. **aws-sdk-go-v2 只用于 `unsigned-trailer`**。`awsUploader.upload` 收到别的方式直接返回错误，不发请求。
+1. **SDK被告知的 scheme 和存储实际的 scheme 是两回事**。两个 SDK 都按端点的 scheme 选编码方式（见第 2 节），而存储可能只有 http 或只有 https。所以 `awsUploader` 把端点写成 `https://…`，`minioUploader` 按 `kind.signed` 设置 `Secure`；`wire.RoundTrip` 在发请求之前把 URL 的 scheme 换成配置里的 `scheme`，请求头和请求体原样不动。签名和 scheme 无关，所以换掉之后请求仍然有效。去掉这次替换，存储只开一种 scheme 时，四种组合里有两种发不出去。POST 上传也经过这次替换：SDK 给的地址是它被告知的 scheme，`postForm` 把请求交给 `wire.RoundTrip` 发送。
+2. **每个上传都核对发出去的请求**。`wire` 记下最近一个请求的 `X-Amz-Content-Sha256`、方法和 `Content-Type`。PUT 的组合拿 `X-Amz-Content-Sha256` 和应有的值比；POST 的组合要求方法是 POST、`Content-Type` 是 `multipart/form-data`。不一样时记为失败，即使存储把请求收下了。SDK 换了版本、选方式的规则变了，靠这一条发现。
+3. **aws-sdk-go-v2 在 PUT 里只用于 `unsigned-trailer`，另外给 POST 上传签名**。`awsUploader.upload` 收到别的 PUT 方式直接返回错误，不发请求。
 4. **minio-go 每种方式一个客户端**，客户端按「端点 + 方式」缓存。`Secure` 和 `TrailingHeaders` 在建客户端时定下，不能换：
    - `unsigned-trailer`：`Secure: true`、`TrailingHeaders: true`、`Checksum: ChecksumSHA256`。
    - `signed`：`Secure: false`，不设校验和。
@@ -70,6 +100,8 @@
 6. **上传是依次做的**。`wire.header` 只有一份，上传返回之后才读。要加并发的话，每个上传得有自己的一份记录。
 7. **请求体要能回到开头**。两种 SDK 拿到的都是 `bytes.Reader`。aws-sdk-go-v2 对不能回到开头的请求体，在 http 端点下直接报错。
 8. **SDK 留在对象名里**。对象名是 `{prefix}{SDK}_{类型}_{序号}`，例如 `aws-chunked/aws_unsigned-trailer_000000`，只由 `objectKey` 生成。`aws/unsigned-trailer` 和 `minio/unsigned-trailer` 是同一个类型，名字里去掉 SDK 两者就重名，后传的覆盖先传的（用户 2026-12-10 选定留着 SDK）。类型名保留连字符，序号 6 位、从 0 开始。
+9. **POST 上传由 SDK 签名、工具发送**。`aws/post` 和 `minio/post` 都只让 SDK 产出桶的地址和表单字段，表单由 `postForm` 拼好并发出去：字段按名字排序，`file` 是最后一个字段。请求只发一次，走 `wire` 的连接而不是 `http.Client`，所以不跟随重定向。
+10. **tag 同时写在表单和策略里**。配置里的 `tagging` 转成 XML（`taggingXML`，按名字排序），放进表单的 `tagging` 字段，同时策略里要有一条「`tagging` 等于这段 XML」的条件。minio-go 的 `SetTagging` 两件事一起做；aws-sdk-go-v2 只在调用方把条件传进 `PresignPostOptions.Conditions` 时写策略，表单字段由工具加上。工具自己不检查 tag；minio-go 检查，aws-sdk-go-v2 不检查（见第 2 节）。PUT 的组合不带 tag。
 
 ## 5. 命令行与配置
 
@@ -78,15 +110,17 @@
 -bkt <bucket>      # 桶名，必填；桶要事先建好
 ```
 
-配置字段和默认值见 `README.md`。目录里的 `config.yaml` 是带注释的配置模板，密钥是占位符；`TestTheShippedConfigTemplateLoads` 保证工具能原样读入它，并且它列出了全部四种组合。改配置字段时一起改模板。`LoadConfig` 对做不了的情况报错：没有 `endpoints`、`scheme` 不是 `http` 或 `https`、没有 `ak` 或 `sk`、`object_size` 小于 1、`count` 小于 1、`ways` 里有四种组合之外的名字、`content_bytes` 里有一项不是恰好一个字节。空对象不报错上传的话，两种 SDK 都不会带分帧编码，所以不算这三种里的任何一种。
+配置字段和默认值见 `README.md`。目录里的 `config.yaml` 是带注释的配置模板，密钥是占位符；`TestTheShippedConfigTemplateLoads` 保证工具能原样读入它，它列出了全部六种组合，并且写了一组 tag。改配置字段时一起改模板。`LoadConfig` 对做不了的情况报错：没有 `endpoints`、`scheme` 不是 `http` 或 `https`、没有 `ak` 或 `sk`、`object_size` 小于 1、`count` 小于 1、`ways` 里有六种组合之外的名字、`content_bytes` 里有一项不是恰好一个字节。空对象不报错上传的话，两种 SDK 都不会带分帧编码，所以不算 PUT 的三种里的任何一种。
 
-`Config.Ways` 是配置里写的名字，`Config.ways` 是它们对应的组合，`LoadConfig` 在检查通过之后填。`uploadWays` 返回要上传的组合：配置里写了就是那几种，按写的顺序；没写就是全部四种。`run` 只按它返回的组合上传和汇总。
+`Config.Ways` 是配置里写的名字，`Config.ways` 是它们对应的组合，`LoadConfig` 在检查通过之后填。`uploadWays` 返回要上传的组合：配置里写了就是那几种，按写的顺序；没写就是全部六种。`run` 只按它返回的组合上传和汇总。
+
+`Config.Tagging` 是配置里 `tagging` 写的 tag（名字到值），`Config.taggingXML` 是它转成的 XML，也就是表单 `tagging` 字段的值，同样在检查通过之后填。不写 `tagging` 时它是空的，POST 上传不带 tag。
 
 `Config.ContentBytes` 是配置里 `content_bytes` 写的每一项，`Config.bodyBytes` 是它们对应的字节，同样在检查通过之后填。`content()` 按这些字节循环填满 `object_size`；一项都没有时，内容是 0–255 全部字节值循环。所有对象的内容相同。
 
 ## 6. 输出
 
-只有标准输出，没有结果文件。每个上传一行（`ok` 或 `FAIL`），然后每种组合一行 `summary`，最后一行总数。退出码：0 没有失败，1 有上传失败，2 参数或配置有问题。每行带时间。
+只有标准输出，没有结果文件。每个上传一行（`ok` 或 `FAIL`），然后每种组合一行 `summary`，最后一行总数。退出码：0 没有失败，1 有上传失败，2 参数或配置有问题。每行带时间。存储的应答里有 ETag 时，`ok` 行带上 `etag=`；没有时不带。minio 对 POST 上传的应答里有 ETag；AWS 文档写的默认应答里没有。
 
 ## 7. 编译与测试
 
@@ -97,21 +131,28 @@ go test -race ./...
 
 Go 1.27 二进制路径：`/Users/gengyuanzhe/sdk/go1.27.1/bin/go`。
 
-- `TestEveryWayGoesOutInTheShapeOfItsKind`：四种组合 × 存储是 http 和 https，共八格。对着测试里的记录服务器，核对请求头、`x-amz-decoded-content-length`、请求体解出来的内容、开头的块、结尾的样式。
-- `TestUploadsAreAcceptedByARealStorage`：需要一个会校验签名和校验和的存储，由 `S3_ENDPOINT`、`S3_AK`、`S3_SK` 指定，不设时跳过。四种组合都上传成功，再把每个对象读回来，内容要和上传的一致。启动本地 minio 的做法见仓库其他工具的说明。
-- `TestAFailedUploadIsNotRetried`：存储回 503 时，每种 SDK 只发一次请求。
+- `TestEveryWayGoesOutInTheShapeOfItsKind`：六种组合 × 存储是 http 和 https，共十二格。对着测试里的记录服务器，核对请求头、`x-amz-decoded-content-length`、请求体解出来的内容、开头的块、结尾的样式。对 POST 的两种核对：请求是发到桶地址的 POST、请求体是表单、`file` 是最后一个字段并且内容是对象内容、没有 `tagging` 字段。
+- `TestUploadsAreAcceptedByARealStorage`：需要一个会校验签名、策略和校验和的存储，由 `S3_ENDPOINT`、`S3_AK`、`S3_SK` 指定，不设时跳过。六种组合都上传成功，再把每个对象读回来，内容要和上传的一致。启动本地 minio 的做法见仓库其他工具的说明。
+- `TestTagsOfAPostUploadAreStored`：同样需要这样一个存储。用两种 POST 组合各上传一个带 tag 的对象，再读回 tag，和配置的 tag 一致。
+- `TestAPostUploadCarriesItsTagsInTheFormAndInThePolicy`：带 tag 的 POST 上传，表单里有 `tagging` 字段，策略里有一条「`tagging` 等于这段 XML」的条件（两个 SDK 写法不同，按 JSON 读回来核对）。
+- `TestMinioPostRefusesATagItsSdkRejectsWithoutSending`：tag 不符合 AWS 的规则时，`minio/post` 报错、不发请求。
+- `TestRunGivesTheConfiguredTagsToTheUploads`、`TestRunLeavesTheEtagOutWhenTheStorageGivesNone`：`run` 把配置的 tag 交给每次上传；应答里没有 ETag 的上传，结果行不带 `etag=`。
+- `TestLoadConfigTagging`、`TestLoadConfigWithoutTagging`、`TestTaggingXMLEscapesItsCharacters`、`TestConfigLinesNameTheTags`：`tagging` 的读入（按名字排序、XML 转义、空的情况）和配置回显。
+- `TestPostWaysAreNamedAfterTheirSdk`：两种 POST 组合的对象名逐字比对。
+- `TestAFailedUploadIsNotRetried`：存储回 503 时，每种 SDK 的 PUT（`unsigned-trailer`）和 POST 都只发一次请求。
 - `TestRunUploadsOnlyTheNamedWaysInTheOrderNamed`：配置了 `ways` 时只上传写到的组合，顺序和配置一致。`TestLoadConfigWays`、`TestLoadConfigRejectsAWayItCannotUpload` 管配置的读取和检查。
 - `TestLoadConfigContentBytes`、`TestLoadConfigWithoutContentBytes`、`TestLoadConfigRejectsAContentByteThatIsNotOneByte`、`TestLoadConfigNamesTheBytesOfAnEntryWithSeveralBytes`：`content_bytes` 的读入和检查，每项恰好一个字节。一项有多个字节时，报错里列出这些字节该怎么写。
 - `TestContentRepeatsTheBytes`、`TestRunUploadsTheConfiguredBytes`：内容按配置的字节循环填满 `object_size`，没配置时是全部字节值。
 - `TestConfigLinesNameTheContentBytes`、`TestConfigLinesQuoteAnEntryThatWouldBreakTheLine`：配置回显写出 `content_bytes`。含换行、空格这类字符的项加引号显示，回显的每一行都不被截断。
-- `TestObjectKeyNamesTheSdkTheWayAndTheObject`、`TestObjectNamesOfTheWaysAreAllDifferent`：对象名逐字比对；同一个序号上四种组合的名字互不相同。
+- `TestObjectKeyNamesTheSdkTheWayAndTheObject`、`TestObjectNamesOfTheWaysAreAllDifferent`：对象名逐字比对；同一个序号上六种组合的名字互不相同。
 
 ## 8. 没有验证的
 
 - 没有在私有存储上跑过。私有存储对带尾部校验和的单次 PUT 报什么、存下什么，要实跑确认。
-- 带签名的两种方式在存储是 https 时的请求，只对着不校验签名的记录服务器跑过。会校验签名的本地 minio 只开了 http，在上面跑过的是存储为 http 时的四种组合，其中 `unsigned-trailer` 的两种是 SDK 被告知为 https、请求换成 http 发出的。
+- POST 上传（带 tag 和不带 tag）只在本地 minio 上跑过。私有存储怎么处理 POST 上传、带 tag 时有没有差别，都没有测过。
+- 带签名的两种方式在存储是 https 时的请求，只对着不校验签名的记录服务器跑过。会校验签名的本地 minio 只开了 http，在上面跑过的是存储为 http 时的六种组合，其中 `unsigned-trailer` 的两种是 SDK 被告知为 https、请求换成 http 发出的。
 - aws-sdk-go-v2 报错时写「https response error」，因为工具告诉它端点是 https，即使存储是用 http 访问的。这是 SDK 的措辞，不是连错了。
-- minio-go 只接受 3 到 63 个字符的桶名，更短的桶名下 minio-go 的三种组合会失败。
+- minio-go 只接受 3 到 63 个字符的桶名，更短的桶名下 minio-go 的四种组合会失败。
 
 ## 9. 工作流约定
 

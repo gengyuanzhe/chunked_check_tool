@@ -1,7 +1,8 @@
-// aws_chunked_uploader uploads single-part objects to an S3 storage in the
-// ways of encoding a body that aws-chunked defines, with the AWS SDK for
-// Go and with minio-go, so that there are objects of each kind on the
-// storage.
+// aws_chunked_uploader uploads single-part objects to an S3 storage with
+// the AWS SDK for Go and with minio-go, so that there are objects of each
+// kind on the storage: PUTs whose body is encoded as aws-chunked defines,
+// in three ways, and POSTs that carry the object in a form, with or
+// without tags.
 package main
 
 import (

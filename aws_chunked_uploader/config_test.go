@@ -104,6 +104,9 @@ func TestTheShippedConfigTemplateLoads(t *testing.T) {
 	if len(cfg.bodyBytes) == 0 {
 		t.Error("the template names no content bytes")
 	}
+	if want := taggingXML(map[string]string{"owner": "cct", "purpose": "post-test"}); cfg.taggingXML != want {
+		t.Errorf("the template gives a POST upload the tags %s, want %s", cfg.taggingXML, want)
+	}
 }
 
 // content_bytes names the bytes an object's content is made of, each as
