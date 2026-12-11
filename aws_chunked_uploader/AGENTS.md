@@ -132,15 +132,17 @@ go test -race ./...
 
 Go 1.27 二进制路径：`/Users/gengyuanzhe/sdk/go1.27.1/bin/go`。
 
-- `TestEveryWayGoesOutInTheShapeOfItsKind`：六种组合 × 存储是 http 和 https，共十二格。对着测试里的记录服务器，核对请求头、`x-amz-decoded-content-length`、请求体解出来的内容、开头的块、结尾的样式。对 POST 的两种核对：请求是发到桶地址的 POST、请求体是表单、`file` 是最后一个字段并且内容是对象内容、没有 `tagging` 字段。
+- `TestEveryWayGoesOutInTheShapeOfItsKind`：六种组合 × 存储是 http 和 https，共十二格。对着测试里的记录服务器，核对请求头、`x-amz-decoded-content-length`、请求体解出来的内容、开头的块、结尾的样式。对 POST 的两种核对：请求是发到桶地址的 POST、请求体是表单、`file` 之前的字段按名字排序、`file` 是最后一个字段并且内容是对象内容、没有 `tagging` 字段。
 - `TestUploadsAreAcceptedByARealStorage`：需要一个会校验签名、策略和校验和的存储，由 `S3_ENDPOINT`、`S3_AK`、`S3_SK` 指定，不设时跳过。六种组合都上传成功，再把每个对象读回来，内容要和上传的一致。启动本地 minio 的做法见仓库其他工具的说明。
 - `TestTagsOfAPostUploadAreStored`：同样需要这样一个存储。用两种 POST 组合各上传一个带 tag 的对象，再读回 tag，和配置的 tag 一致。
 - `TestAPostUploadCarriesItsTagsInTheFormAndInThePolicy`：带 tag 的 POST 上传，表单里有 `tagging` 字段，策略里有一条「`tagging` 等于这段 XML」的条件（两个 SDK 写法不同，按 JSON 读回来核对）。
 - `TestMinioPostRefusesATagItsSdkRejectsWithoutSending`：tag 不符合 AWS 的规则时，`minio/post` 报错、不发请求；报错里写明是 `tagging` 配置的 tag 不符合规则，列出规则，并保留 minio-go 自己的那句话。
+- `TestAwsPostSendsATagMinioGoRefuses`：同一个 tag 走 `aws/post` 时照常发出，存储收到一个请求。aws-sdk-go-v2 不检查 tag。
+- `TestAPostUploadDoesNotFollowARedirect`：存储回 301 或 307 时不上传到它指向的地址，只发了一个请求，结果记为失败。
 - `TestRunGivesTheConfiguredTagsToTheUploads`、`TestRunLeavesTheEtagOutWhenTheStorageGivesNone`：`run` 把配置的 tag 交给每次上传；应答里没有 ETag 的上传，结果行不带 `etag=`。
 - `TestLoadConfigTagging`、`TestLoadConfigWithoutTagging`、`TestTaggingXMLEscapesItsCharacters`、`TestConfigLinesNameTheTags`：`tagging` 的读入（按名字排序、XML 转义、空的情况）和配置回显。
 - `TestPostWaysAreNamedAfterTheirSdk`：两种 POST 组合的对象名逐字比对。
-- `TestAFailedUploadIsNotRetried`：存储回 503 时，每种 SDK 的 PUT（`unsigned-trailer`）和 POST 都只发一次请求。
+- `TestAFailedUploadIsNotRetried`：存储回 503 时，每种 SDK 的 PUT（`unsigned-trailer`）和 POST 都只发一次请求，并且到达存储的那个请求就是上传本身（PUT 或 POST），POST 之前没有别的请求。
 - `TestAFailedPostUploadsErrorIsOneLine`：POST 上传失败时，错误里带上存储的应答，并且只占一行（应答里的换行压成空格）；应答没有正文时错误只有状态。
 - `TestRunUploadsOnlyTheNamedWaysInTheOrderNamed`：配置了 `ways` 时只上传写到的组合，顺序和配置一致。`TestLoadConfigWays`、`TestLoadConfigRejectsAWayItCannotUpload` 管配置的读取和检查。
 - `TestLoadConfigContentBytes`、`TestLoadConfigWithoutContentBytes`、`TestLoadConfigRejectsAContentByteThatIsNotOneByte`、`TestLoadConfigNamesTheBytesOfAnEntryWithSeveralBytes`：`content_bytes` 的读入和检查，每项恰好一个字节。一项有多个字节时，报错里列出这些字节该怎么写。

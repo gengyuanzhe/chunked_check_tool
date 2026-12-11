@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -29,7 +30,7 @@ func TestAPostUploadCarriesItsTagsInTheFormAndInThePolicy(t *testing.T) {
 				"testbucket", "some/key", []byte("x"), kindPost, tagging); err != nil {
 				t.Fatalf("upload: %v", err)
 			}
-			fields, _ := formParts(t, *rec)
+			fields, _, _ := formParts(t, *rec)
 			if fields["tagging"] != tagging {
 				t.Errorf("the tagging field is %q, want %q", fields["tagging"], tagging)
 			}
@@ -68,6 +69,75 @@ func policySaysTaggingEquals(policy []byte, tagging string) bool {
 		}
 	}
 	return false
+}
+
+// The AWS SDK for Go makes no check of the tags of a POST upload. A tag
+// minio-go refuses goes out all the same, and the storage decides.
+func TestAwsPostSendsATagMinioGoRefuses(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	up, err := newUploader("aws", "http", "minioadmin", "minioadmin123")
+	if err != nil {
+		t.Fatalf("newUploader: %v", err)
+	}
+	_, wentOutAs, err := up.upload(context.Background(), srv.Listener.Addr().String(),
+		"testbucket", "some/key", []byte("x"), kindPost, taggingXML(map[string]string{"owner": "R&D"}))
+	if err != nil {
+		t.Fatalf("an upload with a tag minio-go refuses: %v", err)
+	}
+	if wentOutAs != "POST" {
+		t.Errorf("the upload went out as %s, want POST", wentOutAs)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("%d requests reached the storage, want the one POST", got)
+	}
+}
+
+// A redirect is not followed. The upload is reported as failed, and the
+// form is not sent to the address the storage names.
+func TestAPostUploadDoesNotFollowARedirect(t *testing.T) {
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusTemporaryRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var elsewhere atomic.Int64 // requests that reached the address of the redirect
+			other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				elsewhere.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(other.Close)
+			var here atomic.Int64 // requests that reached the storage
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				here.Add(1)
+				http.Redirect(w, r, other.URL+"/bucket", status)
+			}))
+			t.Cleanup(srv.Close)
+
+			up, err := newUploader("aws", "http", "minioadmin", "minioadmin123")
+			if err != nil {
+				t.Fatalf("newUploader: %v", err)
+			}
+			_, _, err = up.upload(context.Background(), srv.Listener.Addr().String(),
+				"testbucket", "some/key", []byte("x"), kindPost, "")
+			if err == nil {
+				t.Fatal("an upload the storage answered with a redirect returned no error")
+			}
+			if !strings.Contains(err.Error(), strconv.Itoa(status)) {
+				t.Errorf("the error %q does not name the status %d of the answer", err, status)
+			}
+			if got := here.Load(); got != 1 {
+				t.Errorf("%d requests reached the storage, want one", got)
+			}
+			if got := elsewhere.Load(); got != 0 {
+				t.Errorf("the redirect was followed: %d requests reached the address it names", got)
+			}
+		})
+	}
 }
 
 // A failed upload is reported on one line, as every upload is: each line of

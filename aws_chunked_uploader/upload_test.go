@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -104,9 +105,10 @@ func decodeUpload(t *testing.T, body []byte) (content []byte, firstLine string, 
 }
 
 // formParts takes apart the body of a POST upload: the form's fields by
-// name, and the content of its file field. It fails the test unless the
-// form's last field is file.
-func formParts(t *testing.T, r recordedRequest) (fields map[string]string, file []byte) {
+// name, the content of its file field, and the names of the fields in the
+// order they were sent. It fails the test unless the form's last field is
+// file.
+func formParts(t *testing.T, r recordedRequest) (fields map[string]string, file []byte, order []string) {
 	t.Helper()
 	mediaType, params, err := mime.ParseMediaType(r.contentType)
 	if err != nil || mediaType != "multipart/form-data" {
@@ -128,6 +130,7 @@ func formParts(t *testing.T, r recordedRequest) (fields map[string]string, file 
 			t.Fatalf("read the form's field %q: %v", part.FormName(), err)
 		}
 		last = part.FormName()
+		order = append(order, last)
 		if last == "file" {
 			file = value
 		} else {
@@ -137,7 +140,7 @@ func formParts(t *testing.T, r recordedRequest) (fields map[string]string, file 
 	if last != "file" {
 		t.Fatalf("the form's last field is %q, want file", last)
 	}
-	return fields, file
+	return fields, file, order
 }
 
 // fieldNamed is the value of the form's field of that name. The name of a
@@ -204,7 +207,12 @@ func TestEveryWayGoesOutInTheShapeOfItsKind(t *testing.T) {
 					if r.contentSHA256 != "" {
 						t.Errorf("a POST upload carries x-amz-content-sha256 %q", r.contentSHA256)
 					}
-					fields, file := formParts(t, r)
+					fields, file, order := formParts(t, r)
+					// The same config makes the same request: the fields
+					// before file are in the order of their names.
+					if !slices.IsSorted(order[:len(order)-1]) {
+						t.Errorf("the fields before file are not in the order of their names: %v", order)
+					}
 					if fields["key"] != "some/key" || fields["policy"] == "" {
 						t.Errorf("the form names the key %q and the policy %q", fields["key"], fields["policy"])
 					}
@@ -401,12 +409,16 @@ func TestRunUploadsOnlyTheNamedWaysInTheOrderNamed(t *testing.T) {
 
 // An upload the storage does not take is reported at once and is not
 // tried again, so that a node that is down does not hold the run up. This
-// holds for a PUT of a chunked body and for a POST of a form.
+// holds for a PUT of a chunked body and for a POST of a form. The one
+// request that reaches the storage is the upload itself: for a POST, no
+// other request comes before it.
 func TestAFailedUploadIsNotRetried(t *testing.T) {
 	var attempts atomic.Int64
+	var method atomic.Value // the method of the last request
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		attempts.Add(1)
+		method.Store(r.Method)
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(srv.Close)
@@ -414,6 +426,7 @@ func TestAFailedUploadIsNotRetried(t *testing.T) {
 		for _, k := range []kind{kindUnsignedTrailer, kindPost} {
 			t.Run(sdk+"/"+k.name, func(t *testing.T) {
 				attempts.Store(0)
+				method.Store("")
 				up, err := newUploader(sdk, "http", "ak", "sk")
 				if err != nil {
 					t.Fatal(err)
@@ -427,6 +440,13 @@ func TestAFailedUploadIsNotRetried(t *testing.T) {
 				}
 				if got := attempts.Load(); got != 1 {
 					t.Errorf("the upload was tried %d times, want once", got)
+				}
+				want := http.MethodPut
+				if k.post {
+					want = http.MethodPost
+				}
+				if got := method.Load(); got != want {
+					t.Errorf("the request that reached the storage was a %v, want a %s", got, want)
 				}
 			})
 		}
