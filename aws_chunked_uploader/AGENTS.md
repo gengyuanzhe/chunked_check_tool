@@ -14,7 +14,7 @@ PUT 请求的请求体有三种编码方式，按请求头 `x-amz-content-sha256
 | `signed` | `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` | 每块以 `<十六进制字节数>;chunk-signature=<签名>\r\n` 开头 |
 | `signed-trailer` | `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` | 和 `signed` 一样，最后再多一段校验和与 `x-amz-trailer-signature` |
 
-除这三种之外，还有一种 POST 上传，名字是 `post`。它不是请求体的编码方式，而是另一种请求：发到桶的地址，请求体是一个表单（`multipart/form-data`），对象内容是表单的最后一个字段 `file`，其余字段是对象名、签名相关的字段和策略（`policy`，一份列出上传必须满足的条件的 JSON）。带 tag 时表单里还有 `tagging` 字段。两个 SDK 都只给 POST 上传签名，请求由工具发送（见第 2 节的「POST 上传」）。
+除这三种之外，还有一种 POST 上传，名字是 `post`。它不是请求体的编码方式，而是另一种请求：发到桶的地址，请求体是一个表单（`multipart/form-data`），对象内容是表单的最后一个字段 `file`，其余字段是对象名、签名相关的字段和策略（`policy`，一份列出上传必须满足的条件的 JSON），minio-go 的表单里还有桶名 `bucket`。带 tag 时表单里还有 `tagging` 字段。两个 SDK 都只给 POST 上传签名，请求由工具发送（见第 2 节的「POST 上传」）。
 
 一共六种组合（`ways`）：aws/`unsigned-trailer`、minio/`unsigned-trailer`、minio/`signed`、minio/`signed-trailer`、aws/`post`、minio/`post`。配置里的 `ways` 可以只选其中几种（写法是 `sdk/kind`），不写时六种都传；`count` 和 `object_size` 对选中的每种组合一样。POST 上传可以带 tag，由配置项 `tagging` 决定（见第 5 节）。
 
@@ -72,8 +72,8 @@ PUT 请求的请求体有三种编码方式，按请求头 `x-amz-content-sha256
 
 - `post-policy.go` 的 `NewPostPolicy`、`SetBucket`、`SetKey`、`SetTagging` 组出策略，`api-presigned.go` 的 `PresignedPostPolicy` 对它签名，返回桶的地址和表单字段。发送留给调用方；它自己的功能测试 `testPresignedPostPolicy`（`functional_tests.go`）用 `mime/multipart` 拼表单，再用 `http.Client` 发出去。
 - `SetTagging` 做两件事：把 `tagging` 字段放进表单，把 `["eq","$tagging","<XML>"]` 这条条件写进策略。
-- `SetTagging` 会先用 `pkg/tags/tags.go` 的 `ParseObjectXML` 检查 tag：名字和值只能含字母、数字、空格和 `+ - = . _ : / @`（`validTagKeyValue`），最多 10 个（`maxObjectTagCount`）。不符合时返回错误，不发请求。
-- 它写的字段名全小写（`x-amz-algorithm`、`x-amz-signature`），到期时间带毫秒（`2006-01-02T15:04:05.000Z`）。桶的地址带结尾的 `/`（`/bucket/`），aws-sdk-go-v2 的不带。
+- `SetTagging` 会先用 `pkg/tags/tags.go` 的 `ParseObjectXML` 检查 tag：名字和值只能含字母、数字、空格和 `+ - = . _ : / @`（`validTagKeyValue`），名字最多 128 个字符、值最多 256 个（`maxKeyLength`、`maxValueLength`），最多 10 个（`maxObjectTagCount`）。不符合时返回错误，不发请求。
+- 它写的字段名全小写（`x-amz-algorithm`、`x-amz-signature`），表单里多一个 `bucket` 字段，到期时间带毫秒（`2006-01-02T15:04:05.000Z`）。桶的地址带结尾的 `/`（`/bucket/`），aws-sdk-go-v2 的不带。
 
 所以两个 SDK 各有一种 POST 组合，签名之后的发送由工具完成，两种组合共用 `post.go` 的 `postForm`。
 
@@ -95,9 +95,10 @@ PUT 请求的请求体有三种编码方式，按请求头 `x-amz-content-sha256
    - `unsigned-trailer`：`Secure: true`、`TrailingHeaders: true`、`Checksum: ChecksumSHA256`。
    - `signed`：`Secure: false`，不设校验和。
    - `signed-trailer`：`Secure: false`、`TrailingHeaders: true`、`Checksum: ChecksumSHA256`。
-   每次上传都带 `DisableMultipart: true`，保证是单次 PUT。
+   - `post`：`Secure: true`、`TrailingHeaders: false`，不设校验和。这个客户端只用来签名，不发请求。
+   PUT 的每次上传都带 `DisableMultipart: true`，保证是单次 PUT。
 5. **上传不重试**。aws-sdk-go-v2 设了 `Retryer: aws.NopRetryer{}`，minio-go 设了 `MaxRetries: 1`。存储不应答或者拒绝请求时当场报出来。
-6. **上传是依次做的**。`wire.header` 只有一份，上传返回之后才读。要加并发的话，每个上传得有自己的一份记录。
+6. **上传是依次做的**。`wire` 对最近一个请求的记录（`header`、`method`、`contentType`）只有一份，上传返回之后才读。要加并发的话，每个上传得有自己的一份记录。
 7. **请求体要能回到开头**。两种 SDK 拿到的都是 `bytes.Reader`。aws-sdk-go-v2 对不能回到开头的请求体，在 http 端点下直接报错。
 8. **SDK 留在对象名里**。对象名是 `{prefix}{SDK}_{类型}_{序号}`，例如 `aws-chunked/aws_unsigned-trailer_000000`，只由 `objectKey` 生成。`aws/unsigned-trailer` 和 `minio/unsigned-trailer` 是同一个类型，名字里去掉 SDK 两者就重名，后传的覆盖先传的（用户 2026-12-10 选定留着 SDK）。类型名保留连字符，序号 6 位、从 0 开始。
 9. **POST 上传由 SDK 签名、工具发送**。`aws/post` 和 `minio/post` 都只让 SDK 产出桶的地址和表单字段，表单由 `postForm` 拼好并发出去：字段按名字排序，`file` 是最后一个字段。请求只发一次，走 `wire` 的连接而不是 `http.Client`，所以不跟随重定向。
@@ -140,6 +141,7 @@ Go 1.27 二进制路径：`/Users/gengyuanzhe/sdk/go1.27.1/bin/go`。
 - `TestLoadConfigTagging`、`TestLoadConfigWithoutTagging`、`TestTaggingXMLEscapesItsCharacters`、`TestConfigLinesNameTheTags`：`tagging` 的读入（按名字排序、XML 转义、空的情况）和配置回显。
 - `TestPostWaysAreNamedAfterTheirSdk`：两种 POST 组合的对象名逐字比对。
 - `TestAFailedUploadIsNotRetried`：存储回 503 时，每种 SDK 的 PUT（`unsigned-trailer`）和 POST 都只发一次请求。
+- `TestAFailedPostUploadsErrorIsOneLine`：POST 上传失败时，错误里带上存储的应答，并且只占一行（应答里的换行压成空格）；应答没有正文时错误只有状态。
 - `TestRunUploadsOnlyTheNamedWaysInTheOrderNamed`：配置了 `ways` 时只上传写到的组合，顺序和配置一致。`TestLoadConfigWays`、`TestLoadConfigRejectsAWayItCannotUpload` 管配置的读取和检查。
 - `TestLoadConfigContentBytes`、`TestLoadConfigWithoutContentBytes`、`TestLoadConfigRejectsAContentByteThatIsNotOneByte`、`TestLoadConfigNamesTheBytesOfAnEntryWithSeveralBytes`：`content_bytes` 的读入和检查，每项恰好一个字节。一项有多个字节时，报错里列出这些字节该怎么写。
 - `TestContentRepeatsTheBytes`、`TestRunUploadsTheConfiguredBytes`：内容按配置的字节循环填满 `object_size`，没配置时是全部字节值。
