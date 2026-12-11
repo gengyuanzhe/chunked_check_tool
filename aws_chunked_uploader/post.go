@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"mime/multipart"
@@ -70,7 +71,13 @@ func minioPost(ctx context.Context, c *minio.Client, w *wire, bucket, key string
 	}
 	if tagging != "" {
 		if err := policy.SetTagging(tagging); err != nil {
-			return "", "", err
+			// The XML is the tool's own and well-formed, so what minio-go
+			// refuses is a tag that breaks the rules of AWS tags. Its
+			// message blames the XML, so the rules are named here first.
+			return "", "", fmt.Errorf("minio-go does not take the tags of the tagging config. By the rules of AWS tags, "+
+				"which minio-go applies: a tag's name is not empty; a name and a value hold letters, digits, spaces "+
+				"and \"+ - = . _ : / @\" only; a name is at most 128 characters and a value at most 256; "+
+				"there are at most 10 tags. minio-go's own message: %w", err)
 		}
 	}
 	bucketURL, fields, err := c.PresignedPostPolicy(ctx, policy)

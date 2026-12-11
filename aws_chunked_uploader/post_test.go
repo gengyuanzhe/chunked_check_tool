@@ -141,9 +141,10 @@ func TestRunLeavesTheEtagOutWhenTheStorageGivesNone(t *testing.T) {
 }
 
 // minio-go checks the tags of a POST upload itself, by the rules of AWS
-// tags: their characters and their number. A tag it refuses is reported
-// without a request being made. The AWS SDK for Go makes no such check,
-// so there the storage decides.
+// tags: their characters, their lengths and their number. A tag it refuses
+// is reported without a request being made, and the error says which
+// config field the tags came from and what the rules are: minio-go's own
+// message blames the XML, which is the tool's and well-formed.
 func TestMinioPostRefusesATagItsSdkRejectsWithoutSending(t *testing.T) {
 	var requests atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -166,7 +167,18 @@ func TestMinioPostRefusesATagItsSdkRejectsWithoutSending(t *testing.T) {
 			_, _, err := up.upload(context.Background(), srv.Listener.Addr().String(),
 				"testbucket", "some/key", []byte("x"), kindPost, tagging)
 			if err == nil {
-				t.Error("an upload with tags minio-go refuses returned no error")
+				t.Fatal("an upload with tags minio-go refuses returned no error")
+			}
+			for _, want := range []string{
+				"tagging",               // the config field the tags came from
+				"minio-go",              // who refuses them
+				"+ - = . _ : / @",       // the characters a tag may hold beyond letters, digits and spaces
+				"128", "256", "10 tags", // the limits
+				"The XML you provided was not well-formed", // minio-go's own message, kept
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the error does not say %q:\n%s", want, err)
+				}
 			}
 			if got := requests.Load(); got != 0 {
 				t.Errorf("%d requests reached the storage, want none", got)

@@ -72,7 +72,7 @@ PUT 请求的请求体有三种编码方式，按请求头 `x-amz-content-sha256
 
 - `post-policy.go` 的 `NewPostPolicy`、`SetBucket`、`SetKey`、`SetTagging` 组出策略，`api-presigned.go` 的 `PresignedPostPolicy` 对它签名，返回桶的地址和表单字段。发送留给调用方；它自己的功能测试 `testPresignedPostPolicy`（`functional_tests.go`）用 `mime/multipart` 拼表单，再用 `http.Client` 发出去。
 - `SetTagging` 做两件事：把 `tagging` 字段放进表单，把 `["eq","$tagging","<XML>"]` 这条条件写进策略。
-- `SetTagging` 会先用 `pkg/tags/tags.go` 的 `ParseObjectXML` 检查 tag：名字和值只能含字母、数字、空格和 `+ - = . _ : / @`（`validTagKeyValue`），名字最多 128 个字符、值最多 256 个（`maxKeyLength`、`maxValueLength`），最多 10 个（`maxObjectTagCount`）。不符合时返回错误，不发请求。
+- `SetTagging` 会先用 `pkg/tags/tags.go` 的 `ParseObjectXML` 检查 tag：名字和值只能含字母、数字、空格和 `+ - = . _ : / @`（`validTagKeyValue`），名字最多 128 个字符、值最多 256 个（`maxKeyLength`、`maxValueLength`），最多 10 个（`maxObjectTagCount`）。不符合时返回错误，不发请求。它的错误只说 XML 不合法，所以 `minioPost` 在这条错误前面写明出错的是 `tagging` 配置的 tag，并列出这些规则。
 - 它写的字段名全小写（`x-amz-algorithm`、`x-amz-signature`），表单里多一个 `bucket` 字段，到期时间带毫秒（`2006-01-02T15:04:05.000Z`）。桶的地址带结尾的 `/`（`/bucket/`），aws-sdk-go-v2 的不带。
 
 所以两个 SDK 各有一种 POST 组合，签名之后的发送由工具完成，两种组合共用 `post.go` 的 `postForm`。
@@ -136,7 +136,7 @@ Go 1.27 二进制路径：`/Users/gengyuanzhe/sdk/go1.27.1/bin/go`。
 - `TestUploadsAreAcceptedByARealStorage`：需要一个会校验签名、策略和校验和的存储，由 `S3_ENDPOINT`、`S3_AK`、`S3_SK` 指定，不设时跳过。六种组合都上传成功，再把每个对象读回来，内容要和上传的一致。启动本地 minio 的做法见仓库其他工具的说明。
 - `TestTagsOfAPostUploadAreStored`：同样需要这样一个存储。用两种 POST 组合各上传一个带 tag 的对象，再读回 tag，和配置的 tag 一致。
 - `TestAPostUploadCarriesItsTagsInTheFormAndInThePolicy`：带 tag 的 POST 上传，表单里有 `tagging` 字段，策略里有一条「`tagging` 等于这段 XML」的条件（两个 SDK 写法不同，按 JSON 读回来核对）。
-- `TestMinioPostRefusesATagItsSdkRejectsWithoutSending`：tag 不符合 AWS 的规则时，`minio/post` 报错、不发请求。
+- `TestMinioPostRefusesATagItsSdkRejectsWithoutSending`：tag 不符合 AWS 的规则时，`minio/post` 报错、不发请求；报错里写明是 `tagging` 配置的 tag 不符合规则，列出规则，并保留 minio-go 自己的那句话。
 - `TestRunGivesTheConfiguredTagsToTheUploads`、`TestRunLeavesTheEtagOutWhenTheStorageGivesNone`：`run` 把配置的 tag 交给每次上传；应答里没有 ETag 的上传，结果行不带 `etag=`。
 - `TestLoadConfigTagging`、`TestLoadConfigWithoutTagging`、`TestTaggingXMLEscapesItsCharacters`、`TestConfigLinesNameTheTags`：`tagging` 的读入（按名字排序、XML 转义、空的情况）和配置回显。
 - `TestPostWaysAreNamedAfterTheirSdk`：两种 POST 组合的对象名逐字比对。
