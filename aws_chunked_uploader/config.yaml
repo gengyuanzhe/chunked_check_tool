@@ -22,18 +22,23 @@ object_size: 204800
 # 每种组合上传几个对象
 count: 1
 
-# 上传哪几种组合，按这里写的顺序。可以写的只有下面四种：
-#   aws/unsigned-trailer     数据块不带签名，结尾带校验和
-#   minio/unsigned-trailer   数据块不带签名，结尾带校验和
-#   minio/signed             每个数据块带签名
-#   minio/signed-trailer     每个数据块带签名，结尾带校验和
+# 上传哪几种组合，按这里写的顺序。可以写的只有下面六种：
+#   aws/unsigned-trailer     PUT，数据块不带签名，结尾带校验和
+#   minio/unsigned-trailer   PUT，数据块不带签名，结尾带校验和
+#   minio/signed             PUT，每个数据块带签名
+#   minio/signed-trailer     PUT，每个数据块带签名，结尾带校验和
+#   aws/post                 POST，对象放在表单里发到桶的地址
+#   minio/post               POST，对象放在表单里发到桶的地址
 # 带签名的两种只有 minio-go 会发，aws-sdk-go-v2 发不了，所以没有 aws/signed。
-# 不写 ways 时四种都传。
+# POST 上传由 SDK 签名、工具发送；对象内容是表单的最后一个字段 file。
+# 不写 ways 时六种都传。
 ways:
   - aws/unsigned-trailer
   - minio/unsigned-trailer
   - minio/signed
   - minio/signed-trailer
+  - aws/post
+  - minio/post
 
 # 对象内容由哪些字节组成，按顺序循环填满 object_size。每一项是一个字节：
 # 写字符本身（a、b），或 0x 加两位十六进制（0xff）。数字和十六进制不加引号也能读对，

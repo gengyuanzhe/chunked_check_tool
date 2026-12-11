@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -17,10 +19,13 @@ import (
 
 // recordedRequest is what the test storage saw of one upload.
 type recordedRequest struct {
+	method          string
+	path            string
 	contentSHA256   string // x-amz-content-sha256
 	contentEncoding string
 	trailer         string // x-amz-trailer, naming the checksum that ends the body
 	decodedLength   string // x-amz-decoded-content-length
+	contentType     string
 	body            []byte
 }
 
@@ -35,10 +40,13 @@ func newTestStorage(t *testing.T, scheme string) (*httptest.Server, *recordedReq
 			t.Errorf("read the request body: %v", err)
 		}
 		*rec = recordedRequest{
+			method:          r.Method,
+			path:            r.URL.Path,
 			contentSHA256:   r.Header.Get("x-amz-content-sha256"),
 			contentEncoding: r.Header.Get("content-encoding"),
 			trailer:         r.Header.Get("x-amz-trailer"),
 			decodedLength:   r.Header.Get("x-amz-decoded-content-length"),
+			contentType:     r.Header.Get("content-type"),
 			body:            body,
 		}
 		w.Header().Set("ETag", `"d41d8cd98f00b204e9800998ecf8427e"`)
@@ -95,6 +103,55 @@ func decodeUpload(t *testing.T, body []byte) (content []byte, firstLine string, 
 	}
 }
 
+// formParts takes apart the body of a POST upload: the form's fields by
+// name, and the content of its file field. It fails the test unless the
+// form's last field is file.
+func formParts(t *testing.T, r recordedRequest) (fields map[string]string, file []byte) {
+	t.Helper()
+	mediaType, params, err := mime.ParseMediaType(r.contentType)
+	if err != nil || mediaType != "multipart/form-data" {
+		t.Fatalf("Content-Type = %q, want multipart/form-data with a boundary", r.contentType)
+	}
+	fields = map[string]string{}
+	last := ""
+	reader := multipart.NewReader(bytes.NewReader(r.body), params["boundary"])
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read the form: %v", err)
+		}
+		value, err := io.ReadAll(part)
+		if err != nil {
+			t.Fatalf("read the form's field %q: %v", part.FormName(), err)
+		}
+		last = part.FormName()
+		if last == "file" {
+			file = value
+		} else {
+			fields[last] = string(value)
+		}
+	}
+	if last != "file" {
+		t.Fatalf("the form's last field is %q, want file", last)
+	}
+	return fields, file
+}
+
+// fieldNamed is the value of the form's field of that name. The name of a
+// form's field does not matter by case: the AWS SDK for Go writes
+// X-Amz-Signature, minio-go writes x-amz-signature.
+func fieldNamed(fields map[string]string, name string) string {
+	for n, v := range fields {
+		if strings.EqualFold(n, name) {
+			return v
+		}
+	}
+	return ""
+}
+
 var (
 	signedLineRe   = regexp.MustCompile(`^[0-9a-f]+;chunk-signature=[0-9a-f]{64}$`)
 	unsignedLineRe = regexp.MustCompile(`^[0-9a-f]+$`)
@@ -120,7 +177,7 @@ func TestEveryWayGoesOutInTheShapeOfItsKind(t *testing.T) {
 					t.Fatalf("newUploader: %v", err)
 				}
 				etag, wentOutAs, err := up.upload(context.Background(), srv.Listener.Addr().String(),
-					"testbucket", "some/key", body, w.kind)
+					"testbucket", "some/key", body, w.kind, "")
 				if err != nil {
 					t.Fatalf("upload: %v", err)
 				}
@@ -133,6 +190,35 @@ func TestEveryWayGoesOutInTheShapeOfItsKind(t *testing.T) {
 				}
 
 				r := *rec
+				if w.kind.post {
+					// The upload is a form posted to the bucket's address. minio-go
+					// writes the address with a slash at its end, the AWS SDK
+					// for Go without one. The ETag above is the one the test
+					// storage puts on every response.
+					if r.method != "POST" || strings.TrimSuffix(r.path, "/") != "/testbucket" {
+						t.Errorf("the upload went to %s %s, want POST /testbucket", r.method, r.path)
+					}
+					if !strings.HasPrefix(r.contentType, "multipart/form-data") {
+						t.Errorf("Content-Type = %q, want multipart/form-data", r.contentType)
+					}
+					if r.contentSHA256 != "" {
+						t.Errorf("a POST upload carries x-amz-content-sha256 %q", r.contentSHA256)
+					}
+					fields, file := formParts(t, r)
+					if fields["key"] != "some/key" || fields["policy"] == "" {
+						t.Errorf("the form names the key %q and the policy %q", fields["key"], fields["policy"])
+					}
+					if signature := fieldNamed(fields, "x-amz-signature"); signature == "" {
+						t.Errorf("the form has no signature among its fields %v", fields)
+					}
+					if _, ok := fields["tagging"]; ok {
+						t.Errorf("an upload without tags carries the tagging %q", fields["tagging"])
+					}
+					if !bytes.Equal(file, body) {
+						t.Errorf("the file field carries %d bytes, want the object's %d", len(file), len(body))
+					}
+					return
+				}
 				if r.contentSHA256 != w.kind.header {
 					t.Errorf("x-amz-content-sha256 on the wire = %q, want %q", r.contentSHA256, w.kind.header)
 				}
@@ -270,7 +356,7 @@ func TestTheAwsUploaderRefusesAKindItDoesNotSend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = up.upload(context.Background(), "127.0.0.1:1", "bkt", "k", []byte("x"), kindSigned)
+	_, _, err = up.upload(context.Background(), "127.0.0.1:1", "bkt", "k", []byte("x"), kindSigned, "")
 	if err == nil || !strings.Contains(err.Error(), "STREAMING-AWS4-HMAC-SHA256-PAYLOAD") {
 		t.Errorf("upload of a signed object with the AWS SDK: error = %v, want one that names the kind", err)
 	}
@@ -314,7 +400,8 @@ func TestRunUploadsOnlyTheNamedWaysInTheOrderNamed(t *testing.T) {
 }
 
 // An upload the storage does not take is reported at once and is not
-// tried again, so that a node that is down does not hold the run up.
+// tried again, so that a node that is down does not hold the run up. This
+// holds for a PUT of a chunked body and for a POST of a form.
 func TestAFailedUploadIsNotRetried(t *testing.T) {
 	var attempts atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -324,38 +411,51 @@ func TestAFailedUploadIsNotRetried(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	for _, sdk := range []string{"aws", "minio"} {
-		attempts.Store(0)
-		up, err := newUploader(sdk, "http", "ak", "sk")
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _, err = up.upload(context.Background(), srv.Listener.Addr().String(), "bkt", "k", []byte("x"), kindUnsignedTrailer)
-		if err == nil {
-			t.Errorf("%s: an upload answered with 503 returned no error", sdk)
-		}
-		if got := attempts.Load(); got != 1 {
-			t.Errorf("%s: the upload was tried %d times, want once", sdk, got)
+		for _, k := range []kind{kindUnsignedTrailer, kindPost} {
+			t.Run(sdk+"/"+k.name, func(t *testing.T) {
+				attempts.Store(0)
+				up, err := newUploader(sdk, "http", "ak", "sk")
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _, err = up.upload(context.Background(), srv.Listener.Addr().String(), "bkt", "k", []byte("x"), k, "")
+				if err == nil {
+					t.Fatal("an upload answered with 503 returned no error")
+				}
+				if !strings.Contains(err.Error(), "503") {
+					t.Errorf("the error %q does not say that the storage answered 503", err)
+				}
+				if got := attempts.Load(); got != 1 {
+					t.Errorf("the upload was tried %d times, want once", got)
+				}
+			})
 		}
 	}
 }
 
 type fakeUploader struct {
-	header string // what each upload is reported to have gone out as, when set
-	err    error  // what each upload fails with, when set
-	keys   []string
-	bodies [][]byte
+	header    string // what each upload is reported to have gone out as, when set
+	err       error  // what each upload fails with, when set
+	noETagFor kind   // the kind whose uploads are reported without an ETag, when set
+	keys      []string
+	bodies    [][]byte
+	taggings  []string // the tags each upload was given
 }
 
-func (f *fakeUploader) upload(_ context.Context, _, _, key string, body []byte, w way) (string, string, error) {
+func (f *fakeUploader) upload(_ context.Context, _, _, key string, body []byte, w way, tagging string) (string, string, error) {
 	f.keys = append(f.keys, key)
 	f.bodies = append(f.bodies, body)
+	f.taggings = append(f.taggings, tagging)
 	if f.err != nil {
 		return "", "", f.err
 	}
-	if f.header == "" {
-		return `"etag"`, w.kind.header, nil
+	if f.header != "" {
+		return `"etag"`, f.header, nil
 	}
-	return `"etag"`, f.header, nil
+	if f.noETagFor == w.kind {
+		return "", w.kind.header, nil
+	}
+	return `"etag"`, w.kind.header, nil
 }
 
 func logLines(lines *[]string) func(string, ...any) {
@@ -439,7 +539,7 @@ type recordingUploader struct {
 	header string
 }
 
-func (r *recordingUploader) upload(_ context.Context, endpoint, _, _ string, _ []byte, _ way) (string, string, error) {
+func (r *recordingUploader) upload(_ context.Context, endpoint, _, _ string, _ []byte, _ way, _ string) (string, string, error) {
 	r.seen[endpoint]++
 	return "", r.header, nil
 }

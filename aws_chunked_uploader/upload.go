@@ -18,20 +18,24 @@ import (
 	miniocreds "github.com/minio/minio-go/v7/pkg/credentials"
 )
 
-// kind is one way of putting an upload's body on the wire, named by the
-// value its x-amz-content-sha256 header carries:
+// kind is one way of putting an object on the wire:
 //
-//   - unsigned-trailer, STREAMING-UNSIGNED-PAYLOAD-TRAILER: chunks of
-//     <size>\r\n<data>\r\n, then the checksum;
-//   - signed, STREAMING-AWS4-HMAC-SHA256-PAYLOAD: chunks of
-//     <size>;chunk-signature=<signature>\r\n<data>\r\n;
-//   - signed-trailer, STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER: the
-//     same chunks, then the checksum and its signature.
+//   - unsigned-trailer, STREAMING-UNSIGNED-PAYLOAD-TRAILER: a PUT whose
+//     body is chunks of <size>\r\n<data>\r\n, then the checksum;
+//   - signed, STREAMING-AWS4-HMAC-SHA256-PAYLOAD: a PUT whose body is chunks
+//     of <size>;chunk-signature=<signature>\r\n<data>\r\n;
+//   - signed-trailer, STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER: the same
+//     chunks, then the checksum and its signature;
+//   - post: a POST to the bucket's address whose body is a form, the object
+//     being its last field, file. It has no x-amz-content-sha256 header.
 type kind struct {
-	name    string // in the object's name and in the report
-	header  string // x-amz-content-sha256
-	signed  bool   // every chunk carries a signature
-	trailer bool   // a checksum follows the last chunk
+	name string // in the object's name and in the report
+	// header marks a request as being of this kind: the value of its
+	// x-amz-content-sha256 header, or, for post, its method.
+	header  string
+	signed  bool // every chunk carries a signature
+	trailer bool // a checksum follows the last chunk
+	post    bool // the object goes in a form that is posted to the bucket
 }
 
 var (
@@ -41,13 +45,16 @@ var (
 )
 
 // way is one SDK uploading with one kind. These are all the ways there
-// are. The AWS SDK for Go sends only the unsigned kind: it has no code
-// that signs chunks. minio-go sends all three.
+// are. In a PUT, the AWS SDK for Go sends only the unsigned kind: it has
+// no code that signs chunks. minio-go sends all three. Both sign a POST
+// upload, which the tool then sends itself.
 var ways = []way{
 	{sdk: "aws", kind: kindUnsignedTrailer},
 	{sdk: "minio", kind: kindUnsignedTrailer},
 	{sdk: "minio", kind: kindSigned},
 	{sdk: "minio", kind: kindSignedTrailer},
+	{sdk: "aws", kind: kindPost},
+	{sdk: "minio", kind: kindPost},
 }
 
 type way struct {
@@ -86,18 +93,20 @@ func objectKey(prefix string, w way, idx int) string {
 }
 
 // sdkUploader is what one SDK does for the tool: it uploads one object
-// in one kind and tells which kind went out.
+// in one kind and tells which kind went out. tagging is the tags of a
+// POST upload as the XML of its tagging field, empty when there are none;
+// the other kinds leave them out.
 type sdkUploader interface {
 	// upload sends body as the object key. It returns the ETag the storage
-	// gave the object, and the x-amz-content-sha256 of the request as it
-	// went out.
-	upload(ctx context.Context, endpoint, bucket, key string, body []byte, k kind) (etag, wentOutAs string, err error)
+	// gave the object, and what marks the request as of its kind as it went
+	// out: the x-amz-content-sha256 of a PUT, or the method POST.
+	upload(ctx context.Context, endpoint, bucket, key string, body []byte, k kind, tagging string) (etag, wentOutAs string, err error)
 }
 
 // wayUploader uploads one object in one way. run works with it; tool is
 // the real one and tests have their own.
 type wayUploader interface {
-	upload(ctx context.Context, endpoint, bucket, key string, body []byte, w way) (etag, wentOutAs string, err error)
+	upload(ctx context.Context, endpoint, bucket, key string, body []byte, w way, tagging string) (etag, wentOutAs string, err error)
 }
 
 // newUploader builds the uploader of one SDK. scheme is the one the
@@ -129,15 +138,16 @@ func newTool(cfg *Config) (*tool, error) {
 	return t, nil
 }
 
-func (t *tool) upload(ctx context.Context, endpoint, bucket, key string, body []byte, w way) (string, string, error) {
-	return t.sdks[w.sdk].upload(ctx, endpoint, bucket, key, body, w.kind)
+func (t *tool) upload(ctx context.Context, endpoint, bucket, key string, body []byte, w way, tagging string) (string, string, error) {
+	return t.sdks[w.sdk].upload(ctx, endpoint, bucket, key, body, w.kind, tagging)
 }
 
 // run uploads cfg.Count objects for each combination the config names, one
 // upload at a time, and reports each upload through report. An object goes
 // to each node in turn. An upload that fails, or that goes out as another
 // kind than its way, is reported as failed and the run goes on. The number
-// of failed uploads is returned.
+// of failed uploads is returned. A POST upload carries the tags of the
+// config; an upload's line names its ETag when the storage gave one.
 func run(ctx context.Context, cfg *Config, bucket string, up wayUploader, report func(format string, args ...any)) int {
 	named := cfg.uploadWays()
 	body := content(cfg.ObjectSize, cfg.bodyBytes)
@@ -147,7 +157,7 @@ func run(ctx context.Context, cfg *Config, bucket string, up wayUploader, report
 	for i := 0; i < cfg.Count; i++ {
 		for j, w := range named {
 			key := objectKey(cfg.Prefix, w, i)
-			etag, wentOutAs, err := up.upload(ctx, cfg.Endpoints[n%len(cfg.Endpoints)], bucket, key, body, w)
+			etag, wentOutAs, err := up.upload(ctx, cfg.Endpoints[n%len(cfg.Endpoints)], bucket, key, body, w, cfg.taggingXML)
 			n++
 			switch {
 			case err != nil:
@@ -156,6 +166,9 @@ func run(ctx context.Context, cfg *Config, bucket string, up wayUploader, report
 			case wentOutAs != w.kind.header:
 				failed[j]++
 				report("FAIL %s: the request went out as %s, not as %s", key, wentOutAs, w.kind.header)
+			case etag == "":
+				uploaded[j]++
+				report("ok %s", key)
 			default:
 				uploaded[j]++
 				report("ok %s etag=%s", key, etag)
@@ -192,12 +205,16 @@ func content(size int64, bs []byte) []byte {
 // tells its SDK the scheme its kind needs, and wire sends the request on
 // the scheme the storage is reached by, as the SDK built it.
 //
-// wire also keeps the x-amz-content-sha256 header of the last request it
-// carried, which says which kind really went out.
+// wire also keeps what marks the last request it carried: the
+// x-amz-content-sha256 header, which says which chunked kind really went
+// out, and its method and Content-Type, which say whether a POST upload
+// went out as a form.
 type wire struct {
-	scheme    string
-	transport *http.Transport
-	header    string
+	scheme      string
+	transport   *http.Transport
+	header      string
+	method      string
+	contentType string
 }
 
 func newWire(scheme string) *wire {
@@ -214,6 +231,8 @@ func newWire(scheme string) *wire {
 
 func (w *wire) RoundTrip(req *http.Request) (*http.Response, error) {
 	w.header = req.Header.Get("X-Amz-Content-Sha256")
+	w.method = req.Method
+	w.contentType = req.Header.Get("Content-Type")
 	if req.URL.Scheme == w.scheme {
 		return w.transport.RoundTrip(req)
 	}
@@ -253,7 +272,10 @@ func (u *awsUploader) client(endpoint string) *s3.Client {
 	return c
 }
 
-func (u *awsUploader) upload(ctx context.Context, endpoint, bucket, key string, body []byte, k kind) (string, string, error) {
+func (u *awsUploader) upload(ctx context.Context, endpoint, bucket, key string, body []byte, k kind, tagging string) (string, string, error) {
+	if k.post {
+		return u.post(ctx, endpoint, bucket, key, body, tagging)
+	}
 	if k.header != kindUnsignedTrailer.header {
 		return "", "", fmt.Errorf("the AWS SDK for Go does not send uploads of kind %s", k.header)
 	}
@@ -302,10 +324,13 @@ func (u *minioUploader) client(endpoint string, k kind) (*minio.Client, error) {
 	return c, nil
 }
 
-func (u *minioUploader) upload(ctx context.Context, endpoint, bucket, key string, body []byte, k kind) (string, string, error) {
+func (u *minioUploader) upload(ctx context.Context, endpoint, bucket, key string, body []byte, k kind, tagging string) (string, string, error) {
 	c, err := u.client(endpoint, k)
 	if err != nil {
 		return "", "", err
+	}
+	if k.post {
+		return minioPost(ctx, c, u.wire, bucket, key, body, tagging)
 	}
 	opts := minio.PutObjectOptions{DisableMultipart: true}
 	if k.trailer {

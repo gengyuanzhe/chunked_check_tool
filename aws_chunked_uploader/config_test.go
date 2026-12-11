@@ -188,7 +188,7 @@ func TestLoadConfigRejectsAnUnquotedQuestionMark(t *testing.T) {
 // order of the file.
 func TestLoadConfigWays(t *testing.T) {
 	const good = "endpoints:\n  - 127.0.0.1:9100\nak: a\nsk: b\n"
-	all := []string{"aws/unsigned-trailer", "minio/unsigned-trailer", "minio/signed", "minio/signed-trailer"}
+	all := []string{"aws/unsigned-trailer", "minio/unsigned-trailer", "minio/signed", "minio/signed-trailer", "aws/post", "minio/post"}
 
 	cfg, err := LoadConfig(writeConfig(t, good))
 	if err != nil {
@@ -222,7 +222,7 @@ func TestLoadConfigRejectsAWayItCannotUpload(t *testing.T) {
 			if err == nil {
 				t.Fatal("LoadConfig returned no error")
 			}
-			for _, want := range []string{"ways", c.bad, "aws/unsigned-trailer, minio/unsigned-trailer, minio/signed, minio/signed-trailer"} {
+			for _, want := range []string{"ways", c.bad, "aws/unsigned-trailer, minio/unsigned-trailer, minio/signed, minio/signed-trailer, aws/post, minio/post"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("the error does not say %s:\n%v", want, err)
 				}

@@ -1,0 +1,149 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+// A POST upload carries the tags twice: as the tagging field of the form,
+// and in the policy, which the storage checks the field against. Both SDKs
+// sign such a policy.
+func TestAPostUploadCarriesItsTagsInTheFormAndInThePolicy(t *testing.T) {
+	const tagging = "<Tagging><TagSet><Tag><Key>owner</Key><Value>uploader test</Value></Tag></TagSet></Tagging>"
+	for _, w := range ways[len(ways)-2:] {
+		t.Run(w.sdk, func(t *testing.T) {
+			srv, rec := newTestStorage(t, "http")
+			up, err := newUploader(w.sdk, "http", "minioadmin", "minioadmin123")
+			if err != nil {
+				t.Fatalf("newUploader: %v", err)
+			}
+			if _, _, err := up.upload(context.Background(), srv.Listener.Addr().String(),
+				"testbucket", "some/key", []byte("x"), kindPost, tagging); err != nil {
+				t.Fatalf("upload: %v", err)
+			}
+			fields, _ := formParts(t, *rec)
+			if fields["tagging"] != tagging {
+				t.Errorf("the tagging field is %q, want %q", fields["tagging"], tagging)
+			}
+			policy, err := base64.StdEncoding.DecodeString(fields["policy"])
+			if err != nil {
+				t.Fatalf("the policy field does not hold base64: %v", err)
+			}
+			if !policySaysTaggingEquals(policy, tagging) {
+				t.Errorf("the policy has no condition that tagging equals the tags:\n%s", policy)
+			}
+		})
+	}
+}
+
+// policySaysTaggingEquals says whether a POST policy, as the base64 of its
+// JSON decodes to, holds a condition that the tagging field equals tagging.
+// A condition is written as an object, {"tagging": "<XML>"} by the AWS SDK
+// for Go, or as a list, ["eq", "$tagging", "<XML>"] by minio-go.
+func policySaysTaggingEquals(policy []byte, tagging string) bool {
+	var doc struct {
+		Conditions []any `json:"conditions"`
+	}
+	if json.Unmarshal(policy, &doc) != nil {
+		return false
+	}
+	for _, c := range doc.Conditions {
+		switch c := c.(type) {
+		case map[string]any:
+			if c["tagging"] == tagging {
+				return true
+			}
+		case []any:
+			if len(c) == 3 && c[0] == "eq" && c[1] == "$tagging" && c[2] == tagging {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// The two POST ways are named in the object's name like the other ways.
+func TestPostWaysAreNamedAfterTheirSdk(t *testing.T) {
+	if got, want := objectKey("aws-chunked/", ways[4], 1), "aws-chunked/aws_post_000001"; got != want {
+		t.Errorf("objectKey = %q, want %q", got, want)
+	}
+	if got, want := objectKey("aws-chunked/", ways[5], 1), "aws-chunked/minio_post_000001"; got != want {
+		t.Errorf("objectKey = %q, want %q", got, want)
+	}
+}
+
+// A storage that answers a POST upload without an ETag, as a 204 answer
+// has none, gets the upload reported without one. The other uploads keep
+// theirs.
+func TestRunLeavesTheEtagOutWhenTheStorageGivesNone(t *testing.T) {
+	cfg := &Config{Endpoints: []string{"10.0.0.1:8080"}, ObjectSize: 10, Count: 1}
+	up := &fakeUploader{noETagFor: kindPost}
+	var lines []string
+	if failed := run(context.Background(), cfg, "bkt", up, logLines(&lines)); failed != 0 {
+		t.Fatalf("run reports %d failed uploads:\n%s", failed, strings.Join(lines, "\n"))
+	}
+	if !slices.Contains(lines, "ok aws_post_000000") {
+		t.Errorf("the POST upload is not reported as its own line without an etag:\n%s", strings.Join(lines, "\n"))
+	}
+	if !slices.Contains(lines, `ok aws_unsigned-trailer_000000 etag="etag"`) {
+		t.Errorf("an upload with an ETag is not reported with it:\n%s", strings.Join(lines, "\n"))
+	}
+}
+
+// minio-go checks the tags of a POST upload itself, by the rules of AWS
+// tags: their characters and their number. A tag it refuses is reported
+// without a request being made. The AWS SDK for Go makes no such check,
+// so there the storage decides.
+func TestMinioPostRefusesATagItsSdkRejectsWithoutSending(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	up, err := newUploader("minio", "http", "minioadmin", "minioadmin123")
+	if err != nil {
+		t.Fatalf("newUploader: %v", err)
+	}
+	for name, tagging := range map[string]string{
+		"a value with a character AWS tags do not allow": taggingXML(map[string]string{"owner": "R&D"}),
+		"eleven tags": taggingXML(map[string]string{
+			"k0": "v", "k1": "v", "k2": "v", "k3": "v", "k4": "v", "k5": "v", "k6": "v", "k7": "v", "k8": "v", "k9": "v", "k10": "v",
+		}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			requests.Store(0)
+			_, _, err := up.upload(context.Background(), srv.Listener.Addr().String(),
+				"testbucket", "some/key", []byte("x"), kindPost, tagging)
+			if err == nil {
+				t.Error("an upload with tags minio-go refuses returned no error")
+			}
+			if got := requests.Load(); got != 0 {
+				t.Errorf("%d requests reached the storage, want none", got)
+			}
+		})
+	}
+}
+
+// run hands the configured tags to every upload. What an upload does with
+// them is its uploader's business: only the POST kinds put them in the form.
+func TestRunGivesTheConfiguredTagsToTheUploads(t *testing.T) {
+	cfg := &Config{Endpoints: []string{"10.0.0.1:8080"}, ObjectSize: 10, Count: 1, taggingXML: "<Tagging/>"}
+	up := &fakeUploader{}
+	run(context.Background(), cfg, "bkt", up, logLines(&[]string{}))
+	if len(up.taggings) != len(ways) {
+		t.Fatalf("%d uploads were made, want %d", len(up.taggings), len(ways))
+	}
+	for i, tagging := range up.taggings {
+		if tagging != "<Tagging/>" {
+			t.Errorf("upload %d was given the tags %q", i, tagging)
+		}
+	}
+}
