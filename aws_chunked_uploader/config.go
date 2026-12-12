@@ -106,15 +106,15 @@ type xmlTag struct {
 }
 
 // taggingXML is tags as the tagging field of a POST upload carries them: a
-// Tag for each, in the order of their names, so that the same tags always
-// make the same request. It is empty when there is no tag.
+// Tag for each, in whatever order they come. It is empty when there is no
+// tag.
 func taggingXML(tags map[string]string) string {
 	if len(tags) == 0 {
 		return ""
 	}
 	set := xmlTagging{}
-	for _, name := range slices.Sorted(maps.Keys(tags)) {
-		set.TagSet = append(set.TagSet, xmlTag{Key: name, Value: tags[name]})
+	for name, value := range tags {
+		set.TagSet = append(set.TagSet, xmlTag{Key: name, Value: value})
 	}
 	// Strings in a fixed structure: xml.Marshal cannot fail on them.
 	b, _ := xml.Marshal(set)
@@ -158,15 +158,18 @@ func shownContentByte(entry string) string {
 	return entry
 }
 
-// shownTag is a tag as the config echo shows it, as name=value. A tag
-// holding a control character, such as a line break, is shown in quotes,
-// so that the line stays one line. A space stays as it is: it shows.
+// shownTag is a tag as the config echo shows it, as name=value. A tag that
+// would not read back as one tag is shown in quotes: one holding a comma,
+// which separates the tags in the echo, or a character that would not show
+// on a line of its own, such as a line break or a line separator that some
+// viewers of logs show as one. A space stays as it is: it shows.
 func shownTag(name, value string) string {
 	s := name + "=" + value
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
-			return strconv.Quote(s)
-		}
+	ambiguous := strings.IndexFunc(s, func(r rune) bool {
+		return r < 0x20 || r == 0x7f || r == ',' || r == 0x85 || r == 0x2028 || r == 0x2029
+	}) >= 0
+	if ambiguous {
+		return strconv.Quote(s)
 	}
 	return s
 }

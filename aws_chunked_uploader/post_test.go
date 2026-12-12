@@ -30,7 +30,7 @@ func TestAPostUploadCarriesItsTagsInTheFormAndInThePolicy(t *testing.T) {
 				"testbucket", "some/key", []byte("x"), kindPost, tagging); err != nil {
 				t.Fatalf("upload: %v", err)
 			}
-			fields, _, _ := formParts(t, *rec)
+			fields, _ := formParts(t, *rec)
 			if fields["tagging"] != tagging {
 				t.Errorf("the tagging field is %q, want %q", fields["tagging"], tagging)
 			}

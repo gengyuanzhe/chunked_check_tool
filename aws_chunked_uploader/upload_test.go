@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -105,10 +104,10 @@ func decodeUpload(t *testing.T, body []byte) (content []byte, firstLine string, 
 }
 
 // formParts takes apart the body of a POST upload: the form's fields by
-// name, the content of its file field, and the names of the fields in the
-// order they were sent. It fails the test unless the form's last field is
-// file.
-func formParts(t *testing.T, r recordedRequest) (fields map[string]string, file []byte, order []string) {
+// name, and the content of its file field. It fails the test unless the
+// form's last field is file. The fields are not taken in their order: a
+// form's fields may come in any order but for file being last.
+func formParts(t *testing.T, r recordedRequest) (fields map[string]string, file []byte) {
 	t.Helper()
 	mediaType, params, err := mime.ParseMediaType(r.contentType)
 	if err != nil || mediaType != "multipart/form-data" {
@@ -130,7 +129,6 @@ func formParts(t *testing.T, r recordedRequest) (fields map[string]string, file 
 			t.Fatalf("read the form's field %q: %v", part.FormName(), err)
 		}
 		last = part.FormName()
-		order = append(order, last)
 		if last == "file" {
 			file = value
 		} else {
@@ -140,7 +138,7 @@ func formParts(t *testing.T, r recordedRequest) (fields map[string]string, file 
 	if last != "file" {
 		t.Fatalf("the form's last field is %q, want file", last)
 	}
-	return fields, file, order
+	return fields, file
 }
 
 // fieldNamed is the value of the form's field of that name. The name of a
@@ -207,12 +205,7 @@ func TestEveryWayGoesOutInTheShapeOfItsKind(t *testing.T) {
 					if r.contentSHA256 != "" {
 						t.Errorf("a POST upload carries x-amz-content-sha256 %q", r.contentSHA256)
 					}
-					fields, file, order := formParts(t, r)
-					// The same config makes the same request: the fields
-					// before file are in the order of their names.
-					if !slices.IsSorted(order[:len(order)-1]) {
-						t.Errorf("the fields before file are not in the order of their names: %v", order)
-					}
+					fields, file := formParts(t, r)
 					if fields["key"] != "some/key" || fields["policy"] == "" {
 						t.Errorf("the form names the key %q and the policy %q", fields["key"], fields["policy"])
 					}

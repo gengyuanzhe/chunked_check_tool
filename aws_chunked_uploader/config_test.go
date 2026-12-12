@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/xml"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -104,8 +106,8 @@ func TestTheShippedConfigTemplateLoads(t *testing.T) {
 	if len(cfg.bodyBytes) == 0 {
 		t.Error("the template names no content bytes")
 	}
-	if want := taggingXML(map[string]string{"owner": "cct", "purpose": "post-test"}); cfg.taggingXML != want {
-		t.Errorf("the template gives a POST upload the tags %s, want %s", cfg.taggingXML, want)
+	if got, want := tagSetOf(t, cfg.taggingXML), map[string]string{"owner": "cct", "purpose": "post-test"}; !maps.Equal(got, want) {
+		t.Errorf("the template gives a POST upload the tags %v, want %v", got, want)
 	}
 }
 
@@ -269,22 +271,32 @@ func TestConfigLinesQuoteAnEntryThatWouldBreakTheLine(t *testing.T) {
 }
 
 // tagging names the tags of a POST upload. Each pair becomes one Tag in
-// the tagging field of the form, in the order of the tag names, so that
-// the same config always makes the same request.
+// the tagging field of the form. Their order is not fixed, so the tags are
+// read back and compared as a set.
 func TestLoadConfigTagging(t *testing.T) {
 	cfg, err := LoadConfig(writeConfig(t, "endpoints:\n  - 127.0.0.1:9100\nak: a\nsk: b\n"+
 		"tagging:\n  purpose: post test\n  owner: cct\n  version: 2\n"))
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	want := "<Tagging><TagSet>" +
-		"<Tag><Key>owner</Key><Value>cct</Value></Tag>" +
-		"<Tag><Key>purpose</Key><Value>post test</Value></Tag>" +
-		"<Tag><Key>version</Key><Value>2</Value></Tag>" +
-		"</TagSet></Tagging>"
-	if cfg.taggingXML != want {
-		t.Errorf("the tags are %s, want %s", cfg.taggingXML, want)
+	want := map[string]string{"owner": "cct", "purpose": "post test", "version": "2"}
+	if got := tagSetOf(t, cfg.taggingXML); !maps.Equal(got, want) {
+		t.Errorf("the tags are %v, want %v", got, want)
 	}
+}
+
+// tagSetOf reads the tags back out of the tagging field of a POST upload.
+func tagSetOf(t *testing.T, tagging string) map[string]string {
+	t.Helper()
+	var set xmlTagging
+	if err := xml.Unmarshal([]byte(tagging), &set); err != nil {
+		t.Fatalf("read the tags out of %s: %v", tagging, err)
+	}
+	got := map[string]string{}
+	for _, tag := range set.TagSet {
+		got[tag.Key] = tag.Value
+	}
+	return got
 }
 
 // Left out, or written with nothing in it, a POST upload carries no tag.
@@ -331,6 +343,26 @@ func TestConfigLinesNameTheTags(t *testing.T) {
 	cfg.Tagging = nil
 	if got := strings.Join(configLines(cfg), "\n"); !strings.Contains(got, "tagging: none") {
 		t.Errorf("the config echo does not say there are no tags:\n%s", got)
+	}
+}
+
+// The echo separates the tags with a comma and shows each as name=value.
+// A tag holding a comma, or a character that some viewers of logs show as
+// a line break, would not read back as one tag, so it is shown in quotes.
+func TestConfigLinesQuoteATagThatWouldNotReadBackAsOne(t *testing.T) {
+	cfg := &Config{Endpoints: []string{"10.0.0.1:8080"}, Tagging: map[string]string{"note": "x, y", "owner": "cct"}}
+	if got := strings.Join(configLines(cfg), "\n"); !strings.Contains(got, `tagging: "note=x, y", owner=cct`) {
+		t.Errorf("a tag holding a comma is not shown in quotes:\n%s", got)
+	}
+	for _, sep := range []rune{0x2028, 0x2029, 0x85} {
+		cfg.Tagging = map[string]string{"note": "two" + string(sep) + "lines"}
+		got := strings.Join(configLines(cfg), "\n")
+		if strings.ContainsRune(got, sep) {
+			t.Errorf("the echo shows U+%04X as it is:\n%q", sep, got)
+		}
+		if !strings.Contains(got, `tagging: "note=two`) {
+			t.Errorf("a tag holding U+%04X is not shown in quotes:\n%q", sep, got)
+		}
 	}
 }
 

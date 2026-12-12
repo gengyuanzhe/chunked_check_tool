@@ -61,10 +61,10 @@ POST 上传和现有的三种方式不是一回事。现有的三种是 PUT 请�
   - aws：`s3.NewPresignClient(client).PresignPostObject`，只传桶名和对象名。
   - minio：`NewPostPolicy` 之后依次 `SetBucket`、`SetKey`、`SetExpires`（15 分钟后），再调 `PresignedPostPolicy`。
 - **tag。**
-  - 配置里 `tagging` 的每个键值对变成 XML 里的一个 `<Tag>`，键按字典序排列，所以同样的配置每次生成的请求相同。
+  - 配置里 `tagging` 的每个键值对变成 XML 里的一个 `<Tag>`，先后不固定（用户 2026-12-12 定：请求里不加协议没有要求的东西，不给 tag 排序）。
   - minio：调 `SetTagging`，它同时处理表单字段和策略里的条件。
   - aws：把条件 `{"tagging": "<XML>"}` 传给 `PresignPostOptions.Conditions`，并由工具把 `tagging` 字段加进表单。
-- **发送。** 工具把 SDK 给的字段按字段名排序写进表单，最后把对象内容写成 `file` 字段，用 `wire` 的连接发出去。地址里 scheme 的替换沿用现有的做法：SDK 给的是它被告知的 scheme，`wire` 在发送前换成配置里的 `scheme`。上传只发一次，不重试。
+- **发送。** 工具把 SDK 给的字段写进表单，最后把对象内容写成 `file` 字段，用 `wire` 的连接发出去。字段的先后不固定：协议只要求 `file` 在最后，不给其余字段排序（用户 2026-12-12 定，取代了最初「按字段名排序」的做法）。地址里 scheme 的替换沿用现有的做法：SDK 给的是它被告知的 scheme，`wire` 在发送前换成配置里的 `scheme`。上传只发一次，不重试。
 - **核对发出去的请求。** `wire` 除了记下 `x-amz-content-sha256`，再记下最近一个请求的方法和 `Content-Type`。POST 上传发完之后，方法不是 POST 或者请求体不是 `multipart/form-data`，这一条上传记为失败。
 - **应答。** 状态码是 2xx 算成功；其他状态码算失败，错误里带上状态码和应答正文。应答头里有 ETag 时，结果行照常带 `etag=`；没有时结果行是 `ok <对象名>`。
 - **配置回显。** `configLines` 多一行 `tagging:`，写每个 tag 的名字和值；没写时是 `tagging: none`。

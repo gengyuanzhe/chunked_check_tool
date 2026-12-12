@@ -6,11 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"mime/multipart"
 	"net/http"
 	"path"
-	"slices"
 	"strings"
 	"time"
 
@@ -88,8 +86,9 @@ func minioPost(ctx context.Context, c *minio.Client, w *wire, bucket, key string
 }
 
 // postForm sends body as the object key in a POST upload to bucketURL,
-// the bucket's address. fields are the form's fields, in the order of
-// their names; the content follows as the form's last field, file. The
+// the bucket's address. fields are the form's fields, in whatever order
+// they come: the order of a form's fields is not prescribed. What is
+// prescribed is that the content comes as the form's last field, file. The
 // request is sent once, on the scheme the storage is reached by.
 //
 // It returns the ETag of the storage's answer when it has one, and what
@@ -99,8 +98,8 @@ func minioPost(ctx context.Context, c *minio.Client, w *wire, bucket, key string
 func postForm(ctx context.Context, w *wire, bucketURL string, fields map[string]string, key string, body []byte) (etag, wentOutAs string, err error) {
 	var form bytes.Buffer
 	writer := multipart.NewWriter(&form)
-	for _, name := range slices.Sorted(maps.Keys(fields)) {
-		if err := writer.WriteField(name, fields[name]); err != nil {
+	for name, value := range fields {
+		if err := writer.WriteField(name, value); err != nil {
 			return "", "", err
 		}
 	}

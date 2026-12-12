@@ -101,8 +101,8 @@ PUT 请求的请求体有三种编码方式，按请求头 `x-amz-content-sha256
 6. **上传是依次做的**。`wire` 对最近一个请求的记录（`header`、`method`、`contentType`）只有一份，上传返回之后才读。要加并发的话，每个上传得有自己的一份记录。
 7. **请求体要能回到开头**。两种 SDK 拿到的都是 `bytes.Reader`。aws-sdk-go-v2 对不能回到开头的请求体，在 http 端点下直接报错。
 8. **SDK 留在对象名里**。对象名是 `{prefix}{SDK}_{类型}_{序号}`，例如 `aws-chunked/aws_unsigned-trailer_000000`，只由 `objectKey` 生成。`aws/unsigned-trailer` 和 `minio/unsigned-trailer` 是同一个类型，名字里去掉 SDK 两者就重名，后传的覆盖先传的（用户 2026-12-10 选定留着 SDK）。类型名保留连字符，序号 6 位、从 0 开始。
-9. **POST 上传由 SDK 签名、工具发送**。`aws/post` 和 `minio/post` 都只让 SDK 产出桶的地址和表单字段，表单由 `postForm` 拼好并发出去：字段按名字排序，`file` 是最后一个字段。请求只发一次，走 `wire` 的连接而不是 `http.Client`，所以不跟随重定向。
-10. **tag 同时写在表单和策略里**。配置里的 `tagging` 转成 XML（`taggingXML`，按名字排序），放进表单的 `tagging` 字段，同时策略里要有一条「`tagging` 等于这段 XML」的条件。minio-go 的 `SetTagging` 两件事一起做；aws-sdk-go-v2 只在调用方把条件传进 `PresignPostOptions.Conditions` 时写策略，表单字段由工具加上。工具自己不检查 tag；minio-go 检查，aws-sdk-go-v2 不检查（见第 2 节）。PUT 的组合不带 tag。
+9. **POST 上传由 SDK 签名、工具发送**。`aws/post` 和 `minio/post` 都只让 SDK 产出桶的地址和表单字段，表单由 `postForm` 拼好并发出去：`file` 是最后一个字段，其余字段的先后不固定。协议对表单字段的顺序只有这一条要求，不要给字段排序（用户 2026-12-12 定）。请求只发一次，走 `wire` 的连接而不是 `http.Client`，所以不跟随重定向。
+10. **tag 同时写在表单和策略里**。配置里的 `tagging` 转成 XML（`taggingXML`，tag 的先后不固定），放进表单的 `tagging` 字段，同时策略里要有一条「`tagging` 等于这段 XML」的条件。minio-go 的 `SetTagging` 两件事一起做；aws-sdk-go-v2 只在调用方把条件传进 `PresignPostOptions.Conditions` 时写策略，表单字段由工具加上。工具自己不检查 tag；minio-go 检查，aws-sdk-go-v2 不检查（见第 2 节）。PUT 的组合不带 tag。
 
 ## 5. 命令行与配置
 
@@ -132,7 +132,7 @@ go test -race ./...
 
 Go 1.27 二进制路径：`/Users/gengyuanzhe/sdk/go1.27.1/bin/go`。
 
-- `TestEveryWayGoesOutInTheShapeOfItsKind`：六种组合 × 存储是 http 和 https，共十二格。对着测试里的记录服务器，核对请求头、`x-amz-decoded-content-length`、请求体解出来的内容、开头的块、结尾的样式。对 POST 的两种核对：请求是发到桶地址的 POST、请求体是表单、`file` 之前的字段按名字排序、`file` 是最后一个字段并且内容是对象内容、没有 `tagging` 字段。
+- `TestEveryWayGoesOutInTheShapeOfItsKind`：六种组合 × 存储是 http 和 https，共十二格。对着测试里的记录服务器，核对请求头、`x-amz-decoded-content-length`、请求体解出来的内容、开头的块、结尾的样式。对 POST 的两种核对：请求是发到桶地址的 POST、请求体是表单、`file` 是最后一个字段并且内容是对象内容、没有 `tagging` 字段。字段按名字放进 map 里核对，不依赖它们的先后。
 - `TestUploadsAreAcceptedByARealStorage`：需要一个会校验签名、策略和校验和的存储，由 `S3_ENDPOINT`、`S3_AK`、`S3_SK` 指定，不设时跳过。六种组合都上传成功，再把每个对象读回来，内容要和上传的一致。启动本地 minio 的做法见仓库其他工具的说明。
 - `TestTagsOfAPostUploadAreStored`：同样需要这样一个存储。用两种 POST 组合各上传一个带 tag 的对象，再读回 tag，和配置的 tag 一致。
 - `TestAPostUploadCarriesItsTagsInTheFormAndInThePolicy`：带 tag 的 POST 上传，表单里有 `tagging` 字段，策略里有一条「`tagging` 等于这段 XML」的条件（两个 SDK 写法不同，按 JSON 读回来核对）。
@@ -140,7 +140,8 @@ Go 1.27 二进制路径：`/Users/gengyuanzhe/sdk/go1.27.1/bin/go`。
 - `TestAwsPostSendsATagMinioGoRefuses`：同一个 tag 走 `aws/post` 时照常发出，存储收到一个请求。aws-sdk-go-v2 不检查 tag。
 - `TestAPostUploadDoesNotFollowARedirect`：存储回 301 或 307 时不上传到它指向的地址，只发了一个请求，结果记为失败。
 - `TestRunGivesTheConfiguredTagsToTheUploads`、`TestRunLeavesTheEtagOutWhenTheStorageGivesNone`：`run` 把配置的 tag 交给每次上传；应答里没有 ETag 的上传，结果行不带 `etag=`。
-- `TestLoadConfigTagging`、`TestLoadConfigWithoutTagging`、`TestTaggingXMLEscapesItsCharacters`、`TestConfigLinesNameTheTags`：`tagging` 的读入（按名字排序、XML 转义、空的情况）和配置回显。
+- `TestLoadConfigTagging`、`TestLoadConfigWithoutTagging`、`TestTaggingXMLEscapesItsCharacters`、`TestConfigLinesNameTheTags`：`tagging` 的读入（tag 读回来按集合比较，不依赖先后；XML 转义；空的情况）和配置回显。
+- `TestConfigLinesQuoteATagThatWouldNotReadBackAsOne`：tag 的值里含逗号，或含某些软件显示成换行的字符时，配置回显给它加引号。
 - `TestPostWaysAreNamedAfterTheirSdk`：两种 POST 组合的对象名逐字比对。
 - `TestAFailedUploadIsNotRetried`：存储回 503 时，每种 SDK 的 PUT（`unsigned-trailer`）和 POST 都只发一次请求，并且到达存储的那个请求就是上传本身（PUT 或 POST），POST 之前没有别的请求。
 - `TestAFailedPostUploadsErrorIsOneLine`：POST 上传失败时，错误里带上存储的应答，并且只占一行（应答里的换行压成空格）；应答没有正文时错误只有状态。
@@ -161,4 +162,5 @@ Go 1.27 二进制路径：`/Users/gengyuanzhe/sdk/go1.27.1/bin/go`。
 ## 9. 工作流约定
 
 - 实现性改动遵循 TDD：先写失败测试，再实现，再跑测试，再 commit。
+- 请求里不加协议没有要求的东西（用户 2026-12-12 定）。例如 AWS 文档对 POST 表单的顺序只要求 `file` 在最后，就不要给其余字段排序。协议没有固定顺序的地方，测试用不依赖顺序的写法核对，例如把字段或 tag 读进 map 再比较。
 - `aws_chunked_uploader` 二进制已被上一级目录的 `.gitignore` 忽略，不要提交。
