@@ -139,14 +139,15 @@ repair_next_vid_marker_on_short_response: false # true=短响应触发时按 a/b
 
 ```
 # mode 2（BFS）
-[progress] scanned=12345 versions=12000 markers=678 list_failed=0 (q=42) latency_avg_ms=42.5 latency_max_ms=210.0 heap=128.5MiB
+[progress] worker=3 scanned=12345 versions=12000 markers=678 list_failed=0 (q=42) latency_avg_ms=42.5 latency_max_ms=210.0 heap=128.5MiB
 
 # mode 1（单流）
-[progress] scanned=12345 versions=12000 markers=678 list_failed=0 latency_avg_ms=42.5 latency_max_ms=210.0 heap=128.5MiB
+[progress] worker=0 scanned=12345 versions=12000 markers=678 list_failed=0 latency_avg_ms=42.5 latency_max_ms=210.0 heap=128.5MiB
 ```
 
 字段说明：
 
+- `worker`：打出这条进度行的 worker 的编号，从 0 起。mode 2 有 `list_concurrency` 个 worker 同时扫描，编号是 0 到 `list_concurrency-1`；mode 1 只有一个 worker，恒为 `worker=0`
 - `scanned` / `versions` / `markers` / `list_failed`：累计计数。`scanned = versions + delete_markers + common_prefixes`（mode 2 下行期主要是 common_prefix，叶子层主要是 version）；`versions` 仅普通版本（`<Version>` 标签，不含 delete marker）；`markers` 是 delete marker（`<DeleteMarker>` 标签）；两者按 XML 标签互斥，相加等于版本条目总数
 - `q`（mode 2）：BFS 队列长度——待扫的 prefix 数。宽桶百万级 common prefix 下会涨到几十万，是剩余工作量，不是并发请求数
 - `latency_avg_ms` / `latency_max_ms`：`ListObjectVersions` 在最近 `latency_window_sec` 秒窗口内的平均/最大时延（不是全局平均）
