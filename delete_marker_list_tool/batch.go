@@ -231,27 +231,27 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, stdout, stder
 	l := NewLister(bcfg, clients, out, &stats, progress)
 	listErr := l.Run(ctx, bucket, entries)
 	if listErr != nil {
+		// 列举为什么停下，写出来。mode 1 遇到失败的列举请求就停下，原因以前由 run 直接
+		// 返回给 main 打印，现在写在这里和桶的 run.log 里。
 		fmt.Fprintf(mwErr, "bucket %s: the listing stopped: %v\n", bucket, listErr)
-		if stats.Snapshot().ListFailed == 0 {
-			// 不是列举请求失败（那种情况失败的位置记在 list_failed.txt 里，可以接着扫），
-			// 而是列举根本没能开始。这个桶不是「没扫完」：不写 scan_status.txt，整批
-			// 停下来，把这个错误报出去。
-			out.FlushAndWait()
-			out.Close()
-			return bucketResult{}, fmt.Errorf("bucket %s: %w", bucket, listErr)
-		}
 	}
 
 	stats.SetTotalDuration(time.Since(start))
 	out.FlushAndWait()
-	out.Close()
+	// 结果先落到磁盘，再写 scan_status.txt：断电之后不会留下「状态是 ok、结果却不完整」
+	// 的桶。结果写不进去时（比如磁盘满了）不能写 ok：scan_status.txt 在替结果的完整性
+	// 作保证。
+	resultsErr := out.Sync()
+	if err := out.Close(); resultsErr == nil {
+		resultsErr = err
+	}
 
 	stats.PrintSummary(mwOut)
 
 	snap := stats.Snapshot()
-	status := statusOK
-	if listErr != nil || snap.ListFailed > 0 {
-		status = statusFailed
+	status, err := scanStatus(listErr, snap.ListFailed, resultsErr)
+	if err != nil {
+		return bucketResult{}, fmt.Errorf("bucket %s: %w", bucket, err)
 	}
 	if err := os.WriteFile(filepath.Join(bcfg.OutputDir, scanStatusName), []byte(status+"\n"), 0644); err != nil {
 		return bucketResult{}, fmt.Errorf("write %s: %w", scanStatusName, err)
@@ -262,6 +262,27 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, stdout, stder
 		Markers:    snap.DeleteMarkers,
 		ListFailed: snap.ListFailed,
 	}, nil
+}
+
+// scanStatus 决定一个桶这一轮的 scan_status.txt 写什么。
+//
+// 结果文件没有写好（resultsErr 非空）：什么都无法替结果作保证，返回这个错误，
+// 不写 scan_status.txt。
+// 有失败的列举请求：failed。失败的位置在 list_failed.txt 里，补扫可以从那里接着扫。
+// 没有失败的列举请求，列举也没有返回错误：ok。
+// 列举返回了错误，却没有失败的列举请求：这个错误不是列举失败（比如 mode 1 不能从
+// 多个位置开始，列举根本没能开始），返回它。
+func scanStatus(listErr error, listFailed int64, resultsErr error) (string, error) {
+	if resultsErr != nil {
+		return "", resultsErr
+	}
+	if listErr != nil && listFailed == 0 {
+		return "", listErr
+	}
+	if listErr != nil || listFailed > 0 {
+		return statusFailed, nil
+	}
+	return statusOK, nil
 }
 
 // removeFiles 删除 dir 里的这些文件。本来就不存在的跳过，其他错误包上文件名返回。

@@ -138,3 +138,35 @@ func TestWriteListFailedLog_WritesSlog(t *testing.T) {
 		}
 	}
 }
+
+// Close reports a write to delete_markers.txt that failed. The lines that did
+// not reach the file are lost, and a scan_status.txt that says ok is a promise
+// about that file.
+func TestCloseReportsAFailedWrite(t *testing.T) {
+	o, _ := newTestOutput(t)
+	o.WriteDeleteMarker("a.txt", "v1", "2026-11-13T15:30:00Z")
+	// The row is in the buffer of the writer. Its file is closed under it, so
+	// that writing the buffer out fails.
+	if err := o.deleteMarkerFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	o.FlushAndWait()
+	err := o.Close()
+	// 不是关闭文件时的报错：必须是写入本身失败的那一个。
+	if err == nil || !strings.HasPrefix(err.Error(), "delete_markers.txt: write ") {
+		t.Errorf("Close = %v, want the error of the write that failed", err)
+	}
+}
+
+// Sync makes the results reach the disk, and says so when they cannot.
+func TestSyncFailsWhenTheResultsCannotReachTheDisk(t *testing.T) {
+	o, _ := newTestOutput(t)
+	o.WriteDeleteMarker("a.txt", "v1", "2026-11-13T15:30:00Z")
+	o.FlushAndWait()
+	if err := o.deleteMarkerFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Sync(); err == nil {
+		t.Errorf("Sync = nil, want an error: the file of the results is closed")
+	}
+}

@@ -37,6 +37,11 @@ type Output struct {
 	listFailedCh    chan [3]string // {prefix, keyMarker, versionIDMarker}——原始形态，写时 escape
 
 	deleteMarkerFile *os.File
+	// flushErr 是 delete_markers.txt 的内容写到文件里时出的错（例如磁盘满了），
+	// bufio.Writer 记住第一次写入错误，最后一次 Flush 把它返回。writer goroutine 在
+	// 退出之前写它，所以要在 FlushAndWait 返回之后读。Close 把它报出来：调用方靠
+	// Close 的结果决定能不能说「这个桶的结果是完整的」。
+	flushErr          error
 	listFailedFile     *os.File
 	listFailedMu       sync.Mutex // 保护 listFailedFile 的 lazy open
 
@@ -109,7 +114,7 @@ func (o *Output) startWriter(file *os.File, ch chan [3]string, isListFailed bool
 				case row, ok := <-ch:
 					if !ok {
 						if w != nil {
-							w.Flush()
+							o.flushErr = w.Flush()
 						}
 						return
 					}
@@ -244,9 +249,22 @@ func (o *Output) FlushAndWait() {
 	o.wg.Wait()
 }
 
+// Sync 让 delete_markers.txt 里已经写出的内容落到磁盘上。先调 FlushAndWait：
+// 那之后 writer goroutine 已经退出，缓冲里的内容都交给了文件。
+func (o *Output) Sync() error {
+	if err := o.deleteMarkerFile.Sync(); err != nil {
+		return fmt.Errorf("write %s: %w", deleteMarkersName, err)
+	}
+	return nil
+}
+
 // Close 关闭底层文件。必须在 FlushAndWait 后调用。
 func (o *Output) Close() error {
 	var firstErr error
+	// 写入失败的错误排在最前面：它说明结果不完整，比关闭文件的错误要紧。
+	if o.flushErr != nil {
+		firstErr = fmt.Errorf("%s: %w", deleteMarkersName, o.flushErr)
+	}
 	if o.deleteMarkerFile != nil {
 		if err := o.deleteMarkerFile.Close(); err != nil && firstErr == nil {
 			firstErr = err

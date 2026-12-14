@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -640,5 +641,28 @@ func TestABucketWhoseListingStoppedSaysWhy(t *testing.T) {
 		if !strings.Contains(where.text, "the listing stopped") || !strings.Contains(where.text, "boom") {
 			t.Errorf("%s does not say why the listing stopped:\n%s", where.name, where.text)
 		}
+	}
+}
+
+// scan_status.txt says ok only for results that were written, and failed only
+// for a listing that has positions to go on from. An error of the listing
+// without a failed position is not a state of the bucket: it is returned.
+func TestScanStatusNeedsWrittenResults(t *testing.T) {
+	disk := errors.New("disk full")
+	if status, err := scanStatus(nil, 0, disk); status != "" || !errors.Is(err, disk) {
+		t.Errorf("scanStatus(nil, 0, disk full) = %q, %v; want no status and the error", status, err)
+	}
+	refused := errors.New("mode 1 does not support -retry (multiple prefixes)")
+	if status, err := scanStatus(refused, 0, nil); status != "" || !errors.Is(err, refused) {
+		t.Errorf("scanStatus(refused, 0, nil) = %q, %v; want no status and the error", status, err)
+	}
+	if status, err := scanStatus(refused, 1, nil); status != statusFailed || err != nil {
+		t.Errorf("scanStatus(refused, 1, nil) = %q, %v; want failed and no error", status, err)
+	}
+	if status, err := scanStatus(nil, 0, nil); status != statusOK || err != nil {
+		t.Errorf("scanStatus(nil, 0, nil) = %q, %v; want ok and no error", status, err)
+	}
+	if status, err := scanStatus(nil, 12, nil); status != statusFailed || err != nil {
+		t.Errorf("scanStatus(nil, 12, nil) = %q, %v; want failed and no error", status, err)
 	}
 }
