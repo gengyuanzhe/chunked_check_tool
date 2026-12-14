@@ -49,6 +49,11 @@ func logBatchf(w io.Writer, format string, args ...any) {
 
 func logTime() string { return time.Now().Format(logTimeFormat) }
 
+// errorOnOneLine 把错误信息里的换行换成空格：整批日志的一条记录只占一行。
+func errorOnOneLine(err error) string {
+	return strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\r\n", " "), "\n", " ")
+}
+
 // isHTTPResponse 报告 err 是不是存储给出的应答（例如 403、404）。
 // 没有得到应答时（存储地址连不上），SDK 也用同一个错误类型包起来，但里面的
 // StatusCode 是 0：有应答时它不会是 0。
@@ -123,7 +128,7 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 		case statusFailed:
 			logBatchf(blog, "bucket=%s failed markers=%d list_failed=%d", bkt, res.Markers, res.ListFailed)
 		default:
-			logBatchf(blog, "bucket=%s not_scanned err=%s", bkt, strings.ReplaceAll(res.Err.Error(), "\n", " "))
+			logBatchf(blog, "bucket=%s not_scanned err=%s", bkt, errorOnOneLine(res.Err))
 		}
 		results = append(results, res)
 	}

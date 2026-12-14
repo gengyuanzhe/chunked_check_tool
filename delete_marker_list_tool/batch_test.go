@@ -666,3 +666,46 @@ func TestScanStatusNeedsWrittenResults(t *testing.T) {
 		t.Errorf("scanStatus(nil, 12, nil) = %q, %v; want failed and no error", status, err)
 	}
 }
+
+// With the default output_dir_timestamp the directory of a run carries a time
+// that nobody knows beforehand. The error of the run names it, and -resume-dir
+// takes the directory from there.
+func TestRunResumeTakesTheDirectoryTheErrorNames(t *testing.T) {
+	f, srv := newFakeS3(t)
+	f.missing["cd"] = true
+	dir := t.TempDir()
+	body := "endpoints:\n  - " + srv.Listener.Addr().String() + "\nscheme: http\n" + accountsOf("ab", "cd") +
+		"list_type: 2\nmax_keys: 500\nlist_concurrency: 1\noutput_dir: " + filepath.Join(dir, "out") + "\n"
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(body), 0644); err != nil {
+		t.Fatal(err)
+	}
+	err := run(cfgPath, options{})
+	const advice = "to finish them run again with -resume-dir "
+	if err == nil || !strings.Contains(err.Error(), advice) {
+		t.Fatalf("run = %v, want an error that names the directory for -resume-dir", err)
+	}
+	runDir := err.Error()[strings.Index(err.Error(), advice)+len(advice):]
+	if !strings.HasPrefix(filepath.Base(runDir), "out_") {
+		t.Errorf("the error names %q, want a directory with a timestamp under %s", runDir, dir)
+	}
+	f.mu.Lock()
+	delete(f.missing, "cd")
+	f.reqs = nil
+	f.mu.Unlock()
+	if err := run(cfgPath, options{ResumeDir: runDir}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	for _, bkt := range []string{"ab", "cd"} {
+		if got := readTestFile(t, filepath.Join(runDir, bkt, scanStatusName)); got != "ok\n" {
+			t.Errorf("scan_status.txt of %s = %q, want \"ok\\n\"", bkt, got)
+		}
+	}
+}
+
+// A message that spans several lines takes one line in the log of the run.
+func TestErrorOnOneLine(t *testing.T) {
+	if got, want := errorOnOneLine(errors.New("first\nsecond\r\nthird")), "first second third"; got != want {
+		t.Errorf("errorOnOneLine = %q, want %q", got, want)
+	}
+}

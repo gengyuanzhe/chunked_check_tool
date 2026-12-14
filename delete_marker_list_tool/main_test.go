@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -166,6 +167,86 @@ func TestResolveEntries_BothEmptyIsRoot(t *testing.T) {
 	}
 	if len(out) != 1 || out[0].Prefix != "" {
 		t.Errorf("got %v, want [{Prefix:\"\"}]", out)
+	}
+}
+
+// The exit code tells a script how the run ended: 2 for arguments that are
+// wrong, 1 for a run that failed or left a bucket not ok, 0 when every bucket
+// it was asked for is ok.
+func TestExitCode(t *testing.T) {
+	f, srv := newFakeS3(t)
+	f.missing["cd"] = true
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ab", "cd"), dir)
+	cases := []struct {
+		name string
+		args []string
+		want int
+	}{
+		{"no config", nil, 2},
+		{"an unknown flag", []string{"-c", cfgPath, "-nope"}, 2},
+		{"a config that cannot be read", []string{"-c", filepath.Join(dir, "nope.yaml")}, 1},
+		{"a bucket that is not listed", []string{"-c", cfgPath, "-bkt", "zz"}, 1},
+		{"retry without the bucket", []string{"-c", cfgPath, "-retry", "r.txt"}, 1},
+		{"a bucket that was not scanned", []string{"-c", cfgPath, "-bkt", "cd"}, 1},
+		{"the bucket scanned is ok", []string{"-c", cfgPath, "-bkt", "ab"}, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			if got := runCommandLine(c.args, &stderr); got != c.want {
+				t.Errorf("runCommandLine(%q) = %d, want %d\nstderr:\n%s", c.args, got, c.want, stderr.String())
+			}
+		})
+	}
+}
+
+// -h prints the use of every flag and is not an error.
+func TestHelpIsNotAnError(t *testing.T) {
+	var stderr bytes.Buffer
+	if got := runCommandLine([]string{"-h"}, &stderr); got != 0 {
+		t.Errorf("runCommandLine(-h) = %d, want 0", got)
+	}
+	for _, name := range []string{"-bkt", "-prefix", "-retry", "-resume-dir"} {
+		if !strings.Contains(stderr.String(), name) {
+			t.Errorf("the help does not name %s:\n%s", name, stderr.String())
+		}
+	}
+}
+
+// Every flag reaches the run: -bkt narrows it to one bucket, -prefix and
+// -retry decide where the listing of a bucket starts.
+func TestCommandLineFlagsReachTheRun(t *testing.T) {
+	f, srv := newFakeS3(t)
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), twoAccounts, dir)
+	if got := runCommandLine([]string{"-c", cfgPath, "-bkt", "ef", "-prefix", "p/"}, &bytes.Buffer{}); got != 0 {
+		t.Fatalf("runCommandLine = %d, want 0", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out", "ab")); !os.IsNotExist(err) {
+		t.Errorf("-bkt ef did not keep ab from being scanned: %v", err)
+	}
+	for _, req := range f.requests() {
+		if req.List && req.Prefix != "p/" {
+			t.Errorf("a listing request started at %q, want p/", req.Prefix)
+		}
+	}
+	f.mu.Lock()
+	f.reqs = nil
+	f.mu.Unlock()
+	retryPath := filepath.Join(dir, "retry.txt")
+	writeFile(t, retryPath, "sub%2F\n")
+	if got := runCommandLine([]string{"-c", cfgPath, "-bkt", "gh", "-retry", retryPath}, &bytes.Buffer{}); got != 0 {
+		t.Fatalf("runCommandLine with -retry = %d, want 0", got)
+	}
+	var listed []string
+	for _, req := range f.requests() {
+		if req.List {
+			listed = append(listed, req.Bucket+":"+req.Prefix)
+		}
+	}
+	if got := strings.Join(listed, ","); got != "gh:sub/" {
+		t.Errorf("the listing requests were %s, want only the one of gh from sub/", got)
 	}
 }
 

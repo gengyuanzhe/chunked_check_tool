@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,24 +14,49 @@ import (
 // 不给 -bkt 时扫描配置里的所有桶。-prefix 和 -retry 是扫描的起点，两者互斥；
 // -retry 文件每行的格式（三字段均为 URL 编码态，读取时解码）：
 // prefix\x1fkeyMarker\x1fversionIdMarker（空 marker = 从第一页扫）。
+const usageLine = "usage: -c config.yaml [-bkt <bucket>] [-prefix <p> | -bkt <bucket> -retry <file>] [-resume-dir <dir>]"
+
 func main() {
-	cfgPath := flag.String("c", "", "config yaml path")
-	var opts options
-	flag.StringVar(&opts.OnlyBucket, "bkt", "", "scan only this bucket; it must be listed in accounts (default: every bucket)")
-	flag.StringVar(&opts.Prefix, "prefix", "", "list prefix of every bucket scanned (default empty = whole bucket)")
-	flag.StringVar(&opts.RetryPath, "retry", "", "list_failed.txt of the bucket named by -bkt: go on scanning that bucket from the failed positions in it (needs -bkt)")
-	flag.StringVar(&opts.ResumeDir, "resume-dir", "", "the directory of a run: finish the buckets in it that are not ok")
-	flag.Parse()
+	os.Exit(runCommandLine(os.Args[1:], os.Stderr))
+}
 
-	if *cfgPath == "" {
-		fmt.Fprintln(os.Stderr, "usage: -c config.yaml [-bkt <bucket>] [-prefix <p> | -bkt <bucket> -retry <file>]")
-		os.Exit(2)
+// runCommandLine 解析命令行参数并运行，返回进程的退出码：
+// 2 表示参数不对，1 表示运行报错或者有桶没扫完，0 表示要扫的桶都扫完了。
+// 加 -h 时打印每个参数的用法，返回 0。
+func runCommandLine(args []string, stderr io.Writer) int {
+	cfgPath, opts, err := parseCommandLine(args, stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintln(stderr, usageLine)
+		return 2
 	}
+	if err := run(cfgPath, opts); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	return 0
+}
 
-	if err := run(*cfgPath, opts); err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(1)
+// parseCommandLine 解析 args，返回配置文件的路径和其余参数。
+// 参数不对、或者没有给 -c 时返回错误。
+func parseCommandLine(args []string, stderr io.Writer) (cfgPath string, opts options, err error) {
+	fs := flag.NewFlagSet("delete_marker_list_tool", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&cfgPath, "c", "", "config yaml path")
+	fs.StringVar(&opts.OnlyBucket, "bkt", "", "scan only this bucket; it must be listed in accounts (default: every bucket)")
+	fs.StringVar(&opts.Prefix, "prefix", "", "list prefix of every bucket scanned (default empty = whole bucket)")
+	fs.StringVar(&opts.RetryPath, "retry", "", "list_failed.txt of the bucket named by -bkt: go on scanning that bucket from the failed positions in it (needs -bkt)")
+	fs.StringVar(&opts.ResumeDir, "resume-dir", "", "the directory of a run: finish the buckets in it that are not ok")
+	if err := fs.Parse(args); err != nil {
+		return "", options{}, err
 	}
+	if cfgPath == "" {
+		fmt.Fprintln(stderr, "error: -c is required")
+		return "", options{}, errors.New("-c is required")
+	}
+	return cfgPath, opts, nil
 }
 
 // options 是 -c 之外的命令行参数。

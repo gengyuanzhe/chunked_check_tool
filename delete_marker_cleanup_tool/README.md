@@ -82,7 +82,7 @@ latency_window_sec: 60              # 请求时延统计窗口秒数（progress 
 | `response_header_timeout` | int64 | `0` | 否 | 等响应头超时秒数；0=不限 |
 | `latency_window_sec` | int | `60` | 否 | 请求时延统计窗口秒数；progress 的 latency_avg_ms/max_ms 每该秒数重置 |
 
-**可直接复用 `delete_marker_list_tool` / `chunked_check_tool` 的 config.yaml**——本工具只读自己认识的字段，未识别字段（`list_type`、`list_concurrency`、`is_check`、`multipart_*`、`backup_*`、`encoding_type_url` 等）被 YAML 解析器忽略，不报错。
+**可直接复用 `chunked_check_tool` 的 config.yaml**——本工具只读自己认识的字段，未识别字段（`list_type`、`list_concurrency`、`is_check`、`multipart_*`、`backup_*`、`encoding_type_url` 等）被 YAML 解析器忽略，不报错。`delete_marker_list_tool` 的 `config.yaml` 不能直接拿来用：它把密钥写在 `accounts` 列表里，没有本工具要的最外层 `ak`、`sk`。
 
 ## 输入文件
 

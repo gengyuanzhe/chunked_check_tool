@@ -147,7 +147,7 @@ flowchart TD
 - HTTP transport 调优对齐 lister：`MaxIdleConnsPerHost: 32`、`IdleConnTimeout: 90s`、`dial_timeout` 默认 10s 兜底黑洞 IP、optional `ResponseHeaderTimeout`
 - `UsePathStyle: true`
 - 无 `-concurrency` flag（并发从 config 读），无 `-dry-run` / `-confirm` flag
-- 未知 YAML 字段被忽略——可复用 lister / chunked_check_tool 的 config.yaml
+- 未知 YAML 字段被忽略——可复用 chunked_check_tool 的 config.yaml；`delete_marker_list_tool` 的 config.yaml 不行，它的密钥写在 `accounts` 里，没有本工具要的最外层 `ak`、`sk`
 - 集成测试用 `//go:build integration` tag 隔离，env `MINIO_ENDPOINT` / `MINIO_AK` / `MINIO_SK` 三选一缺即 `t.Skip`
 
 ## 7. 遗留任务（已知未决/未来工作）

@@ -25,13 +25,13 @@
 
 | 文件 | 职责 |
 |---|---|
-| `main.go` | 命令行参数（`options`）、参数能不能一起用的检查（`checkOptions`）、`run`（读配置后交给 `runBatch`）、`resolveEntries`（`-prefix`/`-retry` 到扫描起点的转换）、配置快照打印（sk 掩码）。无信号处理器 |
+| `main.go` | 命令行参数的解析（`parseCommandLine`）和退出码（`runCommandLine`）、`options`、参数能不能一起用的检查（`checkOptions`）、`run`（读配置后交给 `runBatch`；用 `isRunDir` 认 `-resume-dir` 的目录）、`resolveEntries`（`-prefix`/`-retry` 到扫描起点的转换）、配置快照打印（sk 掩码）。无信号处理器 |
 | `config.go` | `Account` 和 `Config` 结构体、`LoadConfig`（YAML，带默认值 + 校验 + 时间戳后缀重写）、`validateAccounts`、`forBucket`（按桶取密钥和子目录）、`buckets`（按配置的顺序列出要扫的桶） |
 | `batch.go` | `runBatch`：按配置的顺序逐个桶调用 `scanBucket`，写整批目录的 `run.log`；`scanBucket`：一个桶的完整流程（检查桶、扫描、汇总），结束后写 `scan_status.txt`；`isHTTPResponse`：区分「存储给了应答」和「没有得到应答」；`resumeBucket`：补扫时按 `scan_status.txt` 决定一个桶是跳过、从 `list_failed.txt` 接着扫，还是删掉旧结果后从头扫；`clearBucketResults`：从头扫描之前删除桶目录里上一轮的结果文件 |
 | `s3client.go` | `S3Client`（s3.Client 包装）、`ListVersionsPage(ctx, bkt, prefix, recursive, keyMarker, versionIDMarker) (*VersionPage, error)`（page-at-a-time：每调一次返回一页 Version+DeleteMarker+CommonPrefixes）、`BucketExists`、`SetLogger`（cfg.DebugLog=true 时注入 Debug-level slog，打每次请求的 marker req/resp/err）。transport 调优对齐 chunked_check_tool |
-| `lister.go` | `Lister`：mode 1 单流 + mode 2 BFS 两种驱动；分页循环在 worker 内部（keyMarker/versionIDMarker 是局部变量，失败时即续传点）；不再有 `isCommonPrefix` 启发式（AWS SDK 按 XML 标签区分 Version/DeleteMarker/CommonPrefixes）；`recordListFailed` 从 `*awshttp.ResponseError` 提 StatusCode + reqID |
+| `lister.go` | `Lister`：mode 1 单流 + mode 2 BFS 两种驱动；分页循环在 worker 内部（keyMarker/versionIDMarker 是局部变量，失败时即续传点）；不再有 `isCommonPrefix` 启发式（AWS SDK 按 XML 标签区分 Version/DeleteMarker/CommonPrefixes）；`recordListFailed` 从 `*awshttp.ResponseError` 提 StatusCode + reqID；`checkEntries`：mode 1 只能有一个扫描起点，`Lister.Run` 和补扫都先用它检查 |
 | `queue.go` | 无界前缀队列（slice + mutex + cond），ctx-aware Pop，`SignalDone` 终止。对齐 chunked_check_tool/queue.go 形态，砍掉 Drain（无优雅退出） |
-| `output.go` | `Output`：两个 writer goroutine（delete_markers / list_failed）+ slog listLogger；`\x1f` 行分隔符；server 字段（key/versionID/markers）落盘前统一 `url.QueryEscape`（边界 B）；list_failed.txt 惰性 open；3 秒定时 flush |
+| `output.go` | `Output`：两个 writer goroutine（delete_markers / list_failed）+ slog listLogger；`\x1f` 行分隔符；server 字段（key/versionID/markers）落盘前统一 `url.QueryEscape`（边界 B）；list_failed.txt 惰性 open；3 秒定时 flush；`Close` 报出 `delete_markers.txt` 写入失败的错误，`Sync` 把它已经写出的内容落到磁盘 |
 | `stats.go` | atomic.Int64 计数器 + `StatsSnapshot` + `PrintSummary` |
 | `progress.go` | `ProgressPrinter`（per-worker 本地计数 + 阈值打印）+ `QueueSnapshot`（mode 2 队列/inflight 快照） |
 
@@ -56,10 +56,11 @@ flowchart TD
     Preflight -->|存储没有应答| Stop[整批停止并报错]
     Preflight -->|存储说桶不能用| NotScanned[记为没扫成]
     Preflight -->|能访问| Scan[扫描这个桶<br/>结果写进它的子目录]
-    Scan --> Status[结果文件写完后<br/>写 scan_status.txt]
-    Status --> Summary[打印这个桶的 summary]
-    Summary --> NotScanned
-    NotScanned --> Next
+    Scan --> Summary[打印这个桶的 summary]
+    Summary --> Status[结果写到磁盘之后<br/>写 scan_status.txt]
+    Status --> Recorded[记下这个桶这一轮的结果]
+    NotScanned --> Recorded
+    Recorded --> Next
     Next -->|没有| BatchSummary[整批汇总<br/>有桶不是 ok 就报错]
 ```
 
@@ -161,13 +162,15 @@ flowchart TD
 
 16. **每个桶的结果在自己的子目录里**：`<output_dir>_<时间戳>/<桶名>/`，里面的文件和单桶运行时一样。不同账户的桶不能写进同一个文件：结果行只记桶名，不记用的是哪组密钥。
 
-17. **`scan_status.txt` 在结果文件全部写完并关闭之后才写**：内容只有 `ok` 和 `failed`，文件不存在表示这一轮没有正常扫完。顺序反过来，补扫会把一个结果还没写完的桶当成扫完了。
+17. **`scan_status.txt` 在结果文件写到磁盘并关闭之后才写**：`Output.Sync` 先把结果落到磁盘，`Output.Close` 报出写入失败的错误，两者有一个出错，`scanBucket` 就返回错误、不写 `scan_status.txt`，整批停止（`scanStatus`）。内容只有 `ok` 和 `failed`，文件不存在表示这一轮没有正常扫完。顺序反过来，或者结果写不进去还写 `ok`，补扫会把一个结果不完整的桶当成扫完了。
 
 18. **检查桶时没有得到 HTTP 应答，整批停止；得到应答但存储说这个桶不能用，记为没扫成并继续下一个桶。** 区分办法在 `batch.go` 的 `isHTTPResponse`：没有得到应答时，SDK 的错误虽然也是 `*awshttp.ResponseError`，但里面的 `StatusCode` 是 0。
 
 19. **从头扫描一个桶之前，先删掉它目录里上一轮的三个结果文件**（`batch.go` 的 `clearBucketResults`：`delete_markers.txt`、`list_failed.txt`、`scan_status.txt`）。不删的话，从头扫一遍的结果会和旧的结果重复。**带 `-retry` 的运行不删**：它是接着扫，补到的结果追加在原来的文件后面。
 
-20. **`-resume-dir` 按每个桶的 `scan_status.txt` 决定它怎么扫**（`batch.go` 的 `resumeBucket`）：
+20. **`-resume-dir` 只接受一次运行的目录，并按每个桶的 `scan_status.txt` 决定它怎么扫**（`batch.go` 的 `resumeBucket`）。
+
+    目录由 `main.go` 的 `isRunDir` 认：`run.log` 里有账户列表。某个桶自己的目录里也有 `run.log`，给成它会报错；不报错的话，所有桶会被从头扫进那个桶的目录里。读出的失败位置先用 `checkEntries` 检查，通过了才删旧文件；不通过时桶目录里的文件都不动。
     - 是 `ok`：跳过。
     - 是 `failed`，并且 `list_failed.txt` 存在而且不是空文件：从文件里的位置接着扫，补到的结果追加在原来的文件后面；旧的 `list_failed.txt` 和 `scan_status.txt` 在开始前删除。
     - 其他情况（没有 `scan_status.txt`、内容不是这两个词、是 `failed` 但没有 `list_failed.txt` 或者它是空文件）：当作这一轮没有扫完，删掉旧的结果文件后从头扫。
@@ -175,6 +178,8 @@ flowchart TD
     把没扫完的桶当成扫完了，下游的删除工具就会漏掉这些删除标记，所以拿不准时一律从头扫。空文件不能当位置用：`readRetryEntries` 读一个空文件，得到的是「从整个桶的开头扫」。
 
 21. **`scan_status.txt` 的内容只有 `ok` 和 `failed` 两种。** 写它的代码只能写这两个词，读它的代码把别的写法都当作没有扫完。
+
+22. **列举返回了错误、却没有失败的列举请求时，整批停止并返回这个错误**（`scanStatus`）。这不是「有位置没扫到」，而是列举没能开始，例如 mode 1 给了多个起点。这时不写 `scan_status.txt`：记成 `failed` 会让补扫找不到可以接着扫的位置，只能从头重扫。
 
 ## 6. 约束
 
@@ -201,4 +206,6 @@ flowchart TD
 
 - 设计文档：`../docs/superpowers/specs/2026-11-12-delete-marker-list-tool-design.md`
 - 实现计划：`../docs/superpowers/plans/2026-11-12-delete-marker-list-tool.md`
+- 批量扫描的设计文档：`../docs/superpowers/specs/2026-12-14-list-tool-batch-scan-design.md`
+- 批量扫描的实现计划：`../docs/superpowers/plans/2026-12-14-list-tool-batch-scan.md`
 - chunked_check_tool AGENTS.md（约定参考）：`../chunked_check_tool/AGENTS.md`

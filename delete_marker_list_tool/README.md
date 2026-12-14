@@ -66,10 +66,10 @@ GOOS=linux GOARCH=arm64 go build -o delete_marker_list_arm64 .
 ./delete_marker_list_tool -c config.yaml -resume-dir out_20261214_103000
 ```
 
-后面的目录是那一轮运行生成的带时间戳的目录。补扫以当前的配置为准，结果写回这个目录。工具逐个桶查看它子目录里的 `scan_status.txt`：
+后面的目录是那一轮运行生成的带时间戳的目录。工具靠目录里的 `run.log` 中有账户列表来认它；给成别的目录会报错，包括某个桶自己的目录（它里面也有 `run.log`）。补扫以当前的配置为准，结果写回这个目录。工具逐个桶查看它子目录里的 `scan_status.txt`：
 
 - **`ok`**：跳过，不重扫。
-- **`failed`**：读出同目录 `list_failed.txt` 里的失败位置，只从这些位置往后扫，包括后面的页和这期间发现的子目录。补到的删除标记追加到这个桶原来的 `delete_markers.txt` 后面。开始之前，旧的 `list_failed.txt` 和 `scan_status.txt` 先删掉，补扫结束后留下的只有这一轮新的失败。
+- **`failed`**：读出同目录 `list_failed.txt` 里的失败位置，只从这些位置往后扫，包括后面的页和这期间发现的子目录。补到的删除标记追加到这个桶原来的 `delete_markers.txt` 后面。开始之前，旧的 `list_failed.txt` 和 `scan_status.txt` 先删掉，补扫结束后留下的只有这一轮新的失败。读出的位置在当前模式下没法开始时（mode 1 不能从多个位置开始），工具报错并停下，桶目录里的文件不动。
 - **没有 `scan_status.txt`**，或者它的内容不是 `ok`、`failed`（比如写到一半进程被杀）：这个桶这一轮没有扫完，从头扫。开始之前先删掉它目录里旧的 `delete_markers.txt` 和 `list_failed.txt`。
 
 补扫结束后如果还有桶不是 `ok`，再执行一次同样的命令。同一个位置反复失败时，这个桶目录下的 `list_failed.log` 记着每次失败的原因（HTTP 状态码、错误信息）。
@@ -86,11 +86,16 @@ GOOS=linux GOARCH=arm64 go build -o delete_marker_list_arm64 .
 ./delete_marker_list_tool -c config.yaml -bkt mybucket -retry out_20261214_103000/mybucket/list_failed.txt
 ```
 
-工具读出文件里的失败位置，从这些位置往后扫这个桶，之前扫过的部分不重复。它不删旧结果，补到的删除标记追加在原来的 `delete_markers.txt` 后面。要补的桶不止一个时用 `-resume-dir`，不用逐个执行 `-retry`。
+工具读出文件里的失败位置，从这些位置往后扫这个桶，之前扫过的部分不重复。它不删旧结果。补到的删除标记写到哪里，取决于 `output_dir_timestamp`：
+
+- **默认（`true`）**：每次运行新建一个带时间戳的目录。补到的结果写在新目录的 `<桶名>/delete_markers.txt` 里，和上一轮的结果不在一个文件里，要合并之后才能交给删除工具。
+- **`false`**：每次运行用同一个目录，补到的结果追加在原来的 `delete_markers.txt` 后面。
+
+只补一个桶、又想让补到的结果落回原来的文件，用 `-resume-dir <这一轮的目录> -bkt <桶名>`。要补的桶不止一个时也用 `-resume-dir`。
 
 `list_failed.txt` 每行的格式是 `prefix\x1fkeyMarker\x1fversionIdMarker`，三个字段都是 URL 编码的（`-retry` 读取时解码），所以 prefix 或 marker 里含 `\x1f`、换行这类字符也不会让一行断开。空 marker 表示从第一页扫。这个文件也可以自己写：每行一个目录名，例如 `photos%2F`。
 
-mode 1（单线程）下，这个文件只能有一行；失败的位置多于一个时，改用 `-resume-dir` 或 `-prefix`。
+mode 1（单线程）只能从一个位置开始，所以这个文件只能有一行。多于一行时工具报错并停下，提示改用 `-prefix`，这时桶目录里的文件不会被动。
 
 ## 配置
 
@@ -209,7 +214,7 @@ out_20261214_103000/
 - `scanned` / `versions` / `markers` / `list_failed`：累计计数。`scanned = versions + delete_markers + common_prefixes`（mode 2 下行期主要是 common_prefix，叶子层主要是 version）；`versions` 仅普通版本（`<Version>` 标签，不含 delete marker）；`markers` 是 delete marker（`<DeleteMarker>` 标签）；两者按 XML 标签互斥，相加等于版本条目总数
 - `q`（mode 2）：BFS 队列长度——待扫的 prefix 数。宽桶百万级 common prefix 下会涨到几十万，是剩余工作量，不是并发请求数
 - `latency_avg_ms` / `latency_max_ms`：`ListObjectVersions` 在最近 `latency_window_sec` 秒窗口内的平均/最大时延（不是全局平均）
-- `heap`：`runtime.MemStats.HeapInuse`（当前堆已分配含碎片，单位 MiB）。BFS 队列堆积是驻留内存，GC 回收不了——`heap` 涨到接近 OS / `GOMEMLIMIT` 上限时考虑 Ctrl-C 后 `-retry list_failed.txt` 续传
+- `heap`：`runtime.MemStats.HeapInuse`（当前堆已分配含碎片，单位 MiB）。BFS 队列堆积是驻留内存，GC 回收不了——`heap` 涨到接近 OS / `GOMEMLIMIT` 上限时考虑按 Ctrl-C 停下，之后用 `-resume-dir <这一轮的目录>` 补扫没扫完的桶
 
 **进度打印阈值**：worker 本地累积条目数（common_prefix + version 合计）每达到 `progress_interval` 时打一行。早期版本只算 version，10 层目录 + 1 个对象的桶在下行期长达数小时无 progress，现在把 common_prefix 也算进去避免静默。
 
@@ -247,7 +252,7 @@ less delete_markers.txt   # 看着字段黏在一起，但数据完整
 
 - 适合大桶并发扫描
 - 单前缀失败只记录不终止（写 `list_failed.txt` + `list_failed.log`），其他前缀继续扫
-- 已扫出的 marker 保留，失败靠整轮重跑补齐
+- 已扫出的 marker 保留，没扫到的位置用 `-resume-dir` 补扫
 
 ## 失败处理
 
@@ -256,12 +261,14 @@ less delete_markers.txt   # 看着字段黏在一起，但数据完整
 - **扫描前的检查没通过**（密钥写错、桶名写错等，存储回了 403 或 404）：这个桶什么都没扫。整批的 `run.log` 里记为 `not_scanned` 并写明原因，接着扫下一个桶。它没有 `scan_status.txt`。
 - **扫描途中有列举请求失败**（HTTP 5xx、传输层错误）：失败的位置记入这个桶的 `list_failed.txt`（一行是一个失败的位置）和 `list_failed.log`（详情含 HTTP code、S3 error code、req_id），其他位置继续扫，已经扫到的删除标记保留。这个桶的 `scan_status.txt` 是 `failed`。mode 1（单线程）遇到第一个失败就停下这个桶，结果同样是 `failed`。
 - **检查桶时存储地址连不上**（没有得到任何应答）：每个桶都会这样，所以整批停止并报错。
+- **列举没能开始**（例如 mode 1 下给了多个起点）：整批停止并报错。这个桶不写 `scan_status.txt`，它目录里的文件不动。
+- **结果文件写不进去**（例如磁盘满了）：整批停止并报错，这个桶不会记为 `ok`。`scan_status.txt` 是在结果文件写到磁盘之后才写的，它写的是 `ok` 就说明结果文件是完整的。
 - **进程被 Ctrl-C 或 kill -9 终止**：正在扫的那个桶没有 `scan_status.txt`，已经扫完的桶不受影响。已经写进结果文件的记录以整条为单位保留，丢的是最后几秒内的记录。
 
 **旧结果的处理**：
 
-- 不带 `-retry` 运行时，每个桶都从头扫。扫描之前会删掉这个桶目录里上一轮的 `delete_markers.txt`、`list_failed.txt` 和 `scan_status.txt`，所以结果文件里只有这一轮扫到的内容。用时间戳目录时每次运行都是新目录，删不到旧东西。
-- 带 `-retry` 的运行是接着扫，不删旧结果。补到的删除标记追加在原来的 `delete_markers.txt` 后面。
+- 不带 `-retry`、也不带 `-resume-dir` 运行时，每个桶都从头扫。扫描之前会删掉这个桶目录里上一轮的 `delete_markers.txt`、`list_failed.txt` 和 `scan_status.txt`，所以结果文件里只有这一轮扫到的内容。用时间戳目录时每次运行都是新目录，删不到旧东西。
+- 带 `-retry` 的运行是接着扫，不删旧结果。补到的删除标记写到哪里，见「`-retry`：只补一个桶」。
 
 ## 已知限制
 
