@@ -38,11 +38,6 @@ GOOS=linux GOARCH=arm64 go build -o delete_marker_list_arm64 .
 # mode 1 单流递归（小桶/调试用，config 里设 list_type: 1）
 ./delete_marker_list_tool -c config.yaml
 
-# 补齐场景：同目录追加跑多轮，结果自动并集
-# config 里设 output_dir_timestamp: false
-./delete_marker_list_tool -c config.yaml -bkt mybucket
-# （上一轮的 list_failed.txt 手动清理后重跑，结果文件追加）
-
 # 失败位置续扫：上一轮跑完后这个桶的 list_failed.txt 存在，
 # 把它当 retry 文件，只从失败的位置继续扫这个桶。与 -prefix 互斥。
 ./delete_marker_list_tool -c config.yaml -bkt mybucket -retry <prev_output_dir>/mybucket/list_failed.txt
@@ -239,13 +234,17 @@ less delete_markers.txt   # 看着字段黏在一起，但数据完整
 
 ## 失败处理
 
-**无重试、无断点、无优雅退出**：
+**一个桶出问题，不影响其他桶。工具不自己重试**，什么时候补由使用者决定：
 
-- 某前缀列举失败（HTTP 5xx / 传输层错误）→ 该前缀记入 `list_failed.txt`（一行=一个失败前缀）+ `list_failed.log`（slog 详情含 HTTP code / S3 error code / req_id），其他前缀继续扫，已扫出的 marker 保留
-- mode 1 单流中断 → 整个 `-prefix` 范围记一条失败，进程返回 error
-- 补齐方式：整轮重跑。`list_failed.txt` 为空（或文件不存在）即全桶扫完
-- 多轮结果并集：设 `output_dir_timestamp: false` 同目录追加跑，结果文件跨运行自动合并（重复行无害——下游删除按 version-id 幂等，删两次同一版本第二次空操作）
-- Ctrl-C / kill -9 直接终止进程；已 flush 的结果以整行为单位存续，丢的是尾部若干整行
+- **扫描前的检查没通过**（密钥写错、桶名写错等，存储回了 403 或 404）：这个桶什么都没扫。整批的 `run.log` 里记为 `not_scanned` 并写明原因，接着扫下一个桶。它没有 `scan_status.txt`。
+- **扫描途中有列举请求失败**（HTTP 5xx、传输层错误）：失败的位置记入这个桶的 `list_failed.txt`（一行是一个失败的位置）和 `list_failed.log`（详情含 HTTP code、S3 error code、req_id），其他位置继续扫，已经扫到的删除标记保留。这个桶的 `scan_status.txt` 是 `failed`。mode 1（单线程）遇到第一个失败就停下这个桶，结果同样是 `failed`。
+- **检查桶时存储地址连不上**（没有得到任何应答）：每个桶都会这样，所以整批停止并报错。
+- **进程被 Ctrl-C 或 kill -9 终止**：正在扫的那个桶没有 `scan_status.txt`，已经扫完的桶不受影响。已经写进结果文件的记录以整条为单位保留，丢的是最后几秒内的记录。
+
+**旧结果的处理**：
+
+- 不带 `-retry` 运行时，每个桶都从头扫。扫描之前会删掉这个桶目录里上一轮的 `delete_markers.txt`、`list_failed.txt` 和 `scan_status.txt`，所以结果文件里只有这一轮扫到的内容。用时间戳目录时每次运行都是新目录，删不到旧东西。
+- 带 `-retry` 的运行是接着扫，不删旧结果。补到的删除标记追加在原来的 `delete_markers.txt` 后面。
 
 ## 已知限制
 

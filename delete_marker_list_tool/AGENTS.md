@@ -157,6 +157,8 @@ flowchart TD
 
 18. **检查桶时没有得到 HTTP 应答，整批停止；得到应答但存储说这个桶不能用，记为没扫成并继续下一个桶。** 区分办法在 `batch.go` 的 `isHTTPResponse`：没有得到应答时，SDK 的错误虽然也是 `*awshttp.ResponseError`，但里面的 `StatusCode` 是 0。
 
+19. **从头扫描一个桶之前，先删掉它目录里上一轮的三个结果文件**（`batch.go` 的 `clearBucketResults`：`delete_markers.txt`、`list_failed.txt`、`scan_status.txt`）。不删的话，从头扫一遍的结果会和旧的结果重复。**带 `-retry` 的运行不删**：它是接着扫，补到的结果追加在原来的文件后面。
+
 ## 6. 约束
 
 - 单 `package main`，独立 `go.mod`，与 chunked_check_tool / list_only 平级

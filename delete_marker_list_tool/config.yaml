@@ -38,8 +38,8 @@ output_dir: ./out
 # 是否在 output_dir 名字后追加 _YYYYMMDD_HHMMSS 同级后缀
 # （./out → ./out_20260908_175201，不是 ./out/_<stamp> 子目录）。
 # true（默认）= 每次运行落到独立目录，结果互不混写；
-# false = 固定使用 output_dir 原样路径，多轮跑结果同目录追加并集
-# （补齐场景用：list_failed.txt 清理后重跑，delete_markers.txt 跨运行合并）
+# false = 固定使用 output_dir 原样路径。再次运行时每个桶都从头扫，
+# 桶目录里上一轮的结果文件会先被删掉
 output_dir_timestamp: true
 
 # 进度打印阈值（处理条目数 = common_prefix + version 合计，约，性能优先不要求精确）

@@ -18,6 +18,10 @@ const (
 	// scanStatusName 是每个桶目录里记录这一轮扫描结果的文件。
 	scanStatusName = "scan_status.txt"
 
+	// 桶目录里另外两个结果文件的名字，由 output.go 创建。
+	deleteMarkersName = "delete_markers.txt"
+	listFailedName    = "list_failed.txt"
+
 	// scan_status.txt 只有下面两种内容。
 	statusOK     = "ok"     // 扫完了，没有失败的列举请求
 	statusFailed = "failed" // 扫完了，但有列举请求失败
@@ -83,6 +87,13 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 	var results []bucketResult
 	for _, bkt := range buckets {
 		logBatchf(blog, "bucket=%s start", bkt)
+		// 从头扫描（没有给 -retry）：先删掉这个桶目录里上一轮的结果文件。
+		// 带 -retry 是接着扫，上一轮扫到的结果要留着。
+		if opts.RetryPath == "" {
+			if err := clearBucketResults(filepath.Join(cfg.OutputDir, bkt)); err != nil {
+				return err
+			}
+		}
 		entries, err := resolveEntries(opts.Prefix, opts.RetryPath)
 		if err != nil {
 			return err
@@ -225,4 +236,21 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, stdout, stder
 		Markers:    snap.DeleteMarkers,
 		ListFailed: snap.ListFailed,
 	}, nil
+}
+
+// removeFiles 删除 dir 里的这些文件。本来就不存在的跳过，其他错误包上文件名返回。
+func removeFiles(dir string, names ...string) error {
+	for _, name := range names {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove %s: %w", filepath.Join(dir, name), err)
+		}
+	}
+	return nil
+}
+
+// clearBucketResults 删除 bucketDir 里上一轮的三个结果文件：delete_markers.txt、
+// list_failed.txt 和 scan_status.txt。从头扫描一个桶之前调用，这样这个桶的结果
+// 文件里只有这一轮扫到的内容。list_failed.log 是诊断记录，不删。
+func clearBucketResults(bucketDir string) error {
+	return removeFiles(bucketDir, deleteMarkersName, listFailedName, scanStatusName)
 }

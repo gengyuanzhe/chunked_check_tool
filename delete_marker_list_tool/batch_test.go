@@ -292,3 +292,91 @@ func TestRunStopsWhenTheStorageCannotBeReached(t *testing.T) {
 		t.Errorf("cd was started although the storage cannot be reached: %v", err)
 	}
 }
+
+// Listing requests of a bucket fail: the bucket ends as failed, its
+// list_failed.txt names where to go on, the other buckets are not held up,
+// and the run ends with an error.
+func TestRunBucketWithFailedListingsIsFailed(t *testing.T) {
+	for _, listType := range []string{"1", "2"} {
+		t.Run("list_type "+listType, func(t *testing.T) {
+			f, srv := newFakeS3(t)
+			f.fail["bad"] = true
+			dir := t.TempDir()
+			body := "endpoints:\n  - " + srv.Listener.Addr().String() + "\nscheme: http\n" +
+				accountsOf("good", "bad") + "list_type: " + listType + "\nmax_keys: 500\nlist_concurrency: 1\n" +
+				"output_dir: " + filepath.Join(dir, "out") + "\noutput_dir_timestamp: false\n"
+			cfgPath := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(cfgPath, []byte(body), 0644); err != nil {
+				t.Fatal(err)
+			}
+			err := run(cfgPath, options{})
+			if err == nil || !strings.Contains(err.Error(), "1 of 2 buckets are not ok") {
+				t.Fatalf("run = %v, want an error that says one of two buckets is not ok", err)
+			}
+			bad := filepath.Join(dir, "out", "bad")
+			if got := readTestFile(t, filepath.Join(bad, scanStatusName)); got != "failed\n" {
+				t.Errorf("scan_status.txt of bad = %q, want \"failed\\n\"", got)
+			}
+			if got := readTestFile(t, filepath.Join(bad, listFailedName)); got != "\x1f\x1f\n" {
+				t.Errorf("list_failed.txt of bad = %q, want one row for the root prefix", got)
+			}
+			if got := readTestFile(t, filepath.Join(dir, "out", "good", scanStatusName)); got != "ok\n" {
+				t.Errorf("scan_status.txt of good = %q, want \"ok\\n\"", got)
+			}
+			log := readTestFile(t, filepath.Join(dir, "out", "run.log"))
+			if want := "bucket=bad failed markers=0 list_failed=1"; !strings.Contains(log, want) {
+				t.Errorf("the run.log of the run has no line with %q:\n%s", want, log)
+			}
+		})
+	}
+}
+
+// A run that scans a bucket from the top into a directory that already holds
+// its results removes them first: one bucket's file holds one scan.
+func TestRunFromTheTopReplacesOldResults(t *testing.T) {
+	_, srv := newFakeS3(t)
+	dir := t.TempDir()
+	ab := filepath.Join(dir, "out", "ab")
+	writeFile(t, filepath.Join(ab, deleteMarkersName), "old\n")
+	writeFile(t, filepath.Join(ab, listFailedName), "\x1f\x1f\n")
+	writeFile(t, filepath.Join(ab, scanStatusName), "failed\n")
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ab"), dir)
+	if err := run(cfgPath, options{}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got, want := readTestFile(t, filepath.Join(ab, deleteMarkersName)), markerRow("ab"); got != want {
+		t.Errorf("delete_markers.txt of ab = %q, want only the row of this scan %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(ab, listFailedName)); !os.IsNotExist(err) {
+		t.Errorf("the old list_failed.txt of ab is still there: %v", err)
+	}
+}
+
+// -retry goes on from a file of failed positions: what was scanned before it
+// stays in the results.
+func TestRunRetryAppendsWithOutDeletingOldResults(t *testing.T) {
+	_, srv := newFakeS3(t)
+	dir := t.TempDir()
+	bucketDir := filepath.Join(dir, "out", "testbucket")
+	writeFile(t, filepath.Join(bucketDir, deleteMarkersName), "testbucket\x1fold.txt\x1fdm-old\n")
+	writeFile(t, filepath.Join(dir, "retry.txt"), "sub%2F\n")
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), testAccounts, dir)
+	if err := run(cfgPath, options{OnlyBucket: "testbucket", RetryPath: filepath.Join(dir, "retry.txt")}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	want := "testbucket\x1fold.txt\x1fdm-old\n" + markerRow("testbucket")
+	if got := readTestFile(t, filepath.Join(bucketDir, deleteMarkersName)); got != want {
+		t.Errorf("delete_markers.txt = %q, want %q", got, want)
+	}
+}
+
+// writeFile 把 content 写到 path，需要的目录一并建出来。
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
