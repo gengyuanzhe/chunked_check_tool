@@ -145,6 +145,8 @@ flowchart TD
 
 14. **`-retry` 是 next-marker 页级续传**：每行格式 `prefix\x1fkeyMarker\x1fversionIdMarker`（三字段均为 URL 编码态，读取时 `parseRetryLine` 解码）——失败 prefix 已扫完的最后一页的 next-marker 被写入 `list_failed.txt`，retry 时从该 marker 起续扫（不重扫已扫页）。`list_failed.txt` 行格式：`<编码prefix>\x1f<编码keyMarker>\x1f<编码versionIdMarker>\n`，三个 marker 都空 = 从第一页扫（含 root prefix）。prefix/markers 含 `\x1f`/`\n` 等撕裂字符无碍——文件恒为编码态，行结构不会破。`ListVersionsPage` 是 page-at-a-time：worker 分页循环里 `keyMarker`/`versionIDMarker` 是局部变量，失败时它们的值就是这次失败请求用的 marker = 续传点，直接 `recordListFailed(prefix, keyMarker, versionIDMarker, err)`——无 channel、无时序依赖、不可能丢 marker。
 
+15. **密钥只从 `accounts` 读**：配置里的 `accounts` 列表每项是一组 `ak`、`sk` 和它的 `buckets`，工具按列表的顺序逐个桶扫描。`Config.AK`、`Config.SK` 不对应任何配置项（yaml 标签是 `-`），由 `Config.forBucket` 按桶所属的账户填入。启动时检查四件事：列表至少一项；每项的 `ak`、`sk`、`buckets` 都填了；桶名能当目录名；同一个桶名只出现一次。桶名是结果子目录的名字，重名会让两组密钥的结果混在一起。
+
 ## 6. 约束
 
 - 单 `package main`，独立 `go.mod`，与 chunked_check_tool / list_only 平级
@@ -152,7 +154,7 @@ flowchart TD
 - `UsePathStyle: true`（ip:port 节点更安全，避免 DNS 子域）
 - 无 `-resume` / `-nextmarker` / `-check-file` / `-list-file` / `-backup-file` flag
 - `list_type` **必须显式配置**（1 或 2），不给默认值——模式选择是正确性关键，按"校验类参数默认零值+强制显式配置"原则不设默认（与 chunked_check_tool 不同，那里 list_type 默认 2）
-- 未知 YAML 字段被忽略——可复用 chunked_check_tool 的 config.yaml
+- 未知 YAML 字段被忽略；`accounts` 必填，`chunked_check_tool` 的 `config.yaml` 里没有它
 
 ## 7. 遗留任务（已知未决/未来工作）
 

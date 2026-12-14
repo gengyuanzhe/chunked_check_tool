@@ -66,6 +66,12 @@ func run(cfgPath, bucket string, entries []RetryEntry) error {
 	if err != nil {
 		return err
 	}
+	// 密钥写在 accounts 里：用 bucket 所属账户的那一组。
+	bcfg := cfg.forBucket(bucket)
+	if bcfg.AK == "" {
+		return fmt.Errorf("bucket %q is not listed in accounts", bucket)
+	}
+	cfg.AK, cfg.SK = bcfg.AK, bcfg.SK
 
 	if err := os.MkdirAll(cfg.OutputDir, 0755); err != nil {
 		return fmt.Errorf("mkdir output: %w", err)

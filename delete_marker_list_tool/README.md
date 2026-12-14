@@ -86,8 +86,13 @@ endpoints:
   - 10.0.0.1:9000
   - 10.0.0.2:9000
 scheme: http                        # http 或 https（后者忽略证书校验）
-ak: <access-key>
-sk: <secret-key>
+accounts:                           # 每个账户一组 AK/SK，下面列出它的桶；工具按这里的顺序逐个桶扫描
+  - ak: <access-key-1>
+    sk: <secret-key-1>
+    buckets: [ab, cd, ef]
+  - ak: <access-key-2>
+    sk: <secret-key-2>
+    buckets: [gh]
 list_type: 2                        # 1=单流递归, 2=BFS delimiter 并发（必须显式设，不给默认值）
 list_concurrency: 8                 # mode 2 的 worker 数；mode 1 忽略
 output_dir: ./out                   # 输出目录
@@ -106,7 +111,7 @@ repair_next_vid_marker_on_short_response: false # true=短响应触发时按 a/b
 |---|---|---|---|---|
 | `endpoints` | []string | — | 是（≥1） | ip:port 列表（mode 2 worker 轮询绑） |
 | `scheme` | string | `http` | 否 | `https` 时 `InsecureSkipVerify=true` |
-| `ak` / `sk` | string | — | 是 | 静态签名凭证；sk 在 run.log 掩码为 `***` |
+| `accounts` | []account | — | 是（≥1） | 每项有 `ak`、`sk`、`buckets`；sk 在 run.log 掩码为 `***`。同一个桶名在列表里只能出现一次。桶名要能当目录名：不含 `/`，也不是 `.` 或 `..` |
 | `list_type` | int | — | 是 | **必须显式设**：1=单流递归，2=BFS delimiter 并发；不给默认值（正确性关键） |
 | `list_concurrency` | int | `8` | 否 | mode 2 的 worker 数；mode 1 忽略 |
 | `output_dir` | string | `.` | 否 | 输出目录 |
@@ -120,7 +125,7 @@ repair_next_vid_marker_on_short_response: false # true=短响应触发时按 a/b
 | `encoding_type_url` | bool | `false` | 否 | true=请求带 `EncodingType=url`，wire 上 server 字段 URL 编码（防 `\x1f` 等 XML 1.0 非法控制字符撕裂反序列化），s3client 出口解码回原始形态。**只影响协议层**——记录文件的编码与它无关（写侧无条件 `url.QueryEscape`，读取侧无条件 `url.QueryUnescape`）。false=wire 不编码，含 `\x1f` 的 key 会让整页 XML 解析失败进 `list_failed.txt` |
 | `repair_next_vid_marker_on_short_response` | bool | `false` | 否 | true=短响应触发时按 a/b/c 规则修复 `NextVersionIdMarker`。触发条件：`IsTruncated=true` 且本页条目数（Version+DeleteMarker+CommonPrefix）< `max_keys`——矛盾状态，常预示服务端翻页 quirk。三分支按 `NextVersionIdMarker` 内容分派：a. 非整数（`""` / `"null"` / 真实 version-id）不动；b. 整数 `0` 改写为 `"null"`（覆盖 CommonPrefix 作 NextKeyMarker 的情况——目录无版本概念，version-id 恒为 `0`/`null`）；c. 非 0 整数 → 用本页尾条目（解码态 key 最大者）的 VersionID 覆盖，前提是本页尾 key 与 `NextKeyMarker` 解码后一致，不一致不动。改写命中时 `list_failed.log` 打 Warn，`list_failed.txt` 记录的是改写后的值 |
 
-**可直接复用 chunked_check_tool 的 config.yaml**——本工具只读自己认识的字段，未识别字段（`is_check`、`multipart_*`、`backup_*`、`check_concurrency` 等）被 YAML 解析器忽略，不报错。
+本工具只读自己认识的字段，未识别字段（`is_check`、`multipart_*`、`backup_*`、`check_concurrency` 等）被 YAML 解析器忽略，不报错。`accounts` 是必填的，`chunked_check_tool` 的 `config.yaml` 里没有它，不能直接拿来用。
 
 ## 输出文件
 

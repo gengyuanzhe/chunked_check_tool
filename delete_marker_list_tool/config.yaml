@@ -1,11 +1,11 @@
 # delete_marker_list_tool 配置模板
 # 用法:
-#   ./delete_marker_list_tool -c config.yaml -bkt <bucket> [-prefix <p>]
+#   ./delete_marker_list_tool -c config.yaml [-bkt <bucket>] [-prefix <p>]
 #
 # 枚举多版本桶内所有 delete marker（删除标记），输出 delete_markers.txt
 # 供下游删除工具消费。本工具只读不删。
 #
-# 可直接复用 chunked_check_tool 的 config.yaml——本工具只读自己认识的字段，
+# 本工具只读自己认识的字段。accounts 是必填的，chunked_check_tool 的 config.yaml 里没有它，
 # 未识别字段（is_check、multipart_*、backup_*、check_concurrency 等）被忽略。
 
 # S3 节点 ip:port 列表，至少 1 个；mode 2 多个节点做轮询绑定（无 NodePool 隔离）
@@ -16,9 +16,12 @@ endpoints:
 # http 或 https；https 时忽略证书校验（InsecureSkipVerify=true）
 scheme: http
 
-# AK/SK；sk 在 run.log 里掩码为 ***
-ak: <access-key>
-sk: <secret-key>
+# 账户列表：每项是一组 AK/SK 和它下面的桶。工具按这里的顺序逐个桶扫描。
+# 桶名在列表里只能出现一次。sk 在 run.log 里掩码为 ***
+accounts:
+  - ak: <access-key>
+    sk: <secret-key>
+    buckets: [<bucket>]
 
 # 列举模式（必须显式配置，不给默认值——正确性关键）：
 #   1 = 单并发多版本列举：单 goroutine 消费 recursive 版本化流，适合小桶/调试

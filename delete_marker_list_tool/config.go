@@ -10,13 +10,22 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Config 是 delete_marker_list_tool 的配置子集。可复用 chunked_check_tool
-// 的 config.yaml（未知字段会被 yaml.v3 忽略），工具只读取自己认识的字段。
+// Account 是一个账户：一组密钥和它下面的桶。
+type Account struct {
+	AK      string   `yaml:"ak"`
+	SK      string   `yaml:"sk"`
+	Buckets []string `yaml:"buckets"`
+}
+
+// Config 是 delete_marker_list_tool 的配置。工具只读取自己认识的字段，未知字段
+// 会被 yaml.v3 忽略；accounts 是必填的，chunked_check_tool 的 config.yaml 里没有它。
 type Config struct {
 	Endpoints              []string `yaml:"endpoints"`
 	Scheme                 string   `yaml:"scheme"`
-	AK                     string   `yaml:"ak"`
-	SK                     string   `yaml:"sk"`
+	// AK、SK 不从配置文件读：批量执行时由 forBucket 按桶所属的账户填入。
+	AK                     string   `yaml:"-"`
+	SK                     string   `yaml:"-"`
+	Accounts               []Account `yaml:"accounts"`
 	ListType               int      `yaml:"list_type"`
 	ListConcurrency         int      `yaml:"list_concurrency"`
 	OutputDir               string   `yaml:"output_dir"`
@@ -97,8 +106,8 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.Scheme != "http" && cfg.Scheme != "https" {
 		return nil, fmt.Errorf("config: scheme must be http or https, got %q", cfg.Scheme)
 	}
-	if cfg.AK == "" || cfg.SK == "" {
-		return nil, fmt.Errorf("config: ak and sk are required")
+	if err := validateAccounts(cfg.Accounts); err != nil {
+		return nil, err
 	}
 	if cfg.ListType != 1 && cfg.ListType != 2 {
 		return nil, fmt.Errorf("config: list_type must be 1 or 2, got %d", cfg.ListType)
@@ -143,4 +152,60 @@ func applyTimestampSuffix(dir string) string {
 // helper 用于测试：返回不带时间戳的 base 名，校验同级后缀形式。
 func outputDirBase(dir string) string {
 	return filepath.Base(dir)
+}
+
+// validateAccounts 检查 accounts 列表：至少一项；每一项的 ak、sk、buckets 都填了；
+// 桶名能当目录名（每个桶的结果放在以桶名命名的子目录里）；同一个桶名只出现一次。
+func validateAccounts(accounts []Account) error {
+	if len(accounts) == 0 {
+		return fmt.Errorf("config: accounts must have at least one entry")
+	}
+	seen := make(map[string]bool)
+	for i, a := range accounts {
+		if a.AK == "" || a.SK == "" || len(a.Buckets) == 0 {
+			return fmt.Errorf("config: accounts[%d]: ak, sk and buckets are required", i)
+		}
+		for _, bkt := range a.Buckets {
+			if bkt == "" || bkt == "." || bkt == ".." || strings.ContainsAny(bkt, `/\`) {
+				return fmt.Errorf("config: bucket %q cannot be used as a directory name", bkt)
+			}
+			if seen[bkt] {
+				return fmt.Errorf("config: bucket %q is listed more than once", bkt)
+			}
+			seen[bkt] = true
+		}
+	}
+	return nil
+}
+
+// forBucket 返回扫描 bucket 时用的配置：密钥取自 bucket 所属的账户，输出目录是
+// 整批的目录（cfg.OutputDir）下以桶名命名的子目录，不再加时间戳。其余配置项不变。
+func (cfg *Config) forBucket(bucket string) *Config {
+	bcfg := *cfg
+	for _, a := range cfg.Accounts {
+		for _, b := range a.Buckets {
+			if b == bucket {
+				bcfg.AK, bcfg.SK = a.AK, a.SK
+			}
+		}
+	}
+	bcfg.OutputDir = filepath.Join(cfg.OutputDir, bucket)
+	bcfg.OutputDirTimestamp = false
+	return &bcfg
+}
+
+// buckets 按配置里的顺序返回所有桶；only 非空时只返回它，它不在配置里时报错。
+func (cfg *Config) buckets(only string) ([]string, error) {
+	var out []string
+	for _, a := range cfg.Accounts {
+		for _, b := range a.Buckets {
+			if only == "" || b == only {
+				out = append(out, b)
+			}
+		}
+	}
+	if only != "" && len(out) == 0 {
+		return nil, fmt.Errorf("bucket %q is not listed in accounts", only)
+	}
+	return out, nil
 }
