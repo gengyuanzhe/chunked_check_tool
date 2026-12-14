@@ -1,6 +1,7 @@
 # delete_marker_list_tool 配置模板
 # 用法:
 #   ./delete_marker_list_tool -c config.yaml [-bkt <bucket>] [-prefix <p>]
+#   ./delete_marker_list_tool -c config.yaml -resume-dir <run_dir>   # 补扫这一轮没扫完的桶
 #
 # 枚举多版本桶内所有 delete marker（删除标记），输出 delete_markers.txt
 # 供下游删除工具消费。本工具只读不删。

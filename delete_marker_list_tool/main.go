@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -18,6 +19,7 @@ func main() {
 	flag.StringVar(&opts.OnlyBucket, "bkt", "", "scan only this bucket; it must be listed in accounts (default: every bucket)")
 	flag.StringVar(&opts.Prefix, "prefix", "", "list prefix of every bucket scanned (default empty = whole bucket)")
 	flag.StringVar(&opts.RetryPath, "retry", "", "list_failed.txt of the bucket named by -bkt: go on scanning that bucket from the failed positions in it (needs -bkt)")
+	flag.StringVar(&opts.ResumeDir, "resume-dir", "", "the directory of a run: finish the buckets in it that are not ok")
 	flag.Parse()
 
 	if *cfgPath == "" {
@@ -35,12 +37,22 @@ func main() {
 type options struct {
 	OnlyBucket string // -bkt；空 = 配置里的所有桶
 	Prefix     string // -prefix
-	RetryPath  string // -retry
+	RetryPath  string // -retry：某一个桶的 list_failed.txt
+	ResumeDir  string // -resume-dir：一次运行的目录，补扫里面没扫完的桶
 }
 
 // checkOptions 检查参数能不能一起用。一个 retry 文件只属于一个桶，所以 -retry
-// 要和 -bkt 一起给；它和 -prefix 都是扫描的起点，不能同时给。
+// 要和 -bkt 一起给；它和 -prefix 都是扫描的起点，不能同时给。-resume-dir 的
+// 扫描起点由每个桶自己的结果决定，所以它和 -prefix、-retry 都不能一起用。
 func checkOptions(opts options) error {
+	if opts.ResumeDir != "" {
+		if opts.Prefix != "" {
+			return fmt.Errorf("-resume-dir and -prefix cannot be used together")
+		}
+		if opts.RetryPath != "" {
+			return fmt.Errorf("-resume-dir and -retry cannot be used together")
+		}
+	}
 	if opts.RetryPath == "" {
 		return nil
 	}
@@ -61,6 +73,17 @@ func run(cfgPath string, opts options) error {
 	cfg, err := LoadConfig(cfgPath)
 	if err != nil {
 		return err
+	}
+	// 补扫的结果写回那一次运行的目录，不新建带时间戳的目录。
+	if opts.ResumeDir != "" {
+		info, err := os.Stat(opts.ResumeDir)
+		if err != nil || !info.IsDir() {
+			return fmt.Errorf("-resume-dir %s: not a directory", opts.ResumeDir)
+		}
+		if _, err := os.Stat(filepath.Join(opts.ResumeDir, "run.log")); err != nil {
+			return fmt.Errorf("-resume-dir %s: not the directory of a run (it has no run.log)", opts.ResumeDir)
+		}
+		cfg.OutputDir = opts.ResumeDir
 	}
 	return runBatch(cfg, opts, os.Stdout, os.Stderr)
 }

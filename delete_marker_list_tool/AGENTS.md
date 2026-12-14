@@ -6,6 +6,8 @@
 
 本工具是删除清理的**前置侦察**：扫全桶多版本列举，把所有 delete marker 落盘成 `delete_markers.txt`。下游工具（另行实现）读取该文件，逐条执行 `DeleteObject(bucket, key, VersionId)` 完成真正删除。
 
+配置里可以写多个账户，每个账户有多个桶。一次运行按配置的顺序把它们扫完，每个桶的结果放在自己的子目录里；没扫完的桶用 `-resume-dir` 补扫。设计文档：`../docs/superpowers/specs/2026-12-14-list-tool-batch-scan-design.md`
+
 **本工具只读不删**。不做内容校验、不做备份、不做多段探测——这些是 chunked_check_tool 的职责。
 
 设计文档：`../docs/superpowers/specs/2026-11-12-delete-marker-list-tool-design.md`
@@ -25,7 +27,7 @@
 |---|---|
 | `main.go` | 命令行参数（`options`）、参数能不能一起用的检查（`checkOptions`）、`run`（读配置后交给 `runBatch`）、`resolveEntries`（`-prefix`/`-retry` 到扫描起点的转换）、配置快照打印（sk 掩码）。无信号处理器 |
 | `config.go` | `Account` 和 `Config` 结构体、`LoadConfig`（YAML，带默认值 + 校验 + 时间戳后缀重写）、`validateAccounts`、`forBucket`（按桶取密钥和子目录）、`buckets`（按配置的顺序列出要扫的桶） |
-| `batch.go` | `runBatch`：按配置的顺序逐个桶调用 `scanBucket`，写整批目录的 `run.log`；`scanBucket`：一个桶的完整流程（检查桶、扫描、汇总），结束后写 `scan_status.txt`；`isHTTPResponse`：区分「存储给了应答」和「没有得到应答」 |
+| `batch.go` | `runBatch`：按配置的顺序逐个桶调用 `scanBucket`，写整批目录的 `run.log`；`scanBucket`：一个桶的完整流程（检查桶、扫描、汇总），结束后写 `scan_status.txt`；`isHTTPResponse`：区分「存储给了应答」和「没有得到应答」；`resumeBucket`：补扫时按 `scan_status.txt` 决定一个桶是跳过、从 `list_failed.txt` 接着扫，还是删掉旧结果后从头扫；`clearBucketResults`：从头扫描之前删除桶目录里上一轮的结果文件 |
 | `s3client.go` | `S3Client`（s3.Client 包装）、`ListVersionsPage(ctx, bkt, prefix, recursive, keyMarker, versionIDMarker) (*VersionPage, error)`（page-at-a-time：每调一次返回一页 Version+DeleteMarker+CommonPrefixes）、`BucketExists`、`SetLogger`（cfg.DebugLog=true 时注入 Debug-level slog，打每次请求的 marker req/resp/err）。transport 调优对齐 chunked_check_tool |
 | `lister.go` | `Lister`：mode 1 单流 + mode 2 BFS 两种驱动；分页循环在 worker 内部（keyMarker/versionIDMarker 是局部变量，失败时即续传点）；不再有 `isCommonPrefix` 启发式（AWS SDK 按 XML 标签区分 Version/DeleteMarker/CommonPrefixes）；`recordListFailed` 从 `*awshttp.ResponseError` 提 StatusCode + reqID |
 | `queue.go` | 无界前缀队列（slice + mutex + cond），ctx-aware Pop，`SignalDone` 终止。对齐 chunked_check_tool/queue.go 形态，砍掉 Drain（无优雅退出） |
@@ -44,7 +46,13 @@ flowchart TD
     LoadCfg --> Batch[打开整批目录的 run.log<br/>记下每个账户]
     Batch --> Next{还有没扫的桶吗}
     Next -->|有| Take[取下一个桶<br/>用它所属账户的密钥]
-    Take --> Preflight[检查桶能不能访问]
+    Take --> Decide{补扫时看 scan_status.txt}
+    Decide -->|是 ok| Skip[跳过这个桶]
+    Decide -->|是 failed| GoOn[从 list_failed.txt 的位置接着扫]
+    Decide -->|没扫完，或不是补扫| Top[删掉旧结果<br/>从头扫]
+    GoOn --> Preflight[检查桶能不能访问]
+    Top --> Preflight
+    Skip --> Next
     Preflight -->|存储没有应答| Stop[整批停止并报错]
     Preflight -->|存储说桶不能用| NotScanned[记为没扫成]
     Preflight -->|能访问| Scan[扫描这个桶<br/>结果写进它的子目录]
@@ -124,7 +132,7 @@ flowchart TD
 
 5. **`list_failed.txt` 惰性创建**：文件不存在 = 无失败，文件存在 = 至少一次失败，空行 = 空前缀失败。**不可**在 NewOutput 时创建空文件（会破坏"文件存在即有失败"契约）。`output.go` 的 `writeListFailedLine` 在首次调用时 lazy open。
 
-6. **无重试无断点无优雅退出**：失败靠整轮重跑。**不可**加 retry/journal/signal handler（与 chunked_check_tool 不同；spec §9 非目标）。
+6. **无自动重试、无桶内断点、无优雅退出**：工具不自己重试，没扫完的桶由使用者用 `-resume-dir` 补扫；不记录一个桶内部扫到了哪里，扫描途中被打断的桶在补扫时从头扫。**不可**加自动 retry、记录扫描进度的 journal、signal handler（与 chunked_check_tool 不同；spec §9 非目标）。
 
 7. **无 NodePool 无节点恢复**：mode 2 worker 用原子轮询绑 endpoint，失败即记 `list_failed` 继续。**不可**引入节点隔离/重绑/恢复探测（spec §9 非目标）。
 
@@ -145,7 +153,7 @@ flowchart TD
    - **`version_id == "null"` 不是判断标志**：`"null"` 是版本控制前旧对象的合法 VersionId（AWS 标准），不是目录标记标识。过滤 vid=null 会误伤所有版本控制前的旧对象，偏差更大。
    - **mode 1 无此问题**：recursive 列举不分 shard，目录 key 本身作为 Version 直接返回。
 
-13. **`-retry <file>` 与 `-prefix` 互斥**：`-retry` 读文件每行一个 RetryEntry，初始 BFS 入队用该列表（去重保序，按 prefix+marker 三元组去重）。mode 1 + 多 entry 报错（`Lister.Run` 在 `list_type==1 && len(entries)>1` 时报错）；mode 1 + 单 entry retry 文件不报错——从该 entry 的 marker 续扫该 prefix。`-retry` 文件不存在 = 硬退出（`resolveEntries` 调 `readRetryEntries`，文件缺失在 BFS 启动前报出）。`-retry` 模式下 `list_failed.txt` 仍会记新失败，可多次 `-retry list_failed.txt` 续传；但 `output_dir_timestamp: true`（默认）时每次运行目录不同，retry 文件需指向上一轮的 `<output_dir>_<ts>/list_failed.txt`。
+13. **`-retry <file>` 与 `-prefix` 互斥**：`-retry` 读文件每行一个 RetryEntry，初始 BFS 入队用该列表（去重保序，按 prefix+marker 三元组去重）。mode 1 + 多 entry 报错（`Lister.Run` 在 `list_type==1 && len(entries)>1` 时报错）；mode 1 + 单 entry retry 文件不报错——从该 entry 的 marker 续扫该 prefix。`-retry` 文件不存在 = 硬退出（`resolveEntries` 调 `readRetryEntries`，文件缺失在 BFS 启动前报出）。`-retry` 模式下 `list_failed.txt` 仍会记新失败，可多次 `-retry list_failed.txt` 续传；但 `output_dir_timestamp: true`（默认）时每次运行目录不同，retry 文件需指向上一轮的 `<output_dir>_<ts>/<桶名>/list_failed.txt`。`-retry` 必须和 `-bkt` 一起给（`main.go` 的 `checkOptions`）。
 
 14. **`-retry` 是 next-marker 页级续传**：每行格式 `prefix\x1fkeyMarker\x1fversionIdMarker`（三字段均为 URL 编码态，读取时 `parseRetryLine` 解码）——失败 prefix 已扫完的最后一页的 next-marker 被写入 `list_failed.txt`，retry 时从该 marker 起续扫（不重扫已扫页）。`list_failed.txt` 行格式：`<编码prefix>\x1f<编码keyMarker>\x1f<编码versionIdMarker>\n`，三个 marker 都空 = 从第一页扫（含 root prefix）。prefix/markers 含 `\x1f`/`\n` 等撕裂字符无碍——文件恒为编码态，行结构不会破。`ListVersionsPage` 是 page-at-a-time：worker 分页循环里 `keyMarker`/`versionIDMarker` 是局部变量，失败时它们的值就是这次失败请求用的 marker = 续传点，直接 `recordListFailed(prefix, keyMarker, versionIDMarker, err)`——无 channel、无时序依赖、不可能丢 marker。
 
@@ -159,12 +167,21 @@ flowchart TD
 
 19. **从头扫描一个桶之前，先删掉它目录里上一轮的三个结果文件**（`batch.go` 的 `clearBucketResults`：`delete_markers.txt`、`list_failed.txt`、`scan_status.txt`）。不删的话，从头扫一遍的结果会和旧的结果重复。**带 `-retry` 的运行不删**：它是接着扫，补到的结果追加在原来的文件后面。
 
+20. **`-resume-dir` 按每个桶的 `scan_status.txt` 决定它怎么扫**（`batch.go` 的 `resumeBucket`）：
+    - 是 `ok`：跳过。
+    - 是 `failed`，并且 `list_failed.txt` 存在而且不是空文件：从文件里的位置接着扫，补到的结果追加在原来的文件后面；旧的 `list_failed.txt` 和 `scan_status.txt` 在开始前删除。
+    - 其他情况（没有 `scan_status.txt`、内容不是这两个词、是 `failed` 但没有 `list_failed.txt` 或者它是空文件）：当作这一轮没有扫完，删掉旧的结果文件后从头扫。
+
+    把没扫完的桶当成扫完了，下游的删除工具就会漏掉这些删除标记，所以拿不准时一律从头扫。空文件不能当位置用：`readRetryEntries` 读一个空文件，得到的是「从整个桶的开头扫」。
+
+21. **`scan_status.txt` 的内容只有 `ok` 和 `failed` 两种。** 写它的代码只能写这两个词，读它的代码把别的写法都当作没有扫完。
+
 ## 6. 约束
 
 - 单 `package main`，独立 `go.mod`，与 chunked_check_tool / list_only 平级
 - HTTP transport 调优对齐 chunked_check_tool：`MaxIdleConnsPerHost: 32`、`IdleConnTimeout: 90s`、`dial_timeout` 默认 10s 兜底黑洞 IP、optional `ResponseHeaderTimeout`
 - `UsePathStyle: true`（ip:port 节点更安全，避免 DNS 子域）
-- 无 `-resume` / `-nextmarker` / `-check-file` / `-list-file` / `-backup-file` flag
+- 无 `-nextmarker` / `-check-file` / `-list-file` / `-backup-file` flag
 - `list_type` **必须显式配置**（1 或 2），不给默认值——模式选择是正确性关键，按"校验类参数默认零值+强制显式配置"原则不设默认（与 chunked_check_tool 不同，那里 list_type 默认 2）
 - 未知 YAML 字段被忽略；`accounts` 必填，`chunked_check_tool` 的 `config.yaml` 里没有它
 
@@ -172,7 +189,7 @@ flowchart TD
 
 1. ~~**key 含 `\n` 的 marker 仍会撕裂行**~~：已随"记录文件统一 URL 编码"不变量解决（`\n` 编码为 `%0A` 落盘，行永不撕裂）。
 
-2. **同秒内连续启动两次**（`output_dir_timestamp: true`）会撞目录并发 append 撕裂尾部行：靠下游解析时丢弃格式非法行兜底。如需严格保证可加"目录已存在即拒绝"——但需同时支持 `output_dir_timestamp: false` 的补齐追加语义，两者冲突。
+2. **同一秒内启动两次**（`output_dir_timestamp: true`）：两次运行用同一个带时间戳的目录，后一次从头扫描每个桶之前会删掉前一次写的结果。不能用「目录已存在就拒绝」来防：`output_dir_timestamp: false` 时目录本来就可以已经存在，再次运行就是从头重扫。
 
 3. **无优雅退出**：Ctrl-C / kill -9 丢尾部整行，run.log 里 summary 不会打出来。未来如需可加 chunked_check_tool 的两段式 SIGINT handler + journal——但 spec §9 明确非目标，加之前需重新评估。
 

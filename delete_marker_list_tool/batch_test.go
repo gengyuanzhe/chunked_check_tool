@@ -15,7 +15,7 @@ import (
 // fakeReq 是假的 S3 服务收到的一个请求。List 表示它是列举请求。
 type fakeReq struct {
 	Method, Bucket, Auth, Prefix string
-	List                          bool
+	List                         bool
 }
 
 // fakeS3 是假的 S3 服务，按到达顺序记下每个请求。
@@ -229,6 +229,8 @@ func TestCheckOptions(t *testing.T) {
 	}{
 		{"retry and prefix", options{OnlyBucket: "ab", Prefix: "p/", RetryPath: "r.txt"}, "-retry and -prefix cannot be used together"},
 		{"retry without the bucket", options{RetryPath: "r.txt"}, "-retry needs -bkt: a retry file belongs to one bucket"},
+		{"resume-dir and prefix", options{ResumeDir: "d", Prefix: "p/"}, "-resume-dir and -prefix cannot be used together"},
+		{"resume-dir and retry", options{ResumeDir: "d", RetryPath: "r.txt"}, "-resume-dir and -retry cannot be used together"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -238,7 +240,7 @@ func TestCheckOptions(t *testing.T) {
 			}
 		})
 	}
-	for _, opts := range []options{{}, {Prefix: "p/"}, {OnlyBucket: "ab", RetryPath: "r.txt"}} {
+	for _, opts := range []options{{}, {Prefix: "p/"}, {OnlyBucket: "ab", RetryPath: "r.txt"}, {ResumeDir: "d"}, {ResumeDir: "d", OnlyBucket: "ab"}} {
 		if err := checkOptions(opts); err != nil {
 			t.Errorf("checkOptions(%+v) = %v, want no error", opts, err)
 		}
@@ -378,5 +380,154 @@ func writeFile(t *testing.T, path, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The first round cannot list one bucket. The second round, with -resume-dir,
+// lists only that bucket and every bucket ends ok.
+func TestRunResumeFinishesWhatTheFirstRoundCouldNot(t *testing.T) {
+	f, srv := newFakeS3(t)
+	f.fail["ef"] = true
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), twoAccounts, dir)
+	out := filepath.Join(dir, "out")
+	err := run(cfgPath, options{})
+	want := "1 of 4 buckets are not ok; to finish them run again with -resume-dir " + out
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("run = %v, want an error that says %q", err, want)
+	}
+	f.mu.Lock()
+	delete(f.fail, "ef")
+	f.reqs = nil
+	f.mu.Unlock()
+	if err := run(cfgPath, options{ResumeDir: out}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	var listed []string
+	for _, req := range f.requests() {
+		if req.List {
+			listed = append(listed, req.Bucket)
+		}
+	}
+	if got := strings.Join(listed, ","); got != "ef" {
+		t.Errorf("the resumed run listed %s, want only ef", got)
+	}
+	for _, bkt := range []string{"ab", "cd", "ef", "gh"} {
+		if got := readTestFile(t, filepath.Join(out, bkt, scanStatusName)); got != "ok\n" {
+			t.Errorf("scan_status.txt of %s = %q, want \"ok\\n\"", bkt, got)
+		}
+	}
+	log := readTestFile(t, filepath.Join(out, "run.log"))
+	for _, want := range []string{"bucket=ab skipped", "bucket=ef done markers=1 list_failed=0", "buckets=4 ok=4 not_ok=0"} {
+		if !strings.Contains(log, want) {
+			t.Errorf("the run.log of the run has no line with %q:\n%s", want, log)
+		}
+	}
+}
+
+// A bucket that ended failed is listed again only from the positions in its
+// list_failed.txt. What is found is appended to the results of the first round.
+func TestRunResumeContinuesAFailedBucket(t *testing.T) {
+	f, srv := newFakeS3(t)
+	dir := t.TempDir()
+	ef := filepath.Join(dir, "out", "ef")
+	writeFile(t, filepath.Join(dir, "out", "run.log"), "")
+	writeFile(t, filepath.Join(ef, scanStatusName), "failed\n")
+	writeFile(t, filepath.Join(ef, listFailedName), "sub%2F\n")
+	writeFile(t, filepath.Join(ef, deleteMarkersName), "ef\x1fold.txt\x1fdm-old\n")
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ef"), dir)
+	if err := run(cfgPath, options{ResumeDir: filepath.Join(dir, "out")}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if got, want := readTestFile(t, filepath.Join(ef, deleteMarkersName)), "ef\x1fold.txt\x1fdm-old\n"+markerRow("ef"); got != want {
+		t.Errorf("delete_markers.txt of ef = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(ef, listFailedName)); !os.IsNotExist(err) {
+		t.Errorf("list_failed.txt of ef is still there after the positions were scanned: %v", err)
+	}
+	reqs := f.requests()
+	if last := reqs[len(reqs)-1]; !last.List || last.Prefix != "sub/" {
+		t.Errorf("the last request was %+v, want the listing of the failed position sub/", last)
+	}
+}
+
+// A bucket without a scan_status.txt was not finished: it is scanned from the
+// top, and what the interrupted round left is removed first. With -bkt only
+// that bucket is resumed.
+func TestRunResumeRescansABucketThatWasNotFinished(t *testing.T) {
+	_, srv := newFakeS3(t)
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "out", "run.log"), "")
+	writeFile(t, filepath.Join(dir, "out", "cd", deleteMarkersName), "old\n")
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("cd", "ef"), dir)
+	if err := run(cfgPath, options{ResumeDir: filepath.Join(dir, "out"), OnlyBucket: "cd"}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if got, want := readTestFile(t, filepath.Join(dir, "out", "cd", deleteMarkersName)), markerRow("cd"); got != want {
+		t.Errorf("delete_markers.txt of cd = %q, want only the row of this scan %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out", "ef")); !os.IsNotExist(err) {
+		t.Errorf("ef was resumed although only cd was asked for: %v", err)
+	}
+}
+
+// A scan_status.txt that is not one of the two words the tool writes, or one
+// that says failed while list_failed.txt is gone or holds no position: the
+// bucket is scanned from the top like a bucket that was not finished.
+func TestRunResumeRescansABucketWithAnUnusableStatus(t *testing.T) {
+	cases := []struct {
+		name            string
+		status          string
+		emptyListFailed bool // 再建一个空的 list_failed.txt
+	}{
+		{"an empty status file", "", false},
+		{"another word", "oops\n", false},
+		{"failed without list_failed.txt", "failed\n", false},
+		{"failed with an empty list_failed.txt", "failed\n", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, srv := newFakeS3(t)
+			dir := t.TempDir()
+			ab := filepath.Join(dir, "out", "ab")
+			writeFile(t, filepath.Join(dir, "out", "run.log"), "")
+			writeFile(t, filepath.Join(ab, scanStatusName), c.status)
+			if c.emptyListFailed {
+				writeFile(t, filepath.Join(ab, listFailedName), "")
+			}
+			writeFile(t, filepath.Join(ab, deleteMarkersName), "old\n")
+			cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ab"), dir)
+			if err := run(cfgPath, options{ResumeDir: filepath.Join(dir, "out")}); err != nil {
+				t.Fatalf("resume: %v", err)
+			}
+			if got, want := readTestFile(t, filepath.Join(ab, deleteMarkersName)), markerRow("ab"); got != want {
+				t.Errorf("delete_markers.txt of ab = %q, want only the row of this scan %q", got, want)
+			}
+		})
+	}
+}
+
+// -resume-dir names the directory of a run: one that does not exist, or an empty
+// directory, is refused before anything is scanned.
+func TestRunResumeRejectsADirectoryThatIsNotARun(t *testing.T) {
+	_, srv := newFakeS3(t)
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), twoAccounts, dir)
+	empty := filepath.Join(dir, "empty")
+	if err := os.Mkdir(empty, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ path, want string }{
+		{filepath.Join(dir, "nope"), ": not a directory"},
+		{empty, ": not the directory of a run (it has no run.log)"},
+	}
+	for _, c := range cases {
+		err := run(cfgPath, options{ResumeDir: c.path})
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("run with -resume-dir %s = %v, want an error that says %q", c.path, err, c.want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out")); !os.IsNotExist(err) {
+		t.Errorf("something was written although -resume-dir names no run: %v", err)
 	}
 }

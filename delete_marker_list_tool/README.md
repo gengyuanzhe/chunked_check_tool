@@ -41,6 +41,9 @@ GOOS=linux GOARCH=arm64 go build -o delete_marker_list_arm64 .
 # 失败位置续扫：上一轮跑完后这个桶的 list_failed.txt 存在，
 # 把它当 retry 文件，只从失败的位置继续扫这个桶。与 -prefix 互斥。
 ./delete_marker_list_tool -c config.yaml -bkt mybucket -retry <prev_output_dir>/mybucket/list_failed.txt
+
+# 补扫：把这一轮没扫完的桶扫完，结果写回这一轮的目录
+./delete_marker_list_tool -c config.yaml -resume-dir out_20261214_103000
 ```
 
 ## 命令参数
@@ -50,30 +53,44 @@ GOOS=linux GOARCH=arm64 go build -o delete_marker_list_arm64 .
 | `-c` | 是 | 配置文件路径（YAML） |
 | `-bkt` | 否 | 只扫这一个桶，桶名要在配置的 `accounts` 里。不给就扫配置里的所有桶 |
 | `-prefix` | 否 | 每个桶都从这个前缀开始扫，默认空（整个桶）。与 `-retry` 互斥 |
-| `-retry` | 否 | 某一个桶的 `list_failed.txt`，只从文件里记下的失败位置继续扫这个桶。必须同时用 `-bkt` 指明是哪个桶；与 `-prefix` 互斥；mode 1 + ≥2 entry 时报错（每行的格式见"续传工作流"） |
+| `-retry` | 否 | 某一个桶的 `list_failed.txt`，只从文件里记下的失败位置继续扫这个桶。必须同时用 `-bkt` 指明是哪个桶；与 `-prefix` 互斥；mode 1 + ≥2 entry 时报错（每行的格式见"`-retry`：只补一个桶"） |
+| `-resume-dir` | 否 | 某一次运行生成的目录，补扫里面没扫完的桶，结果写回这个目录。不能和 `-prefix`、`-retry` 一起用；可以和 `-bkt` 一起用，只补这一个桶（见"补扫"） |
 
 无其他 flag。不支持 `-nextmarker`、`-check-file`、`-list-file`、`-backup-file`、`-resume-list`、`-resume-journal`（这些是 chunked_check_tool 的文件输入/断点续跑 flag，本工具刻意砍掉）。
 
-## 续传工作流
+## 补扫
 
-mode 2 列举失败会写到 `<output_dir>/list_failed.txt`，每行格式 `prefix\x1fkeyMarker\x1fversionIdMarker`——失败 prefix 已扫完的最后一页的 next-marker 一并记下，retry 时从该 marker 起续扫（不重扫已扫页）。空 marker = 从第一页扫；三个 marker 都空 + 空 prefix = root prefix 从第一页扫。
+一轮运行结束后，如果有桶没扫完，用 `-resume-dir` 把它们补上：
 
-续传流程：
-
-```
-list（首次扫，-prefix 或全桶）
-  → 看 <output_dir>/list_failed.txt 有失败 prefix
-  → -retry <上一轮 output_dir>/list_failed.txt（从 marker 续扫失败 prefix，新失败写本轮 list_failed.txt）
-  → 再看本轮 list_failed.txt
-  → 循环直到本轮 list_failed.txt 为空
+```bash
+./delete_marker_list_tool -c config.yaml -resume-dir out_20261214_103000
 ```
 
-注意：
+后面的目录是那一轮运行生成的带时间戳的目录。补扫以当前的配置为准，结果写回这个目录。工具逐个桶查看它子目录里的 `scan_status.txt`：
 
-- **`output_dir_timestamp: true`（默认）**：每次运行 output_dir 不同，retry 文件需指向**上一轮**的 `<output_dir>_<ts>/list_failed.txt`，不是本轮目录里的文件（本轮的 list_failed.txt 是这次失败才会写）。设 `output_dir_timestamp: false` 可固定目录、反复 append 到同一个 list_failed.txt，但要注意 append 模式下文件不会自动清空。
-- **`-retry` 是 next-marker 页级续传**：失败 prefix 已扫完的最后一页的 NextKeyMarker/NextVersionIdMarker 被写入 `list_failed.txt`，retry 时 `ListVersions` 从该 marker 起续扫。已扫页不会重扫——`delete_markers.txt` 不会重复。
-- **`list_failed.txt` 行格式**：`<prefix>\x1f<keyMarker>\x1f<versionIdMarker>\n`，三字段均为 URL 编码态（`-retry` 读取时解码）。prefix/markers 含 `\x1f`/`\n` 等撕裂字符无碍——文件恒为编码态，行结构不会破。
-- **mode 1 + `-retry`**：mode 1 是单流递归，多 entry 入口与单流语义冲突——`-retry` 文件含 ≥2 entry 时报错；只含 1 entry 时不报错，从该 entry 的 marker 续扫该 prefix。
+- **`ok`**：跳过，不重扫。
+- **`failed`**：读出同目录 `list_failed.txt` 里的失败位置，只从这些位置往后扫，包括后面的页和这期间发现的子目录。补到的删除标记追加到这个桶原来的 `delete_markers.txt` 后面。开始之前，旧的 `list_failed.txt` 和 `scan_status.txt` 先删掉，补扫结束后留下的只有这一轮新的失败。
+- **没有 `scan_status.txt`**，或者它的内容不是 `ok`、`failed`（比如写到一半进程被杀）：这个桶这一轮没有扫完，从头扫。开始之前先删掉它目录里旧的 `delete_markers.txt` 和 `list_failed.txt`。
+
+补扫结束后如果还有桶不是 `ok`，再执行一次同样的命令。同一个位置反复失败时，这个桶目录下的 `list_failed.log` 记着每次失败的原因（HTTP 状态码、错误信息）。
+
+补扫途中进程又被打断的桶，下一次补扫时从头扫。工具不记录一个桶内部扫到了哪里：单个桶的断点续传不在本工具的范围内。
+
+`-resume-dir` 可以和 `-bkt` 一起用，只补这一个桶。它不能和 `-prefix`、`-retry` 一起用。
+
+## `-retry`：只补一个桶
+
+`-retry` 后面是某一个桶的 `list_failed.txt`，必须同时用 `-bkt` 指明是哪个桶：
+
+```bash
+./delete_marker_list_tool -c config.yaml -bkt mybucket -retry out_20261214_103000/mybucket/list_failed.txt
+```
+
+工具读出文件里的失败位置，从这些位置往后扫这个桶，之前扫过的部分不重复。它不删旧结果，补到的删除标记追加在原来的 `delete_markers.txt` 后面。要补的桶不止一个时用 `-resume-dir`，不用逐个执行 `-retry`。
+
+`list_failed.txt` 每行的格式是 `prefix\x1fkeyMarker\x1fversionIdMarker`，三个字段都是 URL 编码的（`-retry` 读取时解码），所以 prefix 或 marker 里含 `\x1f`、换行这类字符也不会让一行断开。空 marker 表示从第一页扫。这个文件也可以自己写：每行一个目录名，例如 `photos%2F`。
+
+mode 1（单线程）下，这个文件只能有一行；失败的位置多于一个时，改用 `-resume-dir` 或 `-prefix`。
 
 ## 配置
 
@@ -249,9 +266,9 @@ less delete_markers.txt   # 看着字段黏在一起，但数据完整
 ## 已知限制
 
 - **key 含 `\n` / `\r` / `\x1f`** 直接统一编码进 `delete_markers.txt`（URL 编码后落盘，行结构不会被撕裂）
-- **kill -9** 丢尾部整行无提示（run.log 里 summary 不会打出来）；靠 `list_failed.txt` 为空 + 行数稳定来人工确认完整性
+- **kill -9** 丢掉最后几秒内扫到的记录，没有提示：正在扫的那个桶不会有 `scan_status.txt`，整批的汇总也不会打出来。用 `-resume-dir` 补扫；每个桶的 `scan_status.txt` 是 `ok` 就说明扫完了
 - **mode 1 无并发**，大桶会慢——这正是该模式的语义
-- **同秒内连续启动两次**（`output_dir_timestamp: true`）会撞目录并发 append 撕裂尾部行；靠下游解析时丢弃格式非法行兜底
+- **同一秒内启动两次**（`output_dir_timestamp: true`）：两次运行会用同一个带时间戳的目录，后一次从头扫描每个桶时，会先删掉前一次写的结果。不要同时启动两次
 - **version_id 可能是字面量 `"null"`**（旧版本对象）；下游透传不要当空值
 - **`versions` 在 mode 2 对"以 / 结尾的目录 key"少统计**——已知偏差，不修。自研 S3 有 quirk：`delimiter=/` 列举时以 / 结尾的 key（如 `97-abc-0/`）被折叠到 CommonPrefixes，但 `prefix=97-abc-0/` + `delimiter=/` 再列举时不返回该 key 本身作为 Version。mode 2 的 BFS re-list 踩在这个 quirk 上，目录 key 本身的 Version 计数被丢；mode 1 走 recursive 不分 shard，无此问题。`scanned = versions + delete_markers + common_prefixes` 也因此有同向偏差。
   - **delete_markers.txt 完整正确**，不受影响——`<DeleteMarker>` 是独立 XML 标签，不走 CommonPrefix 路径。`versions` 只是诊断指标，不是产出。
@@ -263,7 +280,8 @@ less delete_markers.txt   # 看着字段黏在一起，但数据完整
 - **scheme 只能是 `http` 或 `https`**，其他值启动即报错
 - **`list_type` 必须显式配置**（1 或 2），不给默认值——模式选择是正确性关键
 - **op_concurrency / list_concurrency** 默认 8，最小 1，0 取默认，负数报错
-- **无重试无断点无优雅退出**：失败靠整轮重跑，靠 `list_failed.txt` 为空确认完整性
+- **工具不自己重试**：没扫完的桶用 `-resume-dir` 补扫，每个桶的 `scan_status.txt` 是 `ok` 就说明扫完了
+- **不做单个桶的断点续传**：工具不记录一个桶内部扫到了哪里，扫描途中被打断的桶在补扫时从头扫
 
 ## 相关文档
 

@@ -86,18 +86,33 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 
 	var results []bucketResult
 	for _, bkt := range buckets {
-		logBatchf(blog, "bucket=%s start", bkt)
-		// 从头扫描（没有给 -retry）：先删掉这个桶目录里上一轮的结果文件。
-		// 带 -retry 是接着扫，上一轮扫到的结果要留着。
-		if opts.RetryPath == "" {
-			if err := clearBucketResults(filepath.Join(cfg.OutputDir, bkt)); err != nil {
+		bucketDir := filepath.Join(cfg.OutputDir, bkt)
+		var entries []RetryEntry
+		if opts.ResumeDir != "" {
+			var skip bool
+			entries, skip, err = resumeBucket(bucketDir)
+			if err != nil {
+				return err
+			}
+			if skip {
+				logBatchf(blog, "bucket=%s skipped", bkt)
+				results = append(results, bucketResult{Bucket: bkt, Status: statusOK})
+				continue
+			}
+		} else {
+			// 从头扫描（没有给 -retry）：先删掉这个桶目录里上一轮的结果文件。
+			// 带 -retry 是接着扫，上一轮扫到的结果要留着。
+			if opts.RetryPath == "" {
+				if err := clearBucketResults(bucketDir); err != nil {
+					return err
+				}
+			}
+			entries, err = resolveEntries(opts.Prefix, opts.RetryPath)
+			if err != nil {
 				return err
 			}
 		}
-		entries, err := resolveEntries(opts.Prefix, opts.RetryPath)
-		if err != nil {
-			return err
-		}
+		logBatchf(blog, "bucket=%s start", bkt)
 		res, err := scanBucket(cfg.forBucket(bkt), bkt, entries, stdout, stderr)
 		if err != nil {
 			return err
@@ -123,7 +138,7 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 	}
 	logBatchf(blog, "buckets=%d ok=%d not_ok=%d", len(results), len(results)-notOK, notOK)
 	if notOK > 0 {
-		return fmt.Errorf("%d of %d buckets are not ok", notOK, len(results))
+		return fmt.Errorf("%d of %d buckets are not ok; to finish them run again with -resume-dir %s", notOK, len(results), cfg.OutputDir)
 	}
 	return nil
 }
@@ -253,4 +268,39 @@ func removeFiles(dir string, names ...string) error {
 // 文件里只有这一轮扫到的内容。list_failed.log 是诊断记录，不删。
 func clearBucketResults(bucketDir string) error {
 	return removeFiles(bucketDir, deleteMarkersName, listFailedName, scanStatusName)
+}
+
+// resumeBucket 决定补扫时 bucketDir 这个桶怎么扫，返回扫描的起点 entries。
+//
+// scan_status.txt 是 ok：skip 为 true，这个桶不再扫。
+//
+// 是 failed，并且 list_failed.txt 存在而且不是空文件：entries 是文件里的失败位置，
+// 补扫只从这些位置往后扫。这两个文件随即删除，补扫结束后留下的只有这一轮新的失败。
+// 空文件不能当位置用：readRetryEntries 读一个空文件，得到的是「从整个桶的开头扫」。
+//
+// 其他情况，也就是 scan_status.txt 不存在、内容不是这两个词、是 failed 但没有
+// list_failed.txt 或者它是空文件：这个桶这一轮没有扫完。删掉旧的结果文件，从头扫。
+func resumeBucket(bucketDir string) (entries []RetryEntry, skip bool, err error) {
+	statusPath := filepath.Join(bucketDir, scanStatusName)
+	status, err := os.ReadFile(statusPath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, false, fmt.Errorf("read %s: %w", statusPath, err)
+	}
+	if string(status) == statusFailed+"\n" {
+		failedPath := filepath.Join(bucketDir, listFailedName)
+		if info, statErr := os.Stat(failedPath); statErr == nil && info.Size() > 0 {
+			entries, err := readRetryEntries(failedPath)
+			if err != nil {
+				return nil, false, err
+			}
+			return entries, false, removeFiles(bucketDir, listFailedName, scanStatusName)
+		}
+	}
+	if string(status) == statusOK+"\n" {
+		return nil, true, nil
+	}
+	if err := clearBucketResults(bucketDir); err != nil {
+		return nil, false, err
+	}
+	return []RetryEntry{{Prefix: ""}}, false, nil
 }
