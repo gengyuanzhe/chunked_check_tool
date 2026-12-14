@@ -90,7 +90,7 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 		var entries []RetryEntry
 		if opts.ResumeDir != "" {
 			var skip bool
-			entries, skip, err = resumeBucket(bucketDir)
+			entries, skip, err = resumeBucket(bucketDir, cfg.ListType)
 			if err != nil {
 				return err
 			}
@@ -230,6 +230,17 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, stdout, stder
 
 	l := NewLister(bcfg, clients, out, &stats, progress)
 	listErr := l.Run(ctx, bucket, entries)
+	if listErr != nil {
+		fmt.Fprintf(mwErr, "bucket %s: the listing stopped: %v\n", bucket, listErr)
+		if stats.Snapshot().ListFailed == 0 {
+			// 不是列举请求失败（那种情况失败的位置记在 list_failed.txt 里，可以接着扫），
+			// 而是列举根本没能开始。这个桶不是「没扫完」：不写 scan_status.txt，整批
+			// 停下来，把这个错误报出去。
+			out.FlushAndWait()
+			out.Close()
+			return bucketResult{}, fmt.Errorf("bucket %s: %w", bucket, listErr)
+		}
+	}
 
 	stats.SetTotalDuration(time.Since(start))
 	out.FlushAndWait()
@@ -280,7 +291,10 @@ func clearBucketResults(bucketDir string) error {
 //
 // 其他情况，也就是 scan_status.txt 不存在、内容不是这两个词、是 failed 但没有
 // list_failed.txt 或者它是空文件：这个桶这一轮没有扫完。删掉旧的结果文件，从头扫。
-func resumeBucket(bucketDir string) (entries []RetryEntry, skip bool, err error) {
+//
+// 读出的位置是 listType 下的列举不能开始的（mode 1 不能从多个位置开始）时，返回
+// 那个错误，桶目录里的文件一个都不动：失败的位置还在，等能接着扫的时候再用。
+func resumeBucket(bucketDir string, listType int) (entries []RetryEntry, skip bool, err error) {
 	statusPath := filepath.Join(bucketDir, scanStatusName)
 	status, err := os.ReadFile(statusPath)
 	if err != nil && !os.IsNotExist(err) {
@@ -291,6 +305,9 @@ func resumeBucket(bucketDir string) (entries []RetryEntry, skip bool, err error)
 		if info, statErr := os.Stat(failedPath); statErr == nil && info.Size() > 0 {
 			entries, err := readRetryEntries(failedPath)
 			if err != nil {
+				return nil, false, err
+			}
+			if err := checkEntries(listType, entries); err != nil {
 				return nil, false, err
 			}
 			return entries, false, removeFiles(bucketDir, listFailedName, scanStatusName)

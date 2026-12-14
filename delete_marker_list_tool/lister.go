@@ -49,13 +49,22 @@ func NewLister(cfg *Config, clients []*S3Client, out *Output, stats *Stats, prog
 // mode 1 不支持 -retry 多入口（单流语义与多入口冲突），报错让用户改用 -prefix 单值；
 // mode 1 + 单 entry retry 支持——从该 entry 的 marker 续扫该 prefix。
 func (l *Lister) Run(ctx context.Context, bucket string, entries []RetryEntry) error {
-	if l.cfg.ListType == 1 && len(entries) > 1 {
-		return fmt.Errorf("mode 1 does not support -retry (multiple prefixes); use -prefix instead")
+	if err := checkEntries(l.cfg.ListType, entries); err != nil {
+		return err
 	}
 	if l.cfg.ListType == 1 {
 		return l.runMode1(ctx, bucket, entries[0])
 	}
 	return l.runMode2(ctx, bucket, entries)
+}
+
+// checkEntries 拒绝 mode 1 下的多个扫描起点：mode 1 是单流递归，只能从一个位置开始。
+// 补扫在读出失败位置之后、动桶目录里的文件之前也用它检查一遍。
+func checkEntries(listType int, entries []RetryEntry) error {
+	if listType == 1 && len(entries) > 1 {
+		return fmt.Errorf("mode 1 does not support -retry (multiple prefixes); use -prefix instead")
+	}
+	return nil
 }
 
 // runMode1: 单流递归。流中断记 list_failed（含 marker）+ 返回 error。

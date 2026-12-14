@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -431,7 +433,7 @@ func TestRunResumeContinuesAFailedBucket(t *testing.T) {
 	f, srv := newFakeS3(t)
 	dir := t.TempDir()
 	ef := filepath.Join(dir, "out", "ef")
-	writeFile(t, filepath.Join(dir, "out", "run.log"), "")
+	writeFile(t, filepath.Join(dir, "out", "run.log"), "2026/12/14 10:30:00 === accounts ===\n")
 	writeFile(t, filepath.Join(ef, scanStatusName), "failed\n")
 	writeFile(t, filepath.Join(ef, listFailedName), "sub%2F\n")
 	writeFile(t, filepath.Join(ef, deleteMarkersName), "ef\x1fold.txt\x1fdm-old\n")
@@ -457,7 +459,7 @@ func TestRunResumeContinuesAFailedBucket(t *testing.T) {
 func TestRunResumeRescansABucketThatWasNotFinished(t *testing.T) {
 	_, srv := newFakeS3(t)
 	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "out", "run.log"), "")
+	writeFile(t, filepath.Join(dir, "out", "run.log"), "2026/12/14 10:30:00 === accounts ===\n")
 	writeFile(t, filepath.Join(dir, "out", "cd", deleteMarkersName), "old\n")
 	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("cd", "ef"), dir)
 	if err := run(cfgPath, options{ResumeDir: filepath.Join(dir, "out"), OnlyBucket: "cd"}); err != nil {
@@ -490,7 +492,7 @@ func TestRunResumeRescansABucketWithAnUnusableStatus(t *testing.T) {
 			_, srv := newFakeS3(t)
 			dir := t.TempDir()
 			ab := filepath.Join(dir, "out", "ab")
-			writeFile(t, filepath.Join(dir, "out", "run.log"), "")
+			writeFile(t, filepath.Join(dir, "out", "run.log"), "2026/12/14 10:30:00 === accounts ===\n")
 			writeFile(t, filepath.Join(ab, scanStatusName), c.status)
 			if c.emptyListFailed {
 				writeFile(t, filepath.Join(ab, listFailedName), "")
@@ -519,7 +521,7 @@ func TestRunResumeRejectsADirectoryThatIsNotARun(t *testing.T) {
 	}
 	cases := []struct{ path, want string }{
 		{filepath.Join(dir, "nope"), ": not a directory"},
-		{empty, ": not the directory of a run (it has no run.log)"},
+		{empty, ": not the directory of a run"},
 	}
 	for _, c := range cases {
 		err := run(cfgPath, options{ResumeDir: c.path})
@@ -529,5 +531,114 @@ func TestRunResumeRejectsADirectoryThatIsNotARun(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "out")); !os.IsNotExist(err) {
 		t.Errorf("something was written although -resume-dir names no run: %v", err)
+	}
+}
+
+// The directory of one bucket of a run has a run.log of its own. Given to
+// -resume-dir, it would be taken for the directory of the run and every bucket
+// would be scanned from the top into it, while the real run stays unfinished.
+func TestRunResumeRejectsTheDirectoryOfOneBucket(t *testing.T) {
+	_, srv := newFakeS3(t)
+	dir := t.TempDir()
+	ab := filepath.Join(dir, "out", "ab")
+	writeFile(t, filepath.Join(ab, "run.log"), "2026/12/14 10:35:20 === config ===\n")
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ab", "cd"), dir)
+	err := run(cfgPath, options{ResumeDir: ab})
+	if err == nil || !strings.Contains(err.Error(), "-resume-dir "+ab+": not the directory of a run") {
+		t.Errorf("run = %v, want an error that says the directory is not the one of a run", err)
+	}
+	if _, err := os.Stat(filepath.Join(ab, "ab")); !os.IsNotExist(err) {
+		t.Errorf("the bucket was scanned into its own directory: %v", err)
+	}
+}
+
+// writeConfigOfListType 写一份配置，和 writeBatchConfig 写的只差 list_type。
+func writeConfigOfListType(t *testing.T, endpoint, accounts, listType string, dir string) string {
+	t.Helper()
+	body := "endpoints:\n  - " + endpoint + "\nscheme: http\n" + accounts +
+		"list_type: " + listType + "\nmax_keys: 500\nlist_concurrency: 1\n" +
+		"output_dir: " + filepath.Join(dir, "out") + "\noutput_dir_timestamp: false\n"
+	p := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(p, []byte(body), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// A run stops with the error of the listing when the listing refuses its
+// starting positions. The bucket is not recorded as failed: it has no failed
+// position to go on from, and the error says what to do instead.
+func TestARunStopsWhenTheListingRefusesItsPositions(t *testing.T) {
+	f, srv := newFakeS3(t)
+	dir := t.TempDir()
+	ab := filepath.Join(dir, "out", "ab")
+	writeFile(t, filepath.Join(ab, deleteMarkersName), "old\n")
+	writeFile(t, filepath.Join(dir, "retry.txt"), "a%2F\nb%2F\n")
+	cfgPath := writeConfigOfListType(t, srv.Listener.Addr().String(), accountsOf("ab"), "1", dir)
+	err := run(cfgPath, options{OnlyBucket: "ab", RetryPath: filepath.Join(dir, "retry.txt")})
+	if err == nil || !strings.Contains(err.Error(), "mode 1 does not support -retry (multiple prefixes)") {
+		t.Fatalf("run = %v, want the error of the listing", err)
+	}
+	if _, err := os.Stat(filepath.Join(ab, scanStatusName)); !os.IsNotExist(err) {
+		t.Errorf("the bucket got a scan_status.txt although its listing never started: %v", err)
+	}
+	if got := readTestFile(t, filepath.Join(ab, deleteMarkersName)); got != "old\n" {
+		t.Errorf("delete_markers.txt of ab = %q, want it left as it was", got)
+	}
+	for _, req := range f.requests() {
+		if req.List {
+			t.Errorf("a listing request was sent although the positions were refused: %+v", req)
+		}
+	}
+}
+
+// The same refusal during -resume-dir comes before anything of the bucket is
+// removed: its failed positions are still there once the run can go on.
+func TestRunResumeRefusesBeforeTouchingABucketItCannotGoOnWith(t *testing.T) {
+	_, srv := newFakeS3(t)
+	dir := t.TempDir()
+	ab := filepath.Join(dir, "out", "ab")
+	writeFile(t, filepath.Join(dir, "out", "run.log"), "2026/12/14 10:30:00 === accounts ===\n")
+	writeFile(t, filepath.Join(ab, scanStatusName), "failed\n")
+	writeFile(t, filepath.Join(ab, listFailedName), "a%2F\nb%2F\n")
+	writeFile(t, filepath.Join(ab, deleteMarkersName), "old\n")
+	cfgPath := writeConfigOfListType(t, srv.Listener.Addr().String(), accountsOf("ab"), "1", dir)
+	err := run(cfgPath, options{ResumeDir: filepath.Join(dir, "out")})
+	if err == nil || !strings.Contains(err.Error(), "mode 1 does not support -retry (multiple prefixes)") {
+		t.Fatalf("resume = %v, want the error of the listing", err)
+	}
+	if got := readTestFile(t, filepath.Join(ab, scanStatusName)); got != "failed\n" {
+		t.Errorf("scan_status.txt of ab = %q, want it left as it was", got)
+	}
+	if got := readTestFile(t, filepath.Join(ab, listFailedName)); got != "a%2F\nb%2F\n" {
+		t.Errorf("list_failed.txt of ab = %q, want it left as it was", got)
+	}
+	if got := readTestFile(t, filepath.Join(ab, deleteMarkersName)); got != "old\n" {
+		t.Errorf("delete_markers.txt of ab = %q, want it left as it was", got)
+	}
+}
+
+// Why the listing of a bucket stopped reaches the terminal and the run.log of
+// the bucket, not only list_failed.log.
+func TestABucketWhoseListingStoppedSaysWhy(t *testing.T) {
+	f, srv := newFakeS3(t)
+	f.fail["ab"] = true
+	dir := t.TempDir()
+	cfgPath := writeConfigOfListType(t, srv.Listener.Addr().String(), accountsOf("ab"), "1", dir)
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	if err := runBatch(cfg, options{}, io.Discard, &stderr); err == nil {
+		t.Fatal("runBatch returned nil, want an error because the bucket is not ok")
+	}
+	for _, where := range []struct{ name, text string }{
+		{"the terminal", stderr.String()},
+		{"the run.log of the bucket", readTestFile(t, filepath.Join(dir, "out", "ab", "run.log"))},
+	} {
+		if !strings.Contains(where.text, "the listing stopped") || !strings.Contains(where.text, "boom") {
+			t.Errorf("%s does not say why the listing stopped:\n%s", where.name, where.text)
+		}
 	}
 }

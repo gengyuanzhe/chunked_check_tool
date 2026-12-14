@@ -80,12 +80,19 @@ func run(cfgPath string, opts options) error {
 		if err != nil || !info.IsDir() {
 			return fmt.Errorf("-resume-dir %s: not a directory", opts.ResumeDir)
 		}
-		if _, err := os.Stat(filepath.Join(opts.ResumeDir, "run.log")); err != nil {
-			return fmt.Errorf("-resume-dir %s: not the directory of a run (it has no run.log)", opts.ResumeDir)
+		if !isRunDir(opts.ResumeDir) {
+			return fmt.Errorf("-resume-dir %s: not the directory of a run", opts.ResumeDir)
 		}
 		cfg.OutputDir = opts.ResumeDir
 	}
 	return runBatch(cfg, opts, os.Stdout, os.Stderr)
+}
+
+// isRunDir 报告 dir 是不是一次运行生成的目录：里面有整批的 run.log，并且这个文件
+// 的内容里有账户列表。不能只看有没有 run.log：每个桶自己的子目录里也有一个。
+func isRunDir(dir string) bool {
+	log, err := os.ReadFile(filepath.Join(dir, "run.log"))
+	return err == nil && strings.Contains(string(log), "=== accounts ===")
 }
 
 // resolveEntries 把 -prefix / -retry flag 解析成初始 RetryEntry 列表。
