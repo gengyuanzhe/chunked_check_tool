@@ -1,0 +1,294 @@
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// fakeReq 是假的 S3 服务收到的一个请求。List 表示它是列举请求。
+type fakeReq struct {
+	Method, Bucket, Auth, Prefix string
+	List                          bool
+}
+
+// fakeS3 是假的 S3 服务，按到达顺序记下每个请求。
+// HEAD：missing 里的桶回 404，其他桶回 200。
+// 列举：fail 里的桶回 500；其他桶回一个删除标记，对象名是 <桶名>.txt，版本号是 dm-<桶名>。
+type fakeS3 struct {
+	mu      sync.Mutex
+	reqs    []fakeReq
+	missing map[string]bool
+	fail    map[string]bool
+}
+
+func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
+	t.Helper()
+	f := &fakeS3{missing: map[string]bool{}, fail: map[string]bool{}}
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	return f, srv
+}
+
+func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	q := r.URL.Query()
+	bucket := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 2)[0]
+	f.reqs = append(f.reqs, fakeReq{
+		Method: r.Method, Bucket: bucket, Auth: r.Header.Get("Authorization"),
+		Prefix: q.Get("prefix"), List: q.Has("versions"),
+	})
+	w.Header().Set("Content-Type", "application/xml")
+	switch {
+	case r.Method == http.MethodHead && f.missing[bucket]:
+		http.Error(w, "NoSuchBucket", http.StatusNotFound)
+	case !q.Has("versions"):
+		w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`))
+	case f.fail[bucket]:
+		http.Error(w, `<Error><Code>InternalError</Code><Message>boom</Message></Error>`, http.StatusInternalServerError)
+	default:
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<Name>%s</Name><Prefix></Prefix><IsTruncated>false</IsTruncated>
+<DeleteMarker><Key>%s.txt</Key><VersionId>dm-%s</VersionId><IsLatest>true</IsLatest><LastModified>2026-01-02T15:04:05.000Z</LastModified></DeleteMarker>
+</ListVersionsResult>`, bucket, bucket, bucket)
+	}
+}
+
+func (f *fakeS3) requests() []fakeReq {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeReq(nil), f.reqs...)
+}
+
+// twoAccounts 是两个账户：账户 1 有 ab、cd、ef，账户 2 有 gh。
+const twoAccounts = "accounts:\n  - ak: ak1\n    sk: sk1\n    buckets: [ab, cd, ef]\n  - ak: ak2\n    sk: sk2\n    buckets: [gh]\n"
+
+// accountsOf 写一个账户，密钥是 a 和 s，桶是 buckets。
+func accountsOf(buckets ...string) string {
+	return "accounts:\n  - ak: a\n    sk: s\n    buckets: [" + strings.Join(buckets, ", ") + "]\n"
+}
+
+// writeBatchConfig 把一份配置写到 dir/config.yaml：一个 endpoint、accounts
+// 和 more 里的其他配置项。输出目录是 dir 下的 out，不加时间戳。
+func writeBatchConfig(t *testing.T, endpoint, accounts string, dir string, more ...string) string {
+	t.Helper()
+	lines := append([]string{
+		"endpoints:", "  - " + endpoint, "scheme: http", accounts,
+		"list_type: 2", "max_keys: 500", "list_concurrency: 1",
+		"output_dir: " + filepath.Join(dir, "out"), "output_dir_timestamp: false",
+	}, more...)
+	p := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// readTestFile 读 path，读不到时让测试失败。
+func readTestFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// markerRow 是假的 S3 服务为 bucket 返回的那个删除标记在 delete_markers.txt 里的一行。
+func markerRow(bucket string) string {
+	return bucket + "\x1f" + bucket + ".txt\x1fdm-" + bucket + "\x1f2026-01-02T15:04:05Z\n"
+}
+
+// oneLineWithTime 匹配整批 run.log 里的一行：时间加一个空格，后面是内容。
+var oneLineWithTime = regexp.MustCompile(`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \S`)
+
+// Every bucket is scanned in the order of the config, with the keys of its
+// own account, and its results go to a directory of its own.
+func TestRunScansEveryBucketInOrderWithItsOwnAccount(t *testing.T) {
+	f, srv := newFakeS3(t)
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), twoAccounts, dir)
+	if err := run(cfgPath, options{}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	akOf := map[string]string{"ab": "ak1", "cd": "ak1", "ef": "ak1", "gh": "ak2"}
+	var checked []string
+	for _, req := range f.requests() {
+		if req.Bucket == "" {
+			continue
+		}
+		if !strings.Contains(req.Auth, "Credential="+akOf[req.Bucket]+"/") {
+			t.Errorf("the request on %s was signed with another account: %q", req.Bucket, req.Auth)
+		}
+		if req.Method == http.MethodHead {
+			checked = append(checked, req.Bucket)
+		}
+	}
+	if got := strings.Join(checked, ","); got != "ab,cd,ef,gh" {
+		t.Errorf("the buckets were taken in the order %s, want ab,cd,ef,gh", got)
+	}
+	for _, bkt := range []string{"ab", "cd", "ef", "gh"} {
+		bucketDir := filepath.Join(dir, "out", bkt)
+		if got, want := readTestFile(t, filepath.Join(bucketDir, "delete_markers.txt")), markerRow(bkt); got != want {
+			t.Errorf("delete_markers.txt of %s = %q, want %q", bkt, got, want)
+		}
+		if got := readTestFile(t, filepath.Join(bucketDir, scanStatusName)); got != "ok\n" {
+			t.Errorf("scan_status.txt of %s = %q, want \"ok\\n\"", bkt, got)
+		}
+		if log := readTestFile(t, filepath.Join(bucketDir, "run.log")); !strings.Contains(log, "=== summary ===") || !strings.Contains(log, "sk=***") {
+			t.Errorf("the run.log of %s has no summary or shows the secret key: %q", bkt, log)
+		}
+	}
+}
+
+// The run.log of the run names the accounts with the secret key masked, then
+// every bucket as it starts and as it ends, then a summary. Every line begins
+// with the time.
+func TestRunBatchLogLines(t *testing.T) {
+	_, srv := newFakeS3(t)
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), twoAccounts, dir)
+	if err := run(cfgPath, options{}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	log := readTestFile(t, filepath.Join(dir, "out", "run.log"))
+	for _, want := range []string{
+		"=== accounts ===",
+		"account=0 ak=ak1 sk=*** buckets=[ab, cd, ef]",
+		"account=1 ak=ak2 sk=*** buckets=[gh]",
+		"bucket=ab start",
+		"bucket=ab done markers=1 list_failed=0",
+		"bucket=gh done markers=1 list_failed=0",
+		"=== batch summary ===",
+		"bucket=gh ok",
+		"buckets=4 ok=4 not_ok=0",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("the run.log of the run has no line with %q:\n%s", want, log)
+		}
+	}
+	if strings.Contains(log, "sk1") || strings.Contains(log, "sk2") {
+		t.Errorf("the run.log of the run shows a secret key:\n%s", log)
+	}
+	for i, line := range strings.Split(strings.TrimRight(log, "\n"), "\n") {
+		if !oneLineWithTime.MatchString(line) {
+			t.Errorf("line %d of the run.log does not begin with the time: %q", i+1, line)
+		}
+	}
+}
+
+// -bkt narrows the run to one bucket of the config.
+func TestRunOnlyBucket(t *testing.T) {
+	_, srv := newFakeS3(t)
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), twoAccounts, dir)
+	if err := run(cfgPath, options{OnlyBucket: "ef"}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got := readTestFile(t, filepath.Join(dir, "out", "ef", scanStatusName)); got != "ok\n" {
+		t.Errorf("scan_status.txt of ef = %q, want \"ok\\n\"", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out", "ab")); !os.IsNotExist(err) {
+		t.Errorf("ab was given a directory although only ef was asked for: %v", err)
+	}
+	log := readTestFile(t, filepath.Join(dir, "out", "run.log"))
+	if strings.Contains(log, "bucket=ab start") || !strings.Contains(log, "buckets=1 ok=1 not_ok=0") {
+		t.Errorf("the run.log of the run tells another story than one bucket scanned:\n%s", log)
+	}
+}
+
+// A bucket that is not in the config is refused before anything is scanned.
+func TestRunRejectsABucketThatIsNotListed(t *testing.T) {
+	_, srv := newFakeS3(t)
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), twoAccounts, dir)
+	err := run(cfgPath, options{OnlyBucket: "zz"})
+	if err == nil || !strings.Contains(err.Error(), `bucket "zz" is not listed in accounts`) {
+		t.Errorf("run = %v, want an error that says the bucket is not listed", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out", "run.log")); !os.IsNotExist(err) {
+		t.Errorf("something was written although the bucket is not in the config: %v", err)
+	}
+}
+
+// A retry file belongs to one bucket, and -retry and -prefix cannot be used
+// together.
+func TestCheckOptions(t *testing.T) {
+	cases := []struct {
+		name string
+		opts options
+		want string
+	}{
+		{"retry and prefix", options{OnlyBucket: "ab", Prefix: "p/", RetryPath: "r.txt"}, "-retry and -prefix cannot be used together"},
+		{"retry without the bucket", options{RetryPath: "r.txt"}, "-retry needs -bkt: a retry file belongs to one bucket"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := checkOptions(c.opts)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("checkOptions = %v, want an error that says %q", err, c.want)
+			}
+		})
+	}
+	for _, opts := range []options{{}, {Prefix: "p/"}, {OnlyBucket: "ab", RetryPath: "r.txt"}} {
+		if err := checkOptions(opts); err != nil {
+			t.Errorf("checkOptions(%+v) = %v, want no error", opts, err)
+		}
+	}
+}
+
+// The storage answered that a bucket cannot be used (here 404): nothing of it
+// is scanned, the next buckets are scanned, and the run ends with an error
+// that counts the buckets that are not ok.
+func TestRunBucketNotScannedDoesNotStopTheBatch(t *testing.T) {
+	f, srv := newFakeS3(t)
+	f.missing["cd"] = true
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), twoAccounts, dir)
+	err := run(cfgPath, options{})
+	if err == nil || !strings.Contains(err.Error(), "1 of 4 buckets are not ok") {
+		t.Fatalf("run = %v, want an error that says one of four buckets is not ok", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out", "cd", "delete_markers.txt")); !os.IsNotExist(err) {
+		t.Errorf("cd was scanned although the storage said it cannot be used: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out", "cd", scanStatusName)); !os.IsNotExist(err) {
+		t.Errorf("cd got a scan_status.txt although it was not scanned: %v", err)
+	}
+	for _, bkt := range []string{"ef", "gh"} {
+		if got := readTestFile(t, filepath.Join(dir, "out", bkt, scanStatusName)); got != "ok\n" {
+			t.Errorf("scan_status.txt of %s = %q, want \"ok\\n\"", bkt, got)
+		}
+	}
+	log := readTestFile(t, filepath.Join(dir, "out", "run.log"))
+	for _, want := range []string{"bucket=cd not_scanned err=", "bucket=cd not_scanned\n", "buckets=4 ok=3 not_ok=1"} {
+		if !strings.Contains(log, want) {
+			t.Errorf("the run.log of the run has no line with %q:\n%s", want, log)
+		}
+	}
+}
+
+// The storage did not answer at all: the run stops with that error. It is not
+// counted as a bucket that was not scanned, and no other bucket is started.
+func TestRunStopsWhenTheStorageCannotBeReached(t *testing.T) {
+	_, srv := newFakeS3(t)
+	addr := srv.Listener.Addr().String()
+	srv.Close()
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, addr, twoAccounts, dir)
+	err := run(cfgPath, options{})
+	if err == nil || strings.Contains(err.Error(), "buckets are not ok") {
+		t.Fatalf("run = %v, want the error of the unreachable storage", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out", "cd")); !os.IsNotExist(err) {
+		t.Errorf("cd was started although the storage cannot be reached: %v", err)
+	}
+}

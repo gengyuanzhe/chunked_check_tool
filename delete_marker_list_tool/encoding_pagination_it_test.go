@@ -88,11 +88,11 @@ func seedAndScan(t *testing.T, keys []string, encoding bool) []string {
 	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(cfgPath, bucket, []RetryEntry{{Prefix: ""}}); err != nil {
+	if err := run(cfgPath, options{OnlyBucket: bucket}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 
-	dm, err := os.ReadFile(filepath.Join(outDir, "delete_markers.txt"))
+	dm, err := os.ReadFile(filepath.Join(outDir, bucket, "delete_markers.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -26,23 +26,26 @@ GOOS=linux GOARCH=arm64 go build -o delete_marker_list_arm64 .
 ## 运行命令
 
 ```bash
-# 基本用法（默认 mode 2 BFS 并发扫描整个桶）
+# 扫描配置里的所有桶（默认 mode 2 BFS 并发扫描），按配置里的顺序一个接一个
+./delete_marker_list_tool -c config.yaml
+
+# 只扫其中一个桶
 ./delete_marker_list_tool -c config.yaml -bkt mybucket
 
-# 限定前缀
+# 只扫这个前缀下面的内容
 ./delete_marker_list_tool -c config.yaml -bkt mybucket -prefix data/2026/
 
 # mode 1 单流递归（小桶/调试用，config 里设 list_type: 1）
-./delete_marker_list_tool -c config.yaml -bkt mybucket
+./delete_marker_list_tool -c config.yaml
 
 # 补齐场景：同目录追加跑多轮，结果自动并集
 # config 里设 output_dir_timestamp: false
 ./delete_marker_list_tool -c config.yaml -bkt mybucket
 # （上一轮的 list_failed.txt 手动清理后重跑，结果文件追加）
 
-# 失败 prefix 续扫（mode 2）：上一轮跑完后 list_failed.txt 非空，
-# 把它当 retry 文件继续扫这些 prefix。与 -prefix 互斥。
-./delete_marker_list_tool -c config.yaml -bkt mybucket -retry <prev_output_dir>/list_failed.txt
+# 失败位置续扫：上一轮跑完后这个桶的 list_failed.txt 存在，
+# 把它当 retry 文件，只从失败的位置继续扫这个桶。与 -prefix 互斥。
+./delete_marker_list_tool -c config.yaml -bkt mybucket -retry <prev_output_dir>/mybucket/list_failed.txt
 ```
 
 ## 命令参数
@@ -50,9 +53,9 @@ GOOS=linux GOARCH=arm64 go build -o delete_marker_list_arm64 .
 | flag | 必填 | 说明 |
 |---|---|---|
 | `-c` | 是 | 配置文件路径（YAML） |
-| `-bkt` | 是 | 桶名 |
-| `-prefix` | 否 | 列举起点前缀，默认空（整个桶）。与 `-retry` 互斥 |
-| `-retry` | 否 | retry 续扫文件，每行 `prefix\x1fkeyMarker\x1fversionIdMarker`（详见"续传工作流"）。与 `-prefix` 互斥；mode 1 + ≥2 entry 时报错 |
+| `-bkt` | 否 | 只扫这一个桶，桶名要在配置的 `accounts` 里。不给就扫配置里的所有桶 |
+| `-prefix` | 否 | 每个桶都从这个前缀开始扫，默认空（整个桶）。与 `-retry` 互斥 |
+| `-retry` | 否 | 某一个桶的 `list_failed.txt`，只从文件里记下的失败位置继续扫这个桶。必须同时用 `-bkt` 指明是哪个桶；与 `-prefix` 互斥；mode 1 + ≥2 entry 时报错（每行的格式见"续传工作流"） |
 
 无其他 flag。不支持 `-nextmarker`、`-check-file`、`-list-file`、`-backup-file`、`-resume-list`、`-resume-journal`（这些是 chunked_check_tool 的文件输入/断点续跑 flag，本工具刻意砍掉）。
 
@@ -130,6 +133,44 @@ repair_next_vid_marker_on_short_response: false # true=短响应触发时按 a/b
 ## 输出文件
 
 **文件格式契约**：所有 `\x1f` 行文件里，server 字段（key / version_id / prefix / keyMarker / versionIdMarker）一律 `url.QueryEscape` 编码态落盘，**与 `encoding_type_url` 配置无关**（编码恰一次，发生在 Output 写入层）；读取侧（本工具 `-retry`、下游 cleanup 工具）一律先 `url.QueryUnescape` 解码（恰一次）再使用。工具生成值（bkt / lastModified）字符集安全，原样落盘。
+
+每次运行一个目录，目录名是 `output_dir` 加时间戳。配置里的每个桶有自己的子目录，这个桶的文件都在里面：
+
+```
+out_20261214_103000/
+├── run.log               # 整批的记录
+├── ab/
+│   ├── delete_markers.txt
+│   ├── run.log
+│   ├── list_failed.log
+│   └── scan_status.txt
+└── cd/
+```
+
+`scan_status.txt` 只有一个词，在这个桶这一轮的扫描正常结束时写入，写在结果文件全部写完之后：
+
+- `ok`：扫完了，没有失败的列举请求。
+- `failed`：扫完了，但有列举请求失败，失败的位置在同目录的 `list_failed.txt` 里。
+- 文件不存在：这一轮没有正常扫完。可能是扫描前的检查没通过，也可能是扫描中途进程被打断。
+
+整批目录下的 `run.log` 每一行以时间开头。先是每个账户（`sk` 显示为 `***`），然后是每个桶的开始和结束，最后是汇总，例如：
+
+```
+2026/12/14 10:30:00 === accounts ===
+2026/12/14 10:30:00 account=0 ak=<AK> sk=*** buckets=[ab, cd]
+2026/12/14 10:30:01 bucket=ab start
+2026/12/14 10:35:20 bucket=ab done markers=678 list_failed=0
+2026/12/14 10:35:20 bucket=cd start
+2026/12/14 10:35:21 bucket=cd not_scanned err=operation error S3: HeadBucket, https response error StatusCode: 404
+2026/12/14 10:35:21 === batch summary ===
+2026/12/14 10:35:21 bucket=ab ok
+2026/12/14 10:35:21 bucket=cd not_scanned
+2026/12/14 10:35:21 buckets=2 ok=1 not_ok=1
+```
+
+**退出码**：全部的桶都是 `ok` 时是 0。只要有桶不是 `ok`，就是 1，并且报出有几个桶没扫完。检查桶时存储地址连不上，进程直接报错退出。
+
+下面的文件都在桶的子目录里：
 
 | 文件 | 内容 | 行格式 |
 |---|---|---|

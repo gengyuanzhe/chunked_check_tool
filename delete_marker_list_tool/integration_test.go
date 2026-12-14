@@ -152,15 +152,11 @@ func TestIntegration_Mode2_RetryFromFailedList(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	entries, err := readRetryEntries(retryPath)
-	if err != nil {
-		t.Fatalf("readRetryEntries: %v", err)
-	}
-	if err := run(cfgPath, bucket, entries); err != nil {
+	if err := run(cfgPath, options{OnlyBucket: bucket, RetryPath: retryPath}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 
-	dm, err := os.ReadFile(filepath.Join(dir, "out", "delete_markers.txt"))
+	dm, err := os.ReadFile(filepath.Join(dir, "out", bucket, "delete_markers.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +167,7 @@ func TestIntegration_Mode2_RetryFromFailedList(t *testing.T) {
 		t.Errorf("missing b/m.txt marker: %q", dm)
 	}
 
-	rl, err := os.ReadFile(filepath.Join(dir, "out", "run.log"))
+	rl, err := os.ReadFile(filepath.Join(dir, "out", bucket, "run.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,11 +255,11 @@ func TestIntegration_Mode2_PageLevelMarkerResume(t *testing.T) {
 	if len(entries) != 1 || entries[0].Prefix != "a/" || entries[0].KeyMarker != km || entries[0].VersionIDMarker != vidm {
 		t.Fatalf("parsed entry wrong: %+v", entries)
 	}
-	if err := run(cfgPath, bucket, entries); err != nil {
+	if err := run(cfgPath, options{OnlyBucket: bucket, RetryPath: retryPath}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 
-	rl, err := os.ReadFile(filepath.Join(dir, "out", "run.log"))
+	rl, err := os.ReadFile(filepath.Join(dir, "out", bucket, "run.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,11 +330,7 @@ func TestIntegration_Mode2_RetryMarkerPassedToRequest(t *testing.T) {
 	if err := os.WriteFile(retryPath, []byte(retryContent), 0644); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := readRetryEntries(retryPath)
-	if err != nil {
-		t.Fatalf("readRetryEntries: %v", err)
-	}
-	if err := run(cfgPath, "testbucket", entries); err != nil {
+	if err := run(cfgPath, options{OnlyBucket: "testbucket", RetryPath: retryPath}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if !sawMarker {

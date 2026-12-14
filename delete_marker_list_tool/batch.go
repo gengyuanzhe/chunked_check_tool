@@ -1,0 +1,228 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+)
+
+const (
+	// scanStatusName 是每个桶目录里记录这一轮扫描结果的文件。
+	scanStatusName = "scan_status.txt"
+
+	// scan_status.txt 只有下面两种内容。
+	statusOK     = "ok"     // 扫完了，没有失败的列举请求
+	statusFailed = "failed" // 扫完了，但有列举请求失败
+
+	// 没有扫成（扫描前的检查没通过）不写 scan_status.txt，只在整批的日志里用它。
+	statusNotScanned = "not_scanned"
+
+	// logTimeFormat 是 log 包默认的时间格式，整批日志的每一行以它开头。
+	logTimeFormat = "2006/01/02 15:04:05"
+)
+
+// bucketResult 是一个桶这一轮的结果。Err 只在 Status 是 statusNotScanned 时非空。
+type bucketResult struct {
+	Bucket     string
+	Status     string
+	Markers    int64 // 这一轮找到的删除标记数
+	ListFailed int64 // 这一轮失败的列举请求数
+	Err        error
+}
+
+// logBatchf 往 w 写一行整批的日志：时间、一个空格、内容、换行。
+func logBatchf(w io.Writer, format string, args ...any) {
+	fmt.Fprintf(w, logTime()+" "+format+"\n", args...)
+}
+
+func logTime() string { return time.Now().Format(logTimeFormat) }
+
+// isHTTPResponse 报告 err 是不是存储给出的应答（例如 403、404）。
+// 没有得到应答时（存储地址连不上），SDK 也用同一个错误类型包起来，但里面的
+// StatusCode 是 0：有应答时它不会是 0。
+func isHTTPResponse(err error) bool {
+	var re *awshttp.ResponseError
+	return errors.As(err, &re) && re.Response != nil && re.Response.StatusCode != 0
+}
+
+// runBatch 按配置里的顺序逐个桶扫描（opts.OnlyBucket 非空时只有它），一个桶
+// 做完才开始下一个。结果记在整批目录的 run.log 里。
+//
+// 检查某个桶时存储没有应答，立即返回那个错误：每个桶都会这样，继续没有意义。
+// 全部扫完后只要有桶不是 ok，就返回一个错误，写明有几个桶没扫完。
+func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
+	buckets, err := cfg.buckets(opts.OnlyBucket)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(cfg.OutputDir, 0755); err != nil {
+		return fmt.Errorf("mkdir output: %w", err)
+	}
+	// 整批的 run.log 先于任何桶的文件打开。
+	runLog, err := os.OpenFile(filepath.Join(cfg.OutputDir, "run.log"),
+		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return fmt.Errorf("open run.log: %w", err)
+	}
+	defer runLog.Close()
+	blog := io.MultiWriter(stdout, runLog)
+
+	logBatchf(blog, "=== accounts ===")
+	for i, a := range cfg.Accounts {
+		logBatchf(blog, "account=%d ak=%s sk=*** buckets=[%s]", i, a.AK, strings.Join(a.Buckets, ", "))
+	}
+
+	var results []bucketResult
+	for _, bkt := range buckets {
+		logBatchf(blog, "bucket=%s start", bkt)
+		entries, err := resolveEntries(opts.Prefix, opts.RetryPath)
+		if err != nil {
+			return err
+		}
+		res, err := scanBucket(cfg.forBucket(bkt), bkt, entries, stdout, stderr)
+		if err != nil {
+			return err
+		}
+		switch res.Status {
+		case statusOK:
+			logBatchf(blog, "bucket=%s done markers=%d list_failed=%d", bkt, res.Markers, res.ListFailed)
+		case statusFailed:
+			logBatchf(blog, "bucket=%s failed markers=%d list_failed=%d", bkt, res.Markers, res.ListFailed)
+		default:
+			logBatchf(blog, "bucket=%s not_scanned err=%s", bkt, strings.ReplaceAll(res.Err.Error(), "\n", " "))
+		}
+		results = append(results, res)
+	}
+
+	logBatchf(blog, "=== batch summary ===")
+	notOK := 0
+	for _, res := range results {
+		logBatchf(blog, "bucket=%s %s", res.Bucket, res.Status)
+		if res.Status != statusOK {
+			notOK++
+		}
+	}
+	logBatchf(blog, "buckets=%d ok=%d not_ok=%d", len(results), len(results)-notOK, notOK)
+	if notOK > 0 {
+		return fmt.Errorf("%d of %d buckets are not ok", notOK, len(results))
+	}
+	return nil
+}
+
+// scanBucket 用 bcfg 扫描 bucket 一个桶。bcfg 是 Config.forBucket 为这个桶
+// 准备好的配置：密钥是它所属账户的，输出目录是它自己的子目录。
+//
+// 检查桶时出错分两种。存储给出了应答（例如 404、403）：这个桶没有扫成，返回
+// statusNotScanned 和 nil，runBatch 接着扫下一个桶。存储没有应答：返回那个
+// 错误，runBatch 整批停止。
+//
+// 扫描结束、结果文件全部写完并关闭之后，把这一轮的结果写进 scan_status.txt。
+func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, stdout, stderr io.Writer) (bucketResult, error) {
+	if err := os.MkdirAll(bcfg.OutputDir, 0755); err != nil {
+		return bucketResult{}, fmt.Errorf("mkdir output: %w", err)
+	}
+
+	// run.log 第一个 open（对齐 chunked_check_tool/main.go:102-110）。
+	runLog, err := os.OpenFile(filepath.Join(bcfg.OutputDir, "run.log"),
+		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return bucketResult{}, fmt.Errorf("open run.log: %w", err)
+	}
+	defer runLog.Close()
+	mwOut := io.MultiWriter(stdout, runLog)
+	mwErr := io.MultiWriter(stderr, runLog)
+
+	// prefix 显示：单 prefix 直显，多 prefix（retry 模式）显示数量避免一行过长。
+	prefixDisplay := entries[0].Prefix
+	if len(entries) > 1 {
+		prefixDisplay = fmt.Sprintf("(%d prefixes from -retry)", len(entries))
+	}
+	printConfigSnapshot(mwErr, bcfg, bucket, prefixDisplay)
+
+	start := time.Now()
+
+	ctx := context.Background()
+
+	// 启动期创建并预检所有需要的 client——任一 BucketExists 出错都在这里处理。
+	// mode 1 持 1 个 client（Endpoints[0]）；mode 2 持 len(Endpoints) 个（每个
+	// endpoint 一个），worker 按 idx % N 取。
+	nClients := 1
+	if bcfg.ListType == 2 {
+		nClients = len(bcfg.Endpoints)
+	}
+	clients := make([]*S3Client, 0, nClients)
+	for i := 0; i < nClients; i++ {
+		endpoint := bcfg.Endpoints[i%len(bcfg.Endpoints)]
+		c, err := NewS3Client(bcfg, endpoint)
+		if err != nil {
+			return bucketResult{}, fmt.Errorf("create client for endpoint %s: %w", endpoint, err)
+		}
+		exists, err := c.BucketExists(ctx, bucket)
+		if err != nil {
+			if !isHTTPResponse(err) {
+				return bucketResult{}, fmt.Errorf("bucket %s on endpoint %s: %w", bucket, endpoint, err)
+			}
+			fmt.Fprintf(mwErr, "bucket exists probe failed for endpoint %s: %v\n", endpoint, err)
+			return bucketResult{Bucket: bucket, Status: statusNotScanned, Err: err}, nil
+		}
+		if !exists {
+			err := fmt.Errorf("bucket %s does not exist (probed via %s)", bucket, endpoint)
+			fmt.Fprintln(mwErr, "error:", err)
+			return bucketResult{Bucket: bucket, Status: statusNotScanned, Err: err}, nil
+		}
+		clients = append(clients, c)
+	}
+
+	out, err := NewOutput(bcfg, bucket)
+	if err != nil {
+		return bucketResult{}, err
+	}
+
+	var stats Stats
+	progress := NewProgressPrinter(mwOut)
+	progress.SetInterval(bcfg.ProgressInterval)
+	stats.Latency.SetWindow(time.Duration(bcfg.LatencyWindowSec) * time.Second)
+	for _, c := range clients {
+		c.SetLatencyTracker(&stats.Latency)
+	}
+	// debug_log: true 时建 Debug-level slog logger 路由到 run.log + 终端，
+	// 注入所有 S3Client 打每次请求的 marker（req/resp/err）。false 时不注入（nil），零成本静默。
+	if bcfg.DebugLog {
+		logger := slog.New(slog.NewTextHandler(mwErr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		for _, c := range clients {
+			c.SetLogger(logger)
+		}
+	}
+
+	l := NewLister(bcfg, clients, out, &stats, progress)
+	listErr := l.Run(ctx, bucket, entries)
+
+	stats.SetTotalDuration(time.Since(start))
+	out.FlushAndWait()
+	out.Close()
+
+	stats.PrintSummary(mwOut)
+
+	snap := stats.Snapshot()
+	status := statusOK
+	if listErr != nil || snap.ListFailed > 0 {
+		status = statusFailed
+	}
+	if err := os.WriteFile(filepath.Join(bcfg.OutputDir, scanStatusName), []byte(status+"\n"), 0644); err != nil {
+		return bucketResult{}, fmt.Errorf("write %s: %w", scanStatusName, err)
+	}
+	return bucketResult{
+		Bucket:     bucket,
+		Status:     status,
+		Markers:    snap.DeleteMarkers,
+		ListFailed: snap.ListFailed,
+	}, nil
+}

@@ -32,11 +32,11 @@ func TestRun_EndToEnd_HappyPath(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(cfgPath, "testbucket", []RetryEntry{{Prefix: ""}}); err != nil {
+	if err := run(cfgPath, options{}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	// run.log exists with summary
-	rl, err := os.ReadFile(filepath.Join(dir, "out", "run.log"))
+	rl, err := os.ReadFile(filepath.Join(dir, "out", "testbucket", "run.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestRun_EndToEnd_HappyPath(t *testing.T) {
 		t.Errorf("run.log should mask sk: %q", rl)
 	}
 	// delete_markers.txt has the two markers
-	dm, err := os.ReadFile(filepath.Join(dir, "out", "delete_markers.txt"))
+	dm, err := os.ReadFile(filepath.Join(dir, "out", "testbucket", "delete_markers.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestRun_RejectsInvalidListType(t *testing.T) {
 		"",
 	}, "\n")
 	os.WriteFile(cfgPath, []byte(cfgBody), 0644)
-	err := run(cfgPath, "testbucket", []RetryEntry{{Prefix: ""}})
+	err := run(cfgPath, options{})
 	if err == nil {
 		t.Errorf("expected error for list_type=5")
 	}
@@ -103,7 +103,7 @@ func TestRun_BucketDoesNotExist(t *testing.T) {
 	os.WriteFile(cfgPath, []byte(cfgBody), 0644)
 	// fake server returns 200 for HEAD on testbucket; use a different bucket name
 	// so BucketExists returns false.
-	err := run(cfgPath, "nonexistentbucket", []RetryEntry{{Prefix: ""}})
+	err := run(cfgPath, options{})
 	if err == nil {
 		t.Errorf("expected error for non-existent bucket")
 	}
@@ -222,11 +222,11 @@ func TestRun_ShortResponseWarning(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(cfgPath, "testbucket", []RetryEntry{{Prefix: ""}}); err != nil {
+	if err := run(cfgPath, options{}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	// list_failed.log 含 short response 警告。
-	logBytes, err := os.ReadFile(filepath.Join(dir, "out", "list_failed.log"))
+	logBytes, err := os.ReadFile(filepath.Join(dir, "out", "testbucket", "list_failed.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,11 +238,11 @@ func TestRun_ShortResponseWarning(t *testing.T) {
 		t.Errorf("warning missing counts: %q", logStr)
 	}
 	// list_failed.txt 不应被创建——这是警告不是失败。
-	if _, err := os.Stat(filepath.Join(dir, "out", "list_failed.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "out", "testbucket", "list_failed.txt")); !os.IsNotExist(err) {
 		t.Errorf("list_failed.txt should not exist for a warning: %v", err)
 	}
 	// delete_markers.txt 含第一页扫出的 marker。
-	dm, err := os.ReadFile(filepath.Join(dir, "out", "delete_markers.txt"))
+	dm, err := os.ReadFile(filepath.Join(dir, "out", "testbucket", "delete_markers.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,10 +300,10 @@ func TestRun_WireDecodeFailedWarning(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(cfgPath, "testbucket", []RetryEntry{{Prefix: ""}}); err != nil {
+	if err := run(cfgPath, options{}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	logBytes, err := os.ReadFile(filepath.Join(dir, "out", "list_failed.log"))
+	logBytes, err := os.ReadFile(filepath.Join(dir, "out", "testbucket", "list_failed.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +315,7 @@ func TestRun_WireDecodeFailedWarning(t *testing.T) {
 		t.Errorf("warning missing raw value: %q", logStr)
 	}
 	// list_failed.txt 不应被创建——这是警告不是失败。
-	if _, err := os.Stat(filepath.Join(dir, "out", "list_failed.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "out", "testbucket", "list_failed.txt")); !os.IsNotExist(err) {
 		t.Errorf("list_failed.txt should not exist for a warning: %v", err)
 	}
 }
@@ -364,7 +364,7 @@ func TestRun_Mode2_StartupEndpointFailureExits(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0644); err != nil {
 		t.Fatal(err)
 	}
-	err := run(cfgPath, "testbucket", []RetryEntry{{Prefix: "a/"}, {Prefix: "b/"}})
+	err := run(cfgPath, options{})
 	if err == nil {
 		t.Errorf("expected error: dead endpoint should fail BucketExists at startup")
 	}
@@ -427,10 +427,15 @@ func TestRun_RetryMode_ScansRetryPrefixes(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(cfgPath, "testbucket", []RetryEntry{{Prefix: "a/"}, {Prefix: "b/"}}); err != nil {
+	// retry 文件里是 a/ 和 b/ 两个位置。
+	retryPath := filepath.Join(dir, "retry.txt")
+	if err := os.WriteFile(retryPath, []byte("a%2F\nb%2F\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(cfgPath, options{OnlyBucket: "testbucket", RetryPath: retryPath}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	dm, err := os.ReadFile(filepath.Join(dir, "out", "delete_markers.txt"))
+	dm, err := os.ReadFile(filepath.Join(dir, "out", "testbucket", "delete_markers.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}

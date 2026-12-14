@@ -1,44 +1,68 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
-	"time"
 )
 
 // main 解析 flag，调用 run。错误时 stderr + exit 1。
-// -prefix 和 -retry 互斥：-retry 从文件读 prefix 列表（一行一个），-prefix
-// 是单值的语法糖。两者都空 = 扫整个 bucket（root prefix）。
-// -retry 文件每行格式（三字段均为 URL 编码态，读取时解码）：
+// 不给 -bkt 时扫描配置里的所有桶。-prefix 和 -retry 是扫描的起点，两者互斥；
+// -retry 文件每行的格式（三字段均为 URL 编码态，读取时解码）：
 // prefix\x1fkeyMarker\x1fversionIdMarker（空 marker = 从第一页扫）。
 func main() {
 	cfgPath := flag.String("c", "", "config yaml path")
-	bucket := flag.String("bkt", "", "bucket name")
-	prefix := flag.String("prefix", "", "list prefix (default empty = whole bucket; mutually exclusive with -retry)")
-	retryPath := flag.String("retry", "", "retry prefix file (one entry per line: url-encoded prefix\\x1fkeyMarker\\x1fversionIdMarker; mutually exclusive with -prefix)")
+	var opts options
+	flag.StringVar(&opts.OnlyBucket, "bkt", "", "scan only this bucket; it must be listed in accounts (default: every bucket)")
+	flag.StringVar(&opts.Prefix, "prefix", "", "list prefix of every bucket scanned (default empty = whole bucket)")
+	flag.StringVar(&opts.RetryPath, "retry", "", "list_failed.txt of the bucket named by -bkt: go on scanning that bucket from the failed positions in it (needs -bkt)")
 	flag.Parse()
 
-	if *cfgPath == "" || *bucket == "" {
-		fmt.Fprintln(os.Stderr, "usage: -c config.yaml -bkt <bucket> [-prefix p | -retry file]")
+	if *cfgPath == "" {
+		fmt.Fprintln(os.Stderr, "usage: -c config.yaml [-bkt <bucket>] [-prefix <p> | -bkt <bucket> -retry <file>]")
 		os.Exit(2)
 	}
 
-	entries, err := resolveEntries(*prefix, *retryPath)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(2)
-	}
-
-	if err := run(*cfgPath, *bucket, entries); err != nil {
+	if err := run(*cfgPath, opts); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
+}
+
+// options 是 -c 之外的命令行参数。
+type options struct {
+	OnlyBucket string // -bkt；空 = 配置里的所有桶
+	Prefix     string // -prefix
+	RetryPath  string // -retry
+}
+
+// checkOptions 检查参数能不能一起用。一个 retry 文件只属于一个桶，所以 -retry
+// 要和 -bkt 一起给；它和 -prefix 都是扫描的起点，不能同时给。
+func checkOptions(opts options) error {
+	if opts.RetryPath == "" {
+		return nil
+	}
+	if opts.Prefix != "" {
+		return fmt.Errorf("-retry and -prefix cannot be used together")
+	}
+	if opts.OnlyBucket == "" {
+		return fmt.Errorf("-retry needs -bkt: a retry file belongs to one bucket")
+	}
+	return nil
+}
+
+// run 读配置，按参数扫描配置里的桶。
+func run(cfgPath string, opts options) error {
+	if err := checkOptions(opts); err != nil {
+		return err
+	}
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	return runBatch(cfg, opts, os.Stdout, os.Stderr)
 }
 
 // resolveEntries 把 -prefix / -retry flag 解析成初始 RetryEntry 列表。
@@ -56,106 +80,6 @@ func resolveEntries(prefix, retryPath string) ([]RetryEntry, error) {
 		return []RetryEntry{{Prefix: prefix}}, nil
 	}
 	return []RetryEntry{{Prefix: ""}}, nil
-}
-
-// run 是主流程，被 main 和测试调用。返回 nil 表示成功扫完。
-// entries 是初始入队条目列表（至少 1 个元素）；mode 1 只用 entries[0]，
-// mode 2 全部入队。
-func run(cfgPath, bucket string, entries []RetryEntry) error {
-	cfg, err := LoadConfig(cfgPath)
-	if err != nil {
-		return err
-	}
-	// 密钥写在 accounts 里：用 bucket 所属账户的那一组。
-	bcfg := cfg.forBucket(bucket)
-	if bcfg.AK == "" {
-		return fmt.Errorf("bucket %q is not listed in accounts", bucket)
-	}
-	cfg.AK, cfg.SK = bcfg.AK, bcfg.SK
-
-	if err := os.MkdirAll(cfg.OutputDir, 0755); err != nil {
-		return fmt.Errorf("mkdir output: %w", err)
-	}
-
-	// run.log 第一个 open（对齐 chunked_check_tool/main.go:102-110）。
-	runLog, err := os.OpenFile(filepath.Join(cfg.OutputDir, "run.log"),
-		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		return fmt.Errorf("open run.log: %w", err)
-	}
-	defer runLog.Close()
-	mwOut := io.MultiWriter(os.Stdout, runLog)
-	mwErr := io.MultiWriter(os.Stderr, runLog)
-
-	// 配置快照（sk 掩码）。prefix 显示：单 prefix 直显，多 prefix（retry 模式）
-	// 显示数量避免 run.log 一行过长。
-	prefixDisplay := entries[0].Prefix
-	if len(entries) > 1 {
-		prefixDisplay = fmt.Sprintf("(%d prefixes from -retry)", len(entries))
-	}
-	printConfigSnapshot(mwErr, cfg, bucket, prefixDisplay)
-
-	start := time.Now()
-
-	ctx := context.Background()
-
-	// 启动期创建并预检所有需要的 client——fail-fast：
-	// mode 1 持 1 个 client（Endpoints[0]）；mode 2 持 len(Endpoints) 个（每个 endpoint 一个）。
-	// 任一 BucketExists 失败直接 return err，进程退出，不让 worker 半启动后才暴露死 endpoint。
-	// 预检通过的 client 在 runMode1/runMode2 直接复用——runMode2 不再创建 client。
-	nClients := 1
-	if cfg.ListType == 2 {
-		nClients = len(cfg.Endpoints)
-	}
-	clients := make([]*S3Client, 0, nClients)
-	for i := 0; i < nClients; i++ {
-		endpoint := cfg.Endpoints[i%len(cfg.Endpoints)]
-		c, err := NewS3Client(cfg, endpoint)
-		if err != nil {
-			return fmt.Errorf("create client for endpoint %s: %w", endpoint, err)
-		}
-		exists, err := c.BucketExists(ctx, bucket)
-		if err != nil {
-			fmt.Fprintf(mwErr, "bucket exists probe failed for endpoint %s: %v\n", endpoint, err)
-			return err
-		}
-		if !exists {
-			return fmt.Errorf("bucket %s does not exist (probed via %s)", bucket, endpoint)
-		}
-		clients = append(clients, c)
-	}
-
-	out, err := NewOutput(cfg, bucket)
-	if err != nil {
-		return err
-	}
-
-	var stats Stats
-	progress := NewProgressPrinter(mwOut)
-	progress.SetInterval(cfg.ProgressInterval)
-	stats.Latency.SetWindow(time.Duration(cfg.LatencyWindowSec) * time.Second)
-	for _, c := range clients {
-		c.SetLatencyTracker(&stats.Latency)
-	}
-	// debug_log: true 时建 Debug-level slog logger 路由到 run.log + 终端，
-	// 注入所有 S3Client 打每次请求的 marker（req/resp/err）。false 时不注入（nil），零成本静默。
-	if cfg.DebugLog {
-		logger := slog.New(slog.NewTextHandler(mwErr, &slog.HandlerOptions{Level: slog.LevelDebug}))
-		for _, c := range clients {
-			c.SetLogger(logger)
-		}
-	}
-
-	l := NewLister(cfg, clients, out, &stats, progress)
-	listErr := l.Run(ctx, bucket, entries)
-
-	stats.SetTotalDuration(time.Since(start))
-	out.FlushAndWait()
-	out.Close()
-
-	stats.PrintSummary(mwOut)
-
-	return listErr
 }
 
 // printConfigSnapshot 打印配置快照。sk 掩码为 ***（对齐 chunked_check_tool/main.go:174-210）。

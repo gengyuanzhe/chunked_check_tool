@@ -23,8 +23,9 @@
 
 | 文件 | 职责 |
 |---|---|
-| `main.go` | flag 解析（`-c`/`-bkt`/`-prefix`）、`run` 编排、run.log 打开（第一个 open）、配置快照打印（sk 掩码）、BucketExists 预检、summary 打印。无信号处理器 |
-| `config.go` | `Config` 结构体 + `LoadConfig`（YAML，带默认值 + 校验 + 时间戳后缀重写） |
+| `main.go` | 命令行参数（`options`）、参数能不能一起用的检查（`checkOptions`）、`run`（读配置后交给 `runBatch`）、`resolveEntries`（`-prefix`/`-retry` 到扫描起点的转换）、配置快照打印（sk 掩码）。无信号处理器 |
+| `config.go` | `Account` 和 `Config` 结构体、`LoadConfig`（YAML，带默认值 + 校验 + 时间戳后缀重写）、`validateAccounts`、`forBucket`（按桶取密钥和子目录）、`buckets`（按配置的顺序列出要扫的桶） |
+| `batch.go` | `runBatch`：按配置的顺序逐个桶调用 `scanBucket`，写整批目录的 `run.log`；`scanBucket`：一个桶的完整流程（检查桶、扫描、汇总），结束后写 `scan_status.txt`；`isHTTPResponse`：区分「存储给了应答」和「没有得到应答」 |
 | `s3client.go` | `S3Client`（s3.Client 包装）、`ListVersionsPage(ctx, bkt, prefix, recursive, keyMarker, versionIDMarker) (*VersionPage, error)`（page-at-a-time：每调一次返回一页 Version+DeleteMarker+CommonPrefixes）、`BucketExists`、`SetLogger`（cfg.DebugLog=true 时注入 Debug-level slog，打每次请求的 marker req/resp/err）。transport 调优对齐 chunked_check_tool |
 | `lister.go` | `Lister`：mode 1 单流 + mode 2 BFS 两种驱动；分页循环在 worker 内部（keyMarker/versionIDMarker 是局部变量，失败时即续传点）；不再有 `isCommonPrefix` 启发式（AWS SDK 按 XML 标签区分 Version/DeleteMarker/CommonPrefixes）；`recordListFailed` 从 `*awshttp.ResponseError` 提 StatusCode + reqID |
 | `queue.go` | 无界前缀队列（slice + mutex + cond），ctx-aware Pop，`SignalDone` 终止。对齐 chunked_check_tool/queue.go 形态，砍掉 Drain（无优雅退出） |
@@ -38,17 +39,20 @@
 
 ```mermaid
 flowchart TD
-    Start([main]) --> LoadCfg[LoadConfig<br/>YAML + 默认值 + 校验]
-    LoadCfg --> OpenLog[打开 run.log]
-    OpenLog --> Snapshot[打印 config 快照<br/>sk 掩码为 ***]
-    Snapshot --> Preflight[BucketExists 预检<br/>失败硬退出]
-    Preflight --> NewClient[NewS3Client<br/>注入 latency tracker]
-    NewClient --> NewOut[NewOutput<br/>启动 3 个 writer + 3s flush]
-    NewOut --> Mode{list_type}
-    Mode -->|1| M1[mode 1: 单流递归列举]
-    Mode -->|2| M2[mode 2: BFS delimiter 并发列举]
-    M1 --> Summary[打印 summary<br/>scanned/markers/list_failed/total_sec]
-    M2 --> Summary
+    Start([main]) --> Check[检查参数能不能一起用]
+    Check --> LoadCfg[LoadConfig<br/>YAML + 默认值 + 校验]
+    LoadCfg --> Batch[打开整批目录的 run.log<br/>记下每个账户]
+    Batch --> Next{还有没扫的桶吗}
+    Next -->|有| Take[取下一个桶<br/>用它所属账户的密钥]
+    Take --> Preflight[检查桶能不能访问]
+    Preflight -->|存储没有应答| Stop[整批停止并报错]
+    Preflight -->|存储说桶不能用| NotScanned[记为没扫成]
+    Preflight -->|能访问| Scan[扫描这个桶<br/>结果写进它的子目录]
+    Scan --> Status[结果文件写完后<br/>写 scan_status.txt]
+    Status --> Summary[打印这个桶的 summary]
+    Summary --> NotScanned
+    NotScanned --> Next
+    Next -->|没有| BatchSummary[整批汇总<br/>有桶不是 ok 就报错]
 ```
 
 ### mode 1 — 单流递归
@@ -146,6 +150,12 @@ flowchart TD
 14. **`-retry` 是 next-marker 页级续传**：每行格式 `prefix\x1fkeyMarker\x1fversionIdMarker`（三字段均为 URL 编码态，读取时 `parseRetryLine` 解码）——失败 prefix 已扫完的最后一页的 next-marker 被写入 `list_failed.txt`，retry 时从该 marker 起续扫（不重扫已扫页）。`list_failed.txt` 行格式：`<编码prefix>\x1f<编码keyMarker>\x1f<编码versionIdMarker>\n`，三个 marker 都空 = 从第一页扫（含 root prefix）。prefix/markers 含 `\x1f`/`\n` 等撕裂字符无碍——文件恒为编码态，行结构不会破。`ListVersionsPage` 是 page-at-a-time：worker 分页循环里 `keyMarker`/`versionIDMarker` 是局部变量，失败时它们的值就是这次失败请求用的 marker = 续传点，直接 `recordListFailed(prefix, keyMarker, versionIDMarker, err)`——无 channel、无时序依赖、不可能丢 marker。
 
 15. **密钥只从 `accounts` 读**：配置里的 `accounts` 列表每项是一组 `ak`、`sk` 和它的 `buckets`，工具按列表的顺序逐个桶扫描。`Config.AK`、`Config.SK` 不对应任何配置项（yaml 标签是 `-`），由 `Config.forBucket` 按桶所属的账户填入。启动时检查四件事：列表至少一项；每项的 `ak`、`sk`、`buckets` 都填了；桶名能当目录名；同一个桶名只出现一次。桶名是结果子目录的名字，重名会让两组密钥的结果混在一起。
+
+16. **每个桶的结果在自己的子目录里**：`<output_dir>_<时间戳>/<桶名>/`，里面的文件和单桶运行时一样。不同账户的桶不能写进同一个文件：结果行只记桶名，不记用的是哪组密钥。
+
+17. **`scan_status.txt` 在结果文件全部写完并关闭之后才写**：内容只有 `ok` 和 `failed`，文件不存在表示这一轮没有正常扫完。顺序反过来，补扫会把一个结果还没写完的桶当成扫完了。
+
+18. **检查桶时没有得到 HTTP 应答，整批停止；得到应答但存储说这个桶不能用，记为没扫成并继续下一个桶。** 区分办法在 `batch.go` 的 `isHTTPResponse`：没有得到应答时，SDK 的错误虽然也是 `*awshttp.ResponseError`，但里面的 `StatusCode` 是 0。
 
 ## 6. 约束
 
