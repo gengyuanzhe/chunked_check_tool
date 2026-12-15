@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -19,6 +22,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	smithy "github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // S3Client 包装单个 s3.Client。本工具用 ListObjectVersions（版本化列举）
@@ -388,13 +394,81 @@ func (c *S3Client) BucketExists(ctx context.Context, bucket string) (bool, error
 	return true, nil
 }
 
-// BucketVersioning 返回桶的多版本状态，也就是 GetBucketVersioning 应答里的 Status：
-// "Enabled"、"Suspended"；桶从来没有开启过多版本时，应答里没有 Status，返回空字符串。
-// 出错时返回空字符串和那个错误，调用方不能把这种情况当成「没有开启过」。
+// BucketVersioning 返回桶的多版本状态："Enabled"、"Suspended"；桶从来没有开启过多版本时，
+// 应答是一个没有 Status 的 VersioningConfiguration，这时返回空字符串。
+//
+// 出错时返回空字符串和那个错误，调用方不能把这种情况当成「没有开启过」。SDK 解析这个
+// 应答时只找 Status 元素：正文为空、是别的元素，或者 Status 没有内容，它都给出空的
+// Status，和「从来没有开启过」分不开。所以这里把应答正文留下来，由
+// parseVersioningConfiguration 严格判断，拿不准的一律算作出错。
 func (c *S3Client) BucketVersioning(ctx context.Context, bucket string) (string, error) {
-	out, err := c.client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String(bucket)})
+	var body []byte
+	_, err := c.client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String(bucket)},
+		func(o *s3.Options) {
+			o.APIOptions = append(o.APIOptions, keepResponseBody(&body))
+		})
 	if err != nil {
 		return "", err
 	}
-	return string(out.Status), nil
+	return parseVersioningConfiguration(body)
+}
+
+// keepResponseBody 返回一个 SDK 中间件的配置：在 SDK 解析之前，把 2xx 应答的正文完整
+// 读出来存进 into，再放回去让 SDK 照常解析。
+func keepResponseBody(into *[]byte) func(*middleware.Stack) error {
+	return func(stack *middleware.Stack) error {
+		return stack.Deserialize.Add(middleware.DeserializeMiddlewareFunc("ListToolKeepResponseBody",
+			func(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (middleware.DeserializeOutput, middleware.Metadata, error) {
+				out, metadata, err := next.HandleDeserialize(ctx, in)
+				if err != nil {
+					return out, metadata, err
+				}
+				resp, ok := out.RawResponse.(*smithyhttp.Response)
+				if !ok || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+					return out, metadata, nil
+				}
+				original := resp.Body
+				body, readErr := io.ReadAll(original)
+				if readErr != nil {
+					return out, metadata, &smithy.DeserializationError{
+						Err: fmt.Errorf("read the answer of the storage: %w", readErr),
+					}
+				}
+				original.Close()
+				*into = body
+				resp.Body = &replayBody{Reader: bytes.NewReader(body), Closer: original}
+				return out, metadata, nil
+			}), middleware.After)
+	}
+}
+
+// replayBody 让已经读出来的正文还能再读一遍；关闭它时关闭原来的正文。
+type replayBody struct {
+	io.Reader
+	io.Closer
+}
+
+// parseVersioningConfiguration 解析查询多版本状态的应答正文。正文必须是一个
+// VersioningConfiguration 元素：里面没有 Status，表示桶从来没有开启过多版本，返回空字符串；
+// Status 是 Enabled 或 Suspended 时，返回它。其余情况都返回错误：正文为空或不是 XML，
+// 根元素不是 VersioningConfiguration，Status 没有内容，或者 Status 是别的值。
+// 返回错误是为了让调用方照常扫描这个桶：拿不准的时候不能跳过。
+func parseVersioningConfiguration(body []byte) (string, error) {
+	var config struct {
+		XMLName xml.Name
+		Status  *string `xml:"Status"`
+	}
+	if err := xml.Unmarshal(body, &config); err != nil {
+		return "", fmt.Errorf("the versioning answer is not a VersioningConfiguration: %w", err)
+	}
+	if config.XMLName.Local != "VersioningConfiguration" {
+		return "", fmt.Errorf("the versioning answer is a %s element, not a VersioningConfiguration", config.XMLName.Local)
+	}
+	switch {
+	case config.Status == nil:
+		return "", nil
+	case *config.Status == "Enabled" || *config.Status == "Suspended":
+		return *config.Status, nil
+	}
+	return "", fmt.Errorf("the versioning answer has the status %q", *config.Status)
 }

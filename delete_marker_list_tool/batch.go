@@ -49,11 +49,6 @@ type bucketResult struct {
 	Markers    int64 // 这一轮找到的删除标记数
 	ListFailed int64 // 这一轮失败的列举请求数
 	Err        error
-
-	// Versioning 是查到的多版本状态：Enabled、Suspended、never_enabled 或 unknown。
-	// VersioningErr 只在 Versioning 是 unknown 时非空，说明没查到的原因。
-	Versioning    string
-	VersioningErr error
 }
 
 // logBatchf 往 w 写一行整批的日志：时间、一个空格、内容、换行。
@@ -80,7 +75,8 @@ func isHTTPResponse(err error) bool {
 // 做完才开始下一个。结果记在整批目录的 run.log 里。
 //
 // 检查某个桶时存储没有应答，立即返回那个错误：每个桶都会这样，继续没有意义。
-// 全部扫完后只要有桶不是 ok，就返回一个错误，写明有几个桶没扫完。
+// 全部扫完后只要有桶没有完成（没扫成，或者有列举请求失败），就返回一个错误，写明
+// 有几个桶没完成。因为从来没有开启过多版本而跳过的桶算作完成。
 func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 	buckets, err := cfg.buckets(opts.OnlyBucket)
 	if err != nil {
@@ -132,16 +128,9 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 			}
 		}
 		logBatchf(blog, "bucket=%s start", bkt)
-		res, err := scanBucket(cfg.forBucket(bkt), bkt, entries, stdout, stderr)
+		res, err := scanBucket(cfg.forBucket(bkt), bkt, entries, blog, stdout, stderr)
 		if err != nil {
 			return err
-		}
-		if res.Versioning != "" {
-			reason := ""
-			if res.VersioningErr != nil {
-				reason = " err=" + errorOnOneLine(res.VersioningErr)
-			}
-			logBatchf(blog, "bucket=%s versioning=%s%s", bkt, res.Versioning, reason)
 		}
 		switch res.Status {
 		case statusOK:
@@ -171,7 +160,7 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 }
 
 // scanBucket 用 bcfg 扫描 bucket 一个桶。bcfg 是 Config.forBucket 为这个桶
-// 准备好的配置：密钥是它所属账户的，输出目录是它自己的子目录。
+// 准备好的配置：密钥是它所属账户的，输出目录是它自己的子目录。整批的日志写到 blog。
 //
 // 检查桶时出错分两种。存储给出了应答（例如 404、403）：这个桶没有扫成，返回
 // statusNotScanned 和 nil，runBatch 接着扫下一个桶。存储没有应答：返回那个
@@ -181,7 +170,7 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 // 删除标记，直接跳过：不建结果文件，不写 scan_status.txt。
 //
 // 扫描结束、结果文件写到磁盘并关闭之后，把这一轮的结果写进 scan_status.txt。
-func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, stdout, stderr io.Writer) (bucketResult, error) {
+func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, blog io.Writer, stdout, stderr io.Writer) (bucketResult, error) {
 	if err := os.MkdirAll(bcfg.OutputDir, 0755); err != nil {
 		return bucketResult{}, fmt.Errorf("mkdir output: %w", err)
 	}
@@ -241,8 +230,15 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, stdout, stder
 	// 删除标记，不带版本号删除对象也还会产生删除标记。查不到时不跳过，照常扫描。
 	versioning, versioningErr := versioningState(ctx, clients[0], bucket)
 	fmt.Fprintf(mwOut, "versioning=%s\n", versioning)
+	// 查到就写进整批的日志，不等这个桶扫完：一个桶可能要扫几个小时，中途被打断时
+	// 这一轮的日志里也要有这个桶的查询结果。
+	reason := ""
+	if versioningErr != nil {
+		reason = " err=" + errorOnOneLine(versioningErr)
+	}
+	logBatchf(blog, "bucket=%s versioning=%s%s", bucket, versioning, reason)
 	if versioning == versioningNeverEnabled {
-		return bucketResult{Bucket: bucket, Status: statusNoVersioning, Versioning: versioning}, nil
+		return bucketResult{Bucket: bucket, Status: statusNoVersioning}, nil
 	}
 
 	out, err := NewOutput(bcfg, bucket)
@@ -295,12 +291,10 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, stdout, stder
 		return bucketResult{}, fmt.Errorf("write %s: %w", scanStatusName, err)
 	}
 	return bucketResult{
-		Bucket:        bucket,
-		Status:        status,
-		Markers:       snap.DeleteMarkers,
-		ListFailed:    snap.ListFailed,
-		Versioning:    versioning,
-		VersioningErr: versioningErr,
+		Bucket:     bucket,
+		Status:     status,
+		Markers:    snap.DeleteMarkers,
+		ListFailed: snap.ListFailed,
 	}, nil
 }
 

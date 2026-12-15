@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // versioningEnabled 是「桶开启了多版本」时，查询多版本状态的应答正文。
@@ -30,14 +31,16 @@ type fakeReq struct {
 // HEAD：missing 里的桶回 404，其他桶回 200。
 // 列举：fail 里的桶回 500；其他桶回一个删除标记，对象名是 <桶名>.txt，版本号是 dm-<桶名>。
 // 查询多版本状态：versioning[bucket] 是 "" 时回答「从来没有开启过」，是 Enabled 或
-// Suspended 时照着回答，是 err 时回答 403，是别的值时把它当作状态原样回答。
-// 不在表里的桶按 Enabled 回答。
+// Suspended 时照着回答，是 err 时回答 403，是以 raw: 开头时把后面的内容原样作为应答正文，
+// 是别的值时把它当作状态原样回答。不在表里的桶按 Enabled 回答。
+// blockList 非空时，每次列举都等到从这个 channel 收到消息才回答。
 type fakeS3 struct {
 	mu         sync.Mutex
 	reqs       []fakeReq
 	missing    map[string]bool
 	fail       map[string]bool
 	versioning map[string]string
+	blockList  chan struct{}
 }
 
 func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
@@ -66,11 +69,13 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !known {
 			status = "Enabled"
 		}
-		switch status {
-		case "":
+		switch {
+		case status == "":
 			w.Write([]byte(`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`))
-		case "err":
+		case status == "err":
 			http.Error(w, `<Error><Code>AccessDenied</Code><Message>not allowed</Message></Error>`, http.StatusForbidden)
+		case strings.HasPrefix(status, "raw:"):
+			w.Write([]byte(strings.TrimPrefix(status, "raw:")))
 		default:
 			fmt.Fprintf(w, `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>%s</Status></VersioningConfiguration>`, status)
 		}
@@ -79,6 +84,12 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case f.fail[bucket]:
 		http.Error(w, `<Error><Code>InternalError</Code><Message>boom</Message></Error>`, http.StatusInternalServerError)
 	default:
+		if f.blockList != nil {
+			release := f.blockList
+			f.mu.Unlock()
+			<-release
+			f.mu.Lock()
+		}
 		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
 <ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
 <Name>%s</Name><Prefix></Prefix><IsTruncated>false</IsTruncated>
@@ -289,6 +300,12 @@ func TestRunBucketNotScannedDoesNotStopTheBatch(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "out", "cd", scanStatusName)); !os.IsNotExist(err) {
 		t.Errorf("cd got a scan_status.txt although it was not scanned: %v", err)
+	}
+	// A bucket that cannot be used is not asked for its versioning state.
+	for _, req := range f.requests() {
+		if req.Versioning && req.Bucket == "cd" {
+			t.Errorf("cd was asked for its versioning state although its check failed: %+v", req)
+		}
 	}
 	for _, bkt := range []string{"ef", "gh"} {
 		if got := readTestFile(t, filepath.Join(dir, "out", bkt, scanStatusName)); got != "ok\n" {
@@ -821,6 +838,14 @@ func TestARunSkipsABucketWhoseVersioningWasNeverEnabled(t *testing.T) {
 	if strings.Count(log, "bucket=cd versioning=") != 1 || strings.Contains(log, "bucket=cd skipped") {
 		t.Errorf("a skipped bucket should take one line in the run.log of the run:\n%s", log)
 	}
+	// The run.log of a bucket tells its versioning state. A skipped bucket gets
+	// that line and no summary.
+	if got := readTestFile(t, filepath.Join(dir, "out", "ab", "run.log")); !strings.Contains(got, "versioning=Enabled") {
+		t.Errorf("the run.log of ab does not tell its versioning state:\n%s", got)
+	}
+	if got := readTestFile(t, filepath.Join(cd, "run.log")); !strings.Contains(got, "versioning=never_enabled") || strings.Contains(got, "=== summary ===") {
+		t.Errorf("the run.log of a skipped bucket tells the state and holds no summary; cd has:\n%s", got)
+	}
 
 	// Only that bucket asked for: nothing is listed and the run is a success.
 	f.mu.Lock()
@@ -836,31 +861,130 @@ func TestARunSkipsABucketWhoseVersioningWasNeverEnabled(t *testing.T) {
 	}
 }
 
-// When the versioning of a bucket cannot be read, because the storage refuses
-// or answers with a status the tool does not know, the bucket is scanned and
-// the run.log of the run says why the status is unknown.
+// When the versioning of a bucket cannot be read, the bucket is scanned and
+// the run.log of the run says why the state is unknown. That is so when the
+// storage refuses, answers with a state the tool does not know, or answers 200
+// with a body that is not a VersioningConfiguration: empty, only spaces, or
+// another element. To whoever reads only the Status element, those look like
+// "never enabled".
 func TestABucketIsScannedWhenItsVersioningCannotBeRead(t *testing.T) {
+	const open = `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`
+	cases := []struct{ name, answer string }{
+		{"the storage refuses", "err"},
+		{"a status the tool does not know", "Paused"},
+		{"an empty body", "raw:"},
+		{"only spaces", "raw: \n\t "},
+		{"another element", `raw:<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`},
+		{"a status without a value", "raw:" + open + "<Status></Status></VersioningConfiguration>"},
+		{"text that is not XML", "raw:Not Found"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, srv := newFakeS3(t)
+			f.versioning["ab"] = c.answer
+			dir := t.TempDir()
+			cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ab"), dir)
+			if err := run(cfgPath, options{}); err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			if got := readTestFile(t, filepath.Join(dir, "out", "ab", scanStatusName)); got != "ok\n" {
+				t.Errorf("scan_status.txt of ab = %q, want \"ok\\n\": a bucket is scanned when its versioning is unknown", got)
+			}
+			log := readTestFile(t, filepath.Join(dir, "out", "run.log"))
+			for _, wrong := range []string{"bucket=ab versioning=Enabled", "bucket=ab versioning=never_enabled"} {
+				if strings.Contains(log, wrong) {
+					t.Errorf("the run.log of the run claims to know the versioning state of ab:\n%s", log)
+				}
+			}
+			if !strings.Contains(log, "bucket=ab versioning=unknown err=") {
+				t.Errorf("the run.log of the run does not say that the versioning state of ab is unknown and why:\n%s", log)
+			}
+		})
+	}
+}
+
+// Only an answer that is a VersioningConfiguration tells the versioning state
+// of a bucket: no Status element means never enabled; Enabled and Suspended
+// are returned as they are. Anything else is an error, so that the bucket is
+// scanned.
+func TestParseVersioningConfiguration(t *testing.T) {
+	const open = `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`
+	known := []struct{ name, body, want string }{
+		{"never enabled", `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`, ""},
+		{"enabled", open + "<Status>Enabled</Status></VersioningConfiguration>", "Enabled"},
+		{"suspended", open + "<Status>Suspended</Status></VersioningConfiguration>", "Suspended"},
+	}
+	for _, c := range known {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := parseVersioningConfiguration([]byte(c.body))
+			if err != nil || got != c.want {
+				t.Errorf("parseVersioningConfiguration = %q, %v; want %q and no error", got, err, c.want)
+			}
+		})
+	}
+	refused := []struct{ name, body string }{
+		{"an empty body", ""},
+		{"only spaces", " \n\t"},
+		{"another element", `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`},
+		{"a status without a value", open + "<Status></Status></VersioningConfiguration>"},
+		{"a status the tool does not know", open + "<Status>Paused</Status></VersioningConfiguration>"},
+		{"text that is not XML", "Not Found"},
+	}
+	for _, c := range refused {
+		t.Run(c.name, func(t *testing.T) {
+			if got, err := parseVersioningConfiguration([]byte(c.body)); err == nil {
+				t.Errorf("parseVersioningConfiguration(%q) = %q, nil; want an error", c.body, got)
+			}
+		})
+	}
+}
+
+// The line with the versioning state of a bucket goes to the run.log of the
+// run as soon as the state is known, not when the whole bucket has been
+// scanned: a scan can take hours, and a run that is stopped in the middle
+// keeps the line.
+func TestTheVersioningLineIsWrittenBeforeTheBucketIsScanned(t *testing.T) {
 	f, srv := newFakeS3(t)
-	f.versioning["ab"] = "err"
-	f.versioning["cd"] = "Paused"
+	release := make(chan struct{})
+	f.blockList = release
 	dir := t.TempDir()
-	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ab", "cd"), dir)
-	if err := run(cfgPath, options{}); err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	for _, bkt := range []string{"ab", "cd"} {
-		if got := readTestFile(t, filepath.Join(dir, "out", bkt, scanStatusName)); got != "ok\n" {
-			t.Errorf("scan_status.txt of %s = %q, want \"ok\\n\": a bucket is scanned when its versioning is unknown", bkt, got)
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ab"), dir)
+	done := make(chan error, 1)
+	go func() { done <- run(cfgPath, options{}) }()
+	var once sync.Once
+	defer func() {
+		once.Do(func() { close(release) })
+		if err := <-done; err != nil {
+			t.Errorf("run: %v", err)
 		}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		// The run.log of the run may not exist yet on the first rounds.
+		log, _ := os.ReadFile(filepath.Join(dir, "out", "run.log"))
+		if strings.Contains(string(log), "bucket=ab versioning=Enabled") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the run.log of the run does not tell the versioning state while the listing of ab still waits:\n%s", log)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	log := readTestFile(t, filepath.Join(dir, "out", "run.log"))
-	for _, want := range []string{
-		"bucket=ab versioning=unknown err=",
-		"StatusCode: 403",
-		`bucket=cd versioning=unknown err=the storage answered with a versioning status of "Paused"`,
-	} {
-		if !strings.Contains(log, want) {
-			t.Errorf("the run.log of the run has no line with %q:\n%s", want, log)
+}
+
+// Asking with -bkt for one bucket that never had versioning is a successful
+// run: nothing is listed and the exit code is 0.
+func TestABucketThatNeverHadVersioningIsASuccess(t *testing.T) {
+	f, srv := newFakeS3(t)
+	f.versioning["ab"] = ""
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ab"), dir)
+	if got := runCommandLine([]string{"-c", cfgPath, "-bkt", "ab"}, &bytes.Buffer{}); got != 0 {
+		t.Errorf("runCommandLine = %d, want 0", got)
+	}
+	for _, req := range f.requests() {
+		if req.List {
+			t.Errorf("a listing request was sent for a bucket that never had versioning: %+v", req)
 		}
 	}
 }
@@ -897,6 +1021,10 @@ func TestRunResumeChecksVersioningAgain(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(out, "cd", scanStatusName)); !os.IsNotExist(err) {
 		t.Errorf("cd got a scan_status.txt although it was skipped again: %v", err)
+	}
+	// The answer of the second query is in the run.log of the run as well.
+	if got := strings.Count(readTestFile(t, filepath.Join(out, "run.log")), "bucket=cd versioning=never_enabled"); got != 2 {
+		t.Errorf("the run.log of the run tells the versioning state of cd %d times, want 2: once per run", got)
 	}
 
 	f.mu.Lock()

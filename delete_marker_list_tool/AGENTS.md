@@ -28,7 +28,7 @@
 | `main.go` | 命令行参数的解析（`parseCommandLine`）和退出码（`runCommandLine`）、`options`、参数能不能一起用的检查（`checkOptions`）、`run`（读配置后交给 `runBatch`；用 `isRunDir` 认 `-resume-dir` 的目录）、`resolveEntries`（`-prefix`/`-retry` 到扫描起点的转换）、配置快照打印（sk 掩码）。无信号处理器 |
 | `config.go` | `Account` 和 `Config` 结构体、`LoadConfig`（YAML，带默认值 + 校验 + 时间戳后缀重写）、`validateAccounts`、`forBucket`（按桶取密钥和子目录）、`buckets`（按配置的顺序列出要扫的桶） |
 | `batch.go` | `runBatch`：按配置的顺序逐个桶调用 `scanBucket`，写整批目录的 `run.log`；`scanBucket`：一个桶的完整流程（检查桶、扫描、汇总），结束后写 `scan_status.txt`；`isHTTPResponse`：区分「存储给了应答」和「没有得到应答」；`resumeBucket`：补扫时按 `scan_status.txt` 决定一个桶是跳过、从 `list_failed.txt` 接着扫，还是删掉旧结果后从头扫；`clearBucketResults`：从头扫描之前删除桶目录里上一轮的结果文件；`versioningState`：把查到的多版本状态归成 `Enabled`、`Suspended`、`never_enabled`、`unknown` |
-| `s3client.go` | `S3Client`（s3.Client 包装）、`ListVersionsPage(ctx, bkt, prefix, recursive, keyMarker, versionIDMarker) (*VersionPage, error)`（page-at-a-time：每调一次返回一页 Version+DeleteMarker+CommonPrefixes）、`BucketExists`、`SetLogger`（cfg.DebugLog=true 时注入 Debug-level slog，打每次请求的 marker req/resp/err）。transport 调优对齐 chunked_check_tool；`BucketVersioning`：查询桶的多版本状态（`GetBucketVersioning`），返回应答里的 `Status` |
+| `s3client.go` | `S3Client`（s3.Client 包装）、`ListVersionsPage(ctx, bkt, prefix, recursive, keyMarker, versionIDMarker) (*VersionPage, error)`（page-at-a-time：每调一次返回一页 Version+DeleteMarker+CommonPrefixes）、`BucketExists`、`SetLogger`（cfg.DebugLog=true 时注入 Debug-level slog，打每次请求的 marker req/resp/err）。transport 调优对齐 chunked_check_tool；`BucketVersioning`：查询桶的多版本状态（`GetBucketVersioning`）；SDK 解析这个应答时只找 `Status` 元素，分不清「从来没有开启过」和「正文为空或是别的元素」，所以 `keepResponseBody` 把应答正文留下来，由 `parseVersioningConfiguration` 严格判断 |
 | `lister.go` | `Lister`：mode 1 单流 + mode 2 BFS 两种驱动；分页循环在 worker 内部（keyMarker/versionIDMarker 是局部变量，失败时即续传点）；不再有 `isCommonPrefix` 启发式（AWS SDK 按 XML 标签区分 Version/DeleteMarker/CommonPrefixes）；`recordListFailed` 从 `*awshttp.ResponseError` 提 StatusCode + reqID；`checkEntries`：mode 1 只能有一个扫描起点，`Lister.Run` 和补扫都先用它检查 |
 | `queue.go` | 无界前缀队列（slice + mutex + cond），ctx-aware Pop，`SignalDone` 终止。对齐 chunked_check_tool/queue.go 形态，砍掉 Drain（无优雅退出） |
 | `output.go` | `Output`：两个 writer goroutine（delete_markers / list_failed）+ slog listLogger；`\x1f` 行分隔符；server 字段（key/versionID/markers）落盘前统一 `url.QueryEscape`（边界 B）；list_failed.txt 惰性 open；3 秒定时 flush；`Close` 报出 `delete_markers.txt` 写入失败的错误，`Sync` 把它已经写出的内容落到磁盘 |
@@ -63,7 +63,7 @@ flowchart TD
     Status --> Recorded[记下这个桶这一轮的结果]
     NotScanned --> Recorded
     Recorded --> Next
-    Next -->|没有| BatchSummary[整批汇总<br/>有桶不是 ok 就报错]
+    Next -->|没有| BatchSummary[整批汇总<br/>有桶没完成就报错]
 ```
 
 ### mode 1 — 单流递归
@@ -164,7 +164,7 @@ flowchart TD
 
 16. **每个桶的结果在自己的子目录里**：`<output_dir>_<时间戳>/<桶名>/`，里面的文件和单桶运行时一样。不同账户的桶不能写进同一个文件：结果行只记桶名，不记用的是哪组密钥。
 
-17. **`scan_status.txt` 在结果文件写到磁盘并关闭之后才写**：`Output.Sync` 先把结果落到磁盘，`Output.Close` 报出写入失败的错误，两者有一个出错，`scanBucket` 就返回错误、不写 `scan_status.txt`，整批停止（`scanStatus`）。内容只有 `ok` 和 `failed`，文件不存在表示这一轮没有正常扫完。顺序反过来，或者结果写不进去还写 `ok`，补扫会把一个结果不完整的桶当成扫完了。
+17. **`scan_status.txt` 在结果文件写到磁盘并关闭之后才写**：`Output.Sync` 先把结果落到磁盘，`Output.Close` 报出写入失败的错误，两者有一个出错，`scanBucket` 就返回错误、不写 `scan_status.txt`，整批停止（`scanStatus`）。内容只有 `ok` 和 `failed`。文件不存在表示这个桶这一轮没有留下「扫完了」的记录：可能没有正常扫完，可能是扫描前的检查没通过，也可能是它从来没有开启过多版本、被跳过了（见第 23 条）。顺序反过来，或者结果写不进去还写 `ok`，补扫会把一个结果不完整的桶当成扫完了。
 
 18. **检查桶时没有得到 HTTP 应答，整批停止；得到应答但存储说这个桶不能用，记为没扫成并继续下一个桶。** 区分办法在 `batch.go` 的 `isHTTPResponse`：没有得到应答时，SDK 的错误虽然也是 `*awshttp.ResponseError`，但里面的 `StatusCode` 是 0。
 
@@ -183,8 +183,8 @@ flowchart TD
 
 22. **列举返回了错误、却没有失败的列举请求时，整批停止并返回这个错误**（`scanStatus`）。这不是「有位置没扫到」，而是列举没能开始，例如 mode 1 给了多个起点。这时不写 `scan_status.txt`：记成 `failed` 会让补扫找不到可以接着扫的位置，只能从头重扫。
 
-23. **只有从来没有开启过多版本的桶才跳过**（`batch.go` 的 `versioningState`）：查询应答里没有 `Status` 才算从来没有开启过。`Enabled` 和 `Suspended` 都要扫描：暂停的桶里仍然有删除标记，暂停期间不带版本号删除对象也会产生删除标记。查询出错、没有权限或者返回了不认识的内容时一律扫描，并在整批的 `run.log` 里写 `versioning=unknown` 和原因——多扫一个桶只是费时间，漏扫一个桶会丢掉它的删除标记。
-    - 每个查过的桶在整批的 `run.log` 里占一行：`bucket=<桶名> versioning=<状态>`。被跳过的桶也只占这一行，不另外再打一行（用户 2026-12-15 定）。
+23. **只有从来没有开启过多版本的桶才跳过**（`batch.go` 的 `versioningState`）：查询的应答必须是一个没有 `Status` 的 `VersioningConfiguration`，才算从来没有开启过。`Enabled` 和 `Suspended` 都要扫描：暂停的桶里仍然有删除标记，暂停期间不带版本号删除对象也会产生删除标记。查询出错、没有权限、返回了不认识的状态，以及存储回 200 但正文为空、是别的元素、或者 `Status` 没有内容，一律扫描，并在整批的 `run.log` 里写 `versioning=unknown` 和原因——多扫一个桶只是费时间，漏扫一个桶会丢掉它的删除标记。SDK 自己分不清后三种应答和「从来没有开启过」，所以应答正文由工具自己判断（见第 3 节的 `s3client.go`）。
+    - 每个查过的桶在整批的 `run.log` 里占一行：`bucket=<桶名> versioning=<状态>`。被跳过的桶也只占这一行，不另外再打一行（用户 2026-12-15 定）。这一行在查到之后马上写入，不等这个桶扫完：一个桶可能要扫几个小时。
     - 被跳过的桶不建结果文件、不写 `scan_status.txt`，所以补扫时会再查询一次。
 
 ## 6. 约束
