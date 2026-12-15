@@ -26,7 +26,8 @@ const (
 	statusOK     = "ok"     // 扫完了，没有失败的列举请求
 	statusFailed = "failed" // 扫完了，但有列举请求失败
 
-	// 没有扫成（扫描前的检查没通过）不写 scan_status.txt，只在整批的日志里用它。
+	// 没有扫成（扫描前的检查没通过，或者查询多版本状态超时）不写 scan_status.txt，
+	// 只在整批的日志里用它。
 	statusNotScanned = "not_scanned"
 
 	// 从来没有开启过多版本的桶不会有删除标记，工具跳过它。这个桶也不写 scan_status.txt，
@@ -61,6 +62,13 @@ func logTime() string { return time.Now().Format(logTimeFormat) }
 // errorOnOneLine 把错误信息里的换行换成空格：整批日志的一条记录只占一行。
 func errorOnOneLine(err error) string {
 	return strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\r\n", " "), "\n", " ")
+}
+
+// isTimeout 报告 err 是不是等待存储应答超时。SDK 把这类错误包了好几层，
+// 最里面是一个带 Timeout() 方法的网络错误。
+func isTimeout(err error) bool {
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
 }
 
 // isHTTPResponse 报告 err 是不是存储给出的应答（例如 403、404）。
@@ -239,6 +247,12 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, blog io.Write
 	logBatchf(blog, "bucket=%s versioning=%s%s", bucket, versioning, reason)
 	if versioning == versioningNeverEnabled {
 		return bucketResult{Bucket: bucket, Status: statusNoVersioning}, nil
+	}
+	if versioningErr != nil && isTimeout(versioningErr) {
+		// 查询超时：存储收下了连接，却没有及时应答。这时不扫描这个桶，按「没扫成」处理，
+		// 和检查桶时出错一样：继续下一个桶，补扫时再查询。这时去列举，只会再等同一个存储。
+		fmt.Fprintf(mwErr, "bucket %s: its versioning state could not be read in time, the bucket is not scanned: %v\n", bucket, versioningErr)
+		return bucketResult{Bucket: bucket, Status: statusNotScanned, Err: versioningErr}, nil
 	}
 
 	out, err := NewOutput(bcfg, bucket)

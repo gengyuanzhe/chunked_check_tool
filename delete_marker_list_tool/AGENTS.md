@@ -58,6 +58,7 @@ flowchart TD
     Preflight -->|能访问| Ver[查询多版本状态<br/>结果写进整批的 run.log]
     Ver -->|从来没有开启过| SkipVer[跳过这个桶<br/>不建结果文件]
     Ver -->|开启、暂停或没查到| Scan[扫描这个桶<br/>结果写进它的子目录]
+    Ver -->|查询超时| NotScanned[记为没扫成]
     Scan --> Summary[打印这个桶的 summary]
     Summary --> Status[结果写到磁盘之后<br/>写 scan_status.txt]
     Status --> Recorded[记下这个桶这一轮的结果]
@@ -184,6 +185,7 @@ flowchart TD
 22. **列举返回了错误、却没有失败的列举请求时，整批停止并返回这个错误**（`scanStatus`）。这不是「有位置没扫到」，而是列举没能开始，例如 mode 1 给了多个起点。这时不写 `scan_status.txt`：记成 `failed` 会让补扫找不到可以接着扫的位置，只能从头重扫。
 
 23. **只有从来没有开启过多版本的桶才跳过**（`batch.go` 的 `versioningState`）：查询的应答必须是一个没有 `Status` 的 `VersioningConfiguration`，才算从来没有开启过。`Enabled` 和 `Suspended` 都要扫描：暂停的桶里仍然有删除标记，暂停期间不带版本号删除对象也会产生删除标记。查询出错、没有权限、返回了不认识的状态，以及存储回 200 但正文为空、是别的元素、或者 `Status` 没有内容，一律扫描，并在整批的 `run.log` 里写 `versioning=unknown` 和原因——多扫一个桶只是费时间，漏扫一个桶会丢掉它的删除标记。SDK 自己分不清后三种应答和「从来没有开启过」，所以应答正文由工具自己判断（见第 3 节的 `s3client.go`）。
+    - **查询超时是例外**（用户 2026-12-15 定）：存储收下了连接却没有及时应答时（`isTimeout`），这个桶不扫描，按没扫成处理：继续下一个桶，补扫时重新查询。这时去列举，只会再等同一个存储。只有配置了 `response_header_timeout` 才会超时。
     - 每个查过的桶在整批的 `run.log` 里占一行：`bucket=<桶名> versioning=<状态>`。被跳过的桶也只占这一行，不另外再打一行（用户 2026-12-15 定）。这一行在查到之后马上写入，不等这个桶扫完：一个桶可能要扫几个小时。
     - 被跳过的桶不建结果文件、不写 `scan_status.txt`，所以补扫时会再查询一次。
 

@@ -34,13 +34,15 @@ type fakeReq struct {
 // Suspended 时照着回答，是 err 时回答 403，是以 raw: 开头时把后面的内容原样作为应答正文，
 // 是别的值时把它当作状态原样回答。不在表里的桶按 Enabled 回答。
 // blockList 非空时，每次列举都等到从这个 channel 收到消息才回答。
+// hangVersioning 非空时，查询多版本状态的请求不回答，等到这个 channel 关闭才返回。
 type fakeS3 struct {
-	mu         sync.Mutex
-	reqs       []fakeReq
-	missing    map[string]bool
-	fail       map[string]bool
-	versioning map[string]string
-	blockList  chan struct{}
+	mu             sync.Mutex
+	reqs           []fakeReq
+	missing        map[string]bool
+	fail           map[string]bool
+	versioning     map[string]string
+	blockList      chan struct{}
+	hangVersioning chan struct{}
 }
 
 func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
@@ -74,6 +76,11 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Write([]byte(`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`))
 		case status == "err":
 			http.Error(w, `<Error><Code>AccessDenied</Code><Message>not allowed</Message></Error>`, http.StatusForbidden)
+		case status == "hang":
+			hang := f.hangVersioning
+			f.mu.Unlock()
+			<-hang
+			f.mu.Lock()
 		case strings.HasPrefix(status, "raw:"):
 			w.Write([]byte(strings.TrimPrefix(status, "raw:")))
 		default:
@@ -985,6 +992,49 @@ func TestABucketThatNeverHadVersioningIsASuccess(t *testing.T) {
 	for _, req := range f.requests() {
 		if req.List {
 			t.Errorf("a listing request was sent for a bucket that never had versioning: %+v", req)
+		}
+	}
+}
+
+// When the storage takes the connection but does not answer the versioning
+// request in time, the bucket is not scanned: it is reported as not scanned
+// with the reason, the run goes on with the next bucket, and it is counted as
+// not finished. Listing it would only wait for the same storage again.
+func TestABucketIsNotScannedWhenItsVersioningQueryTimesOut(t *testing.T) {
+	f, srv := newFakeS3(t)
+	f.versioning["ab"] = "hang"
+	f.hangVersioning = make(chan struct{})
+	t.Cleanup(func() { close(f.hangVersioning) })
+	dir := t.TempDir()
+	// The client gives up waiting for an answer after one second.
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ab", "cd"), dir, "response_header_timeout: 1")
+	err := run(cfgPath, options{})
+	if err == nil || !strings.Contains(err.Error(), "1 of 2 buckets are not ok") {
+		t.Fatalf("run = %v, want an error that says one of two buckets is not ok", err)
+	}
+	for _, req := range f.requests() {
+		if req.List && req.Bucket == "ab" {
+			t.Errorf("ab was listed although its versioning state could not be read in time: %+v", req)
+		}
+	}
+	ab := filepath.Join(dir, "out", "ab")
+	for _, name := range []string{deleteMarkersName, scanStatusName} {
+		if _, err := os.Stat(filepath.Join(ab, name)); !os.IsNotExist(err) {
+			t.Errorf("ab has a %s although it was not scanned: %v", name, err)
+		}
+	}
+	if got := readTestFile(t, filepath.Join(dir, "out", "cd", scanStatusName)); got != "ok\n" {
+		t.Errorf("scan_status.txt of cd = %q, want \"ok\\n\": the run goes on with the next bucket", got)
+	}
+	log := readTestFile(t, filepath.Join(dir, "out", "run.log"))
+	for _, want := range []string{
+		"bucket=ab versioning=unknown err=",
+		"bucket=ab not_scanned err=",
+		"bucket=ab not_scanned\n",
+		"buckets=2 ok=1 not_ok=1",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("the run.log of the run has no line with %q:\n%s", want, log)
 		}
 	}
 }
