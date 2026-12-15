@@ -315,6 +315,11 @@ func newMode2BFSServer(t *testing.T) *httptest.Server {
 		_ = bucket
 		w.Header().Set("Content-Type", "application/xml")
 		q := r.URL.Query()
+		if q.Has("versioning") {
+			// 这个假服务眼里的桶都开启了多版本。
+			w.Write([]byte(versioningEnabled))
+			return
+		}
 		if !q.Has("versions") {
 			if r.Method == http.MethodHead {
 				// 只对 testbucket 返回 200，其他桶名 404。

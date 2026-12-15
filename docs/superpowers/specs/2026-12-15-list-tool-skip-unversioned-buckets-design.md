@@ -40,12 +40,11 @@
 2026/12/15 10:30:01 bucket=ab versioning=Enabled
 2026/12/15 10:30:02 bucket=cd start
 2026/12/15 10:30:02 bucket=cd versioning=never_enabled
-2026/12/15 10:30:02 bucket=cd skipped_no_versioning
 2026/12/15 10:30:03 bucket=ef start
 2026/12/15 10:30:03 bucket=ef versioning=unknown err=operation error S3: GetBucketVersioning, https response error StatusCode: 403
 ```
 
-状态有四种写法：`Enabled`、`Suspended`、`never_enabled`、`unknown`。`unknown` 表示没有查到，后面跟着原因。桶自己的 `run.log` 里也写一行 `versioning=<状态>`。
+状态有四种写法：`Enabled`、`Suspended`、`never_enabled`、`unknown`。`unknown` 表示没有查到，后面跟着原因。每个桶只占一行，被跳过的桶也是（用户 2026-12-15 定）。桶自己的 `run.log` 里也写一行 `versioning=<状态>`。
 
 ### 3.4 被跳过的桶
 

@@ -14,7 +14,7 @@
 
 - 只有状态为空（从来没有开启过）的桶才跳过；`Enabled` 和 `Suspended` 都扫描。
 - 查询出错、没有权限或返回了不认识的内容时，照常扫描，并在日志里写明原因。
-- 整批 `run.log` 里每个查过的桶有一行 `bucket=<桶名> versioning=<状态>`；状态是 `unknown` 时，后面跟着 ` err=<原因>`。被跳过的桶再有一行 `bucket=<桶名> skipped_no_versioning`。
+- 整批 `run.log` 里每个查过的桶有一行 `bucket=<桶名> versioning=<状态>`；状态是 `unknown` 时，后面跟着 ` err=<原因>`。每个桶只占一行，被跳过的桶也是（用户 2026-12-15 定：不要为跳过再单独打一行）。
 - 被跳过的桶不生成 `delete_markers.txt`，不写 `scan_status.txt`。汇总里记为 `bucket=<桶名> no_versioning`，算作已完成。
 - 不运行 `go fmt`；新写的代码按 gofmt 的格式写。
 - 按 TDD 做：先写失败的测试，再实现。直接在 `main` 上提交，提交后不 push。
@@ -95,7 +95,6 @@ func TestARunSkipsABucketWhoseVersioningWasNeverEnabled(t *testing.T) {
 	for _, want := range []string{
 		"bucket=ab versioning=Enabled",
 		"bucket=cd versioning=never_enabled",
-		"bucket=cd skipped_no_versioning",
 		"bucket=ef versioning=Suspended",
 		"bucket=cd no_versioning",
 		"buckets=3 ok=3 not_ok=0",

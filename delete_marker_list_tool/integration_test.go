@@ -282,6 +282,10 @@ func TestIntegration_Mode2_RetryMarkerPassedToRequest(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
 		q := r.URL.Query()
+		if q.Has("versioning") {
+			w.Write([]byte(versioningEnabled))
+			return
+		}
 		if !q.Has("versions") {
 			if r.Method == http.MethodHead {
 				w.WriteHeader(http.StatusOK)

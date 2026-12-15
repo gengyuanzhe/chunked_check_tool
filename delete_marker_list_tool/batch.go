@@ -29,6 +29,15 @@ const (
 	// 没有扫成（扫描前的检查没通过）不写 scan_status.txt，只在整批的日志里用它。
 	statusNotScanned = "not_scanned"
 
+	// 从来没有开启过多版本的桶不会有删除标记，工具跳过它。这个桶也不写 scan_status.txt，
+	// 只在整批的日志和汇总里用 statusNoVersioning。
+	statusNoVersioning = "no_versioning"
+
+	// 查询多版本状态得到的四种结果。Enabled 和 Suspended 是存储返回的原样，
+	// 另外两个是工具自己的叫法。
+	versioningNeverEnabled = "never_enabled" // 从来没有开启过：应答里没有 Status
+	versioningUnknown      = "unknown"       // 没查到：接口出错，或者应答里是别的内容
+
 	// logTimeFormat 是 log 包默认的时间格式，整批日志的每一行以它开头。
 	logTimeFormat = "2006/01/02 15:04:05"
 )
@@ -40,6 +49,11 @@ type bucketResult struct {
 	Markers    int64 // 这一轮找到的删除标记数
 	ListFailed int64 // 这一轮失败的列举请求数
 	Err        error
+
+	// Versioning 是查到的多版本状态：Enabled、Suspended、never_enabled 或 unknown。
+	// VersioningErr 只在 Versioning 是 unknown 时非空，说明没查到的原因。
+	Versioning    string
+	VersioningErr error
 }
 
 // logBatchf 往 w 写一行整批的日志：时间、一个空格、内容、换行。
@@ -122,12 +136,19 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
+		if res.Versioning != "" {
+			reason := ""
+			if res.VersioningErr != nil {
+				reason = " err=" + errorOnOneLine(res.VersioningErr)
+			}
+			logBatchf(blog, "bucket=%s versioning=%s%s", bkt, res.Versioning, reason)
+		}
 		switch res.Status {
 		case statusOK:
 			logBatchf(blog, "bucket=%s done markers=%d list_failed=%d", bkt, res.Markers, res.ListFailed)
 		case statusFailed:
 			logBatchf(blog, "bucket=%s failed markers=%d list_failed=%d", bkt, res.Markers, res.ListFailed)
-		default:
+		case statusNotScanned:
 			logBatchf(blog, "bucket=%s not_scanned err=%s", bkt, errorOnOneLine(res.Err))
 		}
 		results = append(results, res)
@@ -137,7 +158,8 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 	notOK := 0
 	for _, res := range results {
 		logBatchf(blog, "bucket=%s %s", res.Bucket, res.Status)
-		if res.Status != statusOK {
+		// 跳过的桶算作完成：它不需要扫描。
+		if res.Status != statusOK && res.Status != statusNoVersioning {
 			notOK++
 		}
 	}
@@ -155,7 +177,10 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 // statusNotScanned 和 nil，runBatch 接着扫下一个桶。存储没有应答：返回那个
 // 错误，runBatch 整批停止。
 //
-// 扫描结束、结果文件全部写完并关闭之后，把这一轮的结果写进 scan_status.txt。
+// 检查通过之后先查多版本状态（versioningState）。从来没有开启过多版本的桶不会有
+// 删除标记，直接跳过：不建结果文件，不写 scan_status.txt。
+//
+// 扫描结束、结果文件写到磁盘并关闭之后，把这一轮的结果写进 scan_status.txt。
 func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, stdout, stderr io.Writer) (bucketResult, error) {
 	if err := os.MkdirAll(bcfg.OutputDir, 0755); err != nil {
 		return bucketResult{}, fmt.Errorf("mkdir output: %w", err)
@@ -212,6 +237,14 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, stdout, stder
 		clients = append(clients, c)
 	}
 
+	// 查多版本状态。只有从来没有开启过的桶可以跳过：暂停（Suspended）的桶里仍然有
+	// 删除标记，不带版本号删除对象也还会产生删除标记。查不到时不跳过，照常扫描。
+	versioning, versioningErr := versioningState(ctx, clients[0], bucket)
+	fmt.Fprintf(mwOut, "versioning=%s\n", versioning)
+	if versioning == versioningNeverEnabled {
+		return bucketResult{Bucket: bucket, Status: statusNoVersioning, Versioning: versioning}, nil
+	}
+
 	out, err := NewOutput(bcfg, bucket)
 	if err != nil {
 		return bucketResult{}, err
@@ -262,11 +295,30 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, stdout, stder
 		return bucketResult{}, fmt.Errorf("write %s: %w", scanStatusName, err)
 	}
 	return bucketResult{
-		Bucket:     bucket,
-		Status:     status,
-		Markers:    snap.DeleteMarkers,
-		ListFailed: snap.ListFailed,
+		Bucket:        bucket,
+		Status:        status,
+		Markers:       snap.DeleteMarkers,
+		ListFailed:    snap.ListFailed,
+		Versioning:    versioning,
+		VersioningErr: versioningErr,
 	}, nil
+}
+
+// versioningState 查 bucket 的多版本状态。返回 "Enabled"、"Suspended"（存储返回的原样）、
+// versioningNeverEnabled（应答里没有 Status：从来没有开启过），或者 versioningUnknown
+// 加上一个说明原因的错误：接口出错，或者应答里是工具不认识的内容。
+// 后两种里只有 never_enabled 能让调用方跳过这个桶，其余都要扫描。
+func versioningState(ctx context.Context, c *S3Client, bucket string) (string, error) {
+	status, err := c.BucketVersioning(ctx, bucket)
+	switch {
+	case err != nil:
+		return versioningUnknown, err
+	case status == "":
+		return versioningNeverEnabled, nil
+	case status == "Enabled" || status == "Suspended":
+		return status, nil
+	}
+	return versioningUnknown, fmt.Errorf("the storage answered with a versioning status of %q", status)
 }
 
 // scanStatus 决定一个桶这一轮的 scan_status.txt 写什么。

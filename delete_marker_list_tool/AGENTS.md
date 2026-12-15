@@ -27,8 +27,8 @@
 |---|---|
 | `main.go` | 命令行参数的解析（`parseCommandLine`）和退出码（`runCommandLine`）、`options`、参数能不能一起用的检查（`checkOptions`）、`run`（读配置后交给 `runBatch`；用 `isRunDir` 认 `-resume-dir` 的目录）、`resolveEntries`（`-prefix`/`-retry` 到扫描起点的转换）、配置快照打印（sk 掩码）。无信号处理器 |
 | `config.go` | `Account` 和 `Config` 结构体、`LoadConfig`（YAML，带默认值 + 校验 + 时间戳后缀重写）、`validateAccounts`、`forBucket`（按桶取密钥和子目录）、`buckets`（按配置的顺序列出要扫的桶） |
-| `batch.go` | `runBatch`：按配置的顺序逐个桶调用 `scanBucket`，写整批目录的 `run.log`；`scanBucket`：一个桶的完整流程（检查桶、扫描、汇总），结束后写 `scan_status.txt`；`isHTTPResponse`：区分「存储给了应答」和「没有得到应答」；`resumeBucket`：补扫时按 `scan_status.txt` 决定一个桶是跳过、从 `list_failed.txt` 接着扫，还是删掉旧结果后从头扫；`clearBucketResults`：从头扫描之前删除桶目录里上一轮的结果文件 |
-| `s3client.go` | `S3Client`（s3.Client 包装）、`ListVersionsPage(ctx, bkt, prefix, recursive, keyMarker, versionIDMarker) (*VersionPage, error)`（page-at-a-time：每调一次返回一页 Version+DeleteMarker+CommonPrefixes）、`BucketExists`、`SetLogger`（cfg.DebugLog=true 时注入 Debug-level slog，打每次请求的 marker req/resp/err）。transport 调优对齐 chunked_check_tool |
+| `batch.go` | `runBatch`：按配置的顺序逐个桶调用 `scanBucket`，写整批目录的 `run.log`；`scanBucket`：一个桶的完整流程（检查桶、扫描、汇总），结束后写 `scan_status.txt`；`isHTTPResponse`：区分「存储给了应答」和「没有得到应答」；`resumeBucket`：补扫时按 `scan_status.txt` 决定一个桶是跳过、从 `list_failed.txt` 接着扫，还是删掉旧结果后从头扫；`clearBucketResults`：从头扫描之前删除桶目录里上一轮的结果文件；`versioningState`：把查到的多版本状态归成 `Enabled`、`Suspended`、`never_enabled`、`unknown` |
+| `s3client.go` | `S3Client`（s3.Client 包装）、`ListVersionsPage(ctx, bkt, prefix, recursive, keyMarker, versionIDMarker) (*VersionPage, error)`（page-at-a-time：每调一次返回一页 Version+DeleteMarker+CommonPrefixes）、`BucketExists`、`SetLogger`（cfg.DebugLog=true 时注入 Debug-level slog，打每次请求的 marker req/resp/err）。transport 调优对齐 chunked_check_tool；`BucketVersioning`：查询桶的多版本状态（`GetBucketVersioning`），返回应答里的 `Status` |
 | `lister.go` | `Lister`：mode 1 单流 + mode 2 BFS 两种驱动；分页循环在 worker 内部（keyMarker/versionIDMarker 是局部变量，失败时即续传点）；不再有 `isCommonPrefix` 启发式（AWS SDK 按 XML 标签区分 Version/DeleteMarker/CommonPrefixes）；`recordListFailed` 从 `*awshttp.ResponseError` 提 StatusCode + reqID；`checkEntries`：mode 1 只能有一个扫描起点，`Lister.Run` 和补扫都先用它检查 |
 | `queue.go` | 无界前缀队列（slice + mutex + cond），ctx-aware Pop，`SignalDone` 终止。对齐 chunked_check_tool/queue.go 形态，砍掉 Drain（无优雅退出） |
 | `output.go` | `Output`：两个 writer goroutine（delete_markers / list_failed）+ slog listLogger；`\x1f` 行分隔符；server 字段（key/versionID/markers）落盘前统一 `url.QueryEscape`（边界 B）；list_failed.txt 惰性 open；3 秒定时 flush；`Close` 报出 `delete_markers.txt` 写入失败的错误，`Sync` 把它已经写出的内容落到磁盘 |
@@ -55,7 +55,9 @@ flowchart TD
     Skip --> Next
     Preflight -->|存储没有应答| Stop[整批停止并报错]
     Preflight -->|存储说桶不能用| NotScanned[记为没扫成]
-    Preflight -->|能访问| Scan[扫描这个桶<br/>结果写进它的子目录]
+    Preflight -->|能访问| Ver[查询多版本状态<br/>结果写进整批的 run.log]
+    Ver -->|从来没有开启过| SkipVer[跳过这个桶<br/>不建结果文件]
+    Ver -->|开启、暂停或没查到| Scan[扫描这个桶<br/>结果写进它的子目录]
     Scan --> Summary[打印这个桶的 summary]
     Summary --> Status[结果写到磁盘之后<br/>写 scan_status.txt]
     Status --> Recorded[记下这个桶这一轮的结果]
@@ -181,6 +183,10 @@ flowchart TD
 
 22. **列举返回了错误、却没有失败的列举请求时，整批停止并返回这个错误**（`scanStatus`）。这不是「有位置没扫到」，而是列举没能开始，例如 mode 1 给了多个起点。这时不写 `scan_status.txt`：记成 `failed` 会让补扫找不到可以接着扫的位置，只能从头重扫。
 
+23. **只有从来没有开启过多版本的桶才跳过**（`batch.go` 的 `versioningState`）：查询应答里没有 `Status` 才算从来没有开启过。`Enabled` 和 `Suspended` 都要扫描：暂停的桶里仍然有删除标记，暂停期间不带版本号删除对象也会产生删除标记。查询出错、没有权限或者返回了不认识的内容时一律扫描，并在整批的 `run.log` 里写 `versioning=unknown` 和原因——多扫一个桶只是费时间，漏扫一个桶会丢掉它的删除标记。
+    - 每个查过的桶在整批的 `run.log` 里占一行：`bucket=<桶名> versioning=<状态>`。被跳过的桶也只占这一行，不另外再打一行（用户 2026-12-15 定）。
+    - 被跳过的桶不建结果文件、不写 `scan_status.txt`，所以补扫时会再查询一次。
+
 ## 6. 约束
 
 - 单 `package main`，独立 `go.mod`，与 chunked_check_tool / list_only 平级
@@ -189,6 +195,7 @@ flowchart TD
 - 无 `-nextmarker` / `-check-file` / `-list-file` / `-backup-file` flag
 - `list_type` **必须显式配置**（1 或 2），不给默认值——模式选择是正确性关键，按"校验类参数默认零值+强制显式配置"原则不设默认（与 chunked_check_tool 不同，那里 list_type 默认 2）
 - 未知 YAML 字段被忽略；`accounts` 必填，`chunked_check_tool` 的 `config.yaml` 里没有它
+- 工具对存储发三种请求：检查桶能不能访问（`HeadBucket`）、查询多版本状态（`GetBucketVersioning`，即 `GET /?versioning`）、列举版本（`ListObjectVersions`）。私有存储在查询多版本状态上和 AWS 一致（用户 2026-12-15 告知，没有实测）
 
 ## 7. 遗留任务（已知未决/未来工作）
 
@@ -208,4 +215,6 @@ flowchart TD
 - 实现计划：`../docs/superpowers/plans/2026-11-12-delete-marker-list-tool.md`
 - 批量扫描的设计文档：`../docs/superpowers/specs/2026-12-14-list-tool-batch-scan-design.md`
 - 批量扫描的实现计划：`../docs/superpowers/plans/2026-12-14-list-tool-batch-scan.md`
+- 跳过从来没有开启过多版本的桶的设计文档：`../docs/superpowers/specs/2026-12-15-list-tool-skip-unversioned-buckets-design.md`
+- 它的实现计划：`../docs/superpowers/plans/2026-12-15-list-tool-skip-unversioned-buckets.md`
 - chunked_check_tool AGENTS.md（约定参考）：`../chunked_check_tool/AGENTS.md`

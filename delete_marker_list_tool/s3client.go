@@ -22,7 +22,8 @@ import (
 )
 
 // S3Client 包装单个 s3.Client。本工具用 ListObjectVersions（版本化列举）
-// + HeadBucket（探测桶存在）。AWS SDK 把 <Version>/<DeleteMarker>/
+// + HeadBucket（探测桶存在）+ GetBucketVersioning（查询多版本状态，用来跳过
+// 从来没有开启过多版本的桶）。AWS SDK 把 <Version>/<DeleteMarker>/
 // <CommonPrefixes> 解析到独立 slice 字段，靠 XML 标签区分，不靠启发式。
 type S3Client struct {
 	client                 *s3.Client
@@ -385,4 +386,15 @@ func (c *S3Client) BucketExists(ctx context.Context, bucket string) (bool, error
 		return false, err
 	}
 	return true, nil
+}
+
+// BucketVersioning 返回桶的多版本状态，也就是 GetBucketVersioning 应答里的 Status：
+// "Enabled"、"Suspended"；桶从来没有开启过多版本时，应答里没有 Status，返回空字符串。
+// 出错时返回空字符串和那个错误，调用方不能把这种情况当成「没有开启过」。
+func (c *S3Client) BucketVersioning(ctx context.Context, bucket string) (string, error) {
+	out, err := c.client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		return "", err
+	}
+	return string(out.Status), nil
 }
