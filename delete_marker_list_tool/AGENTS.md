@@ -166,7 +166,7 @@ flowchart TD
 
 18. **检查桶时没有得到 HTTP 应答，整批停止；得到应答但存储说这个桶不能用，记为没扫成并继续下一个桶。** 区分办法在 `batch.go` 的 `isHTTPResponse`：没有得到应答时，SDK 的错误虽然也是 `*awshttp.ResponseError`，但里面的 `StatusCode` 是 0。
 
-19. **从头扫描一个桶之前，先删掉它目录里上一轮的三个结果文件**（`batch.go` 的 `clearBucketResults`：`delete_markers.txt`、`list_failed.txt`、`scan_status.txt`）。不删的话，从头扫一遍的结果会和旧的结果重复。**带 `-retry` 的运行不删**：它是接着扫，补到的结果追加在原来的文件后面。
+19. **从头扫描一个桶之前，先删掉它目录里上一轮的三个结果文件**（`batch.go` 的 `clearBucketResults`：`delete_markers.txt`、`list_failed.txt`、`scan_status.txt`）。不删的话，从头扫一遍的结果会和旧的结果重复。**删除的顺序是先 `scan_status.txt`、最后 `delete_markers.txt`**：删除中途停下时留下的是一个没有状态文件的桶，下一次补扫会从头扫它；先删结果的话，可能留下一个状态是 `ok`、却没有结果的桶，补扫会跳过。**带 `-retry` 的运行不删**：它是接着扫，补到的结果追加在原来的文件后面。
 
 20. **`-resume-dir` 只接受一次运行的目录，并按每个桶的 `scan_status.txt` 决定它怎么扫**（`batch.go` 的 `resumeBucket`）。
 

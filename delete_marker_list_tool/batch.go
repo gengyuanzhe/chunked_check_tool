@@ -300,11 +300,16 @@ func removeFiles(dir string, names ...string) error {
 	return nil
 }
 
-// clearBucketResults 删除 bucketDir 里上一轮的三个结果文件：delete_markers.txt、
-// list_failed.txt 和 scan_status.txt。从头扫描一个桶之前调用，这样这个桶的结果
+// clearBucketResults 删除 bucketDir 里上一轮的三个结果文件：scan_status.txt、
+// list_failed.txt 和 delete_markers.txt。从头扫描一个桶之前调用，这样这个桶的结果
 // 文件里只有这一轮扫到的内容。list_failed.log 是诊断记录，不删。
+//
+// 顺序有讲究：先删 scan_status.txt，最后删 delete_markers.txt。删除中途停下时
+// （出错，或者进程被杀），目录里留下的是一个没有状态文件的桶，下一次补扫把它当作
+// 没扫完，从头扫。反过来先删结果的话，可能留下一个状态是 ok、却没有结果的桶，
+// 补扫会跳过它。
 func clearBucketResults(bucketDir string) error {
-	return removeFiles(bucketDir, deleteMarkersName, listFailedName, scanStatusName)
+	return removeFiles(bucketDir, scanStatusName, listFailedName, deleteMarkersName)
 }
 
 // resumeBucket 决定补扫时 bucketDir 这个桶怎么扫，返回扫描的起点 entries。

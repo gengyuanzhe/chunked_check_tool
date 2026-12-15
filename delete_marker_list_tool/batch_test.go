@@ -731,3 +731,25 @@ func TestABucketListedFromSeveralPositionsSaysHowMany(t *testing.T) {
 		t.Errorf("the run.log of the bucket names -retry although the run was a resume:\n%s", log)
 	}
 }
+
+// A scan from the top removes the status of the earlier round first and the
+// results last. A removal that stops part of the way, because it fails or
+// because the process is killed, then leaves a bucket without a status, which
+// the next resume scans again. It cannot leave one whose status says ok and
+// that has no results.
+func TestClearBucketResultsRemovesTheStatusFirst(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, deleteMarkersName), "old\n")
+	writeFile(t, filepath.Join(dir, scanStatusName), "ok\n")
+	// A directory that cannot be removed stands in for a removal that stops.
+	writeFile(t, filepath.Join(dir, listFailedName, "inside"), "")
+	if err := clearBucketResults(dir); err == nil {
+		t.Fatal("clearBucketResults returned nil, want the error of the removal that failed")
+	}
+	if _, err := os.Stat(filepath.Join(dir, scanStatusName)); !os.IsNotExist(err) {
+		t.Errorf("scan_status.txt is still there after the removal stopped: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, deleteMarkersName)); err != nil {
+		t.Errorf("the results were removed before the removal that failed: %v", err)
+	}
+}
