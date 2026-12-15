@@ -74,7 +74,7 @@ func seedAndScan(t *testing.T, keys []string, encoding bool) []string {
 		"accounts:",
 		"  - ak: " + ak,
 		"    sk: " + sk,
-		"    buckets: [" + bucket + "],",
+		"    buckets: [" + bucket + "]",
 		"list_type: 1",
 		"max_keys: 3",
 		"list_concurrency: 1",
