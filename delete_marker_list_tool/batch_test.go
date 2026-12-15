@@ -709,3 +709,25 @@ func TestErrorOnOneLine(t *testing.T) {
 		t.Errorf("errorOnOneLine = %q, want %q", got, want)
 	}
 }
+
+// A bucket that is listed from several positions says how many there are and
+// does not name a flag: -retry is not the only way to get several positions.
+func TestABucketListedFromSeveralPositionsSaysHowMany(t *testing.T) {
+	_, srv := newFakeS3(t)
+	dir := t.TempDir()
+	ef := filepath.Join(dir, "out", "ef")
+	writeFile(t, filepath.Join(dir, "out", "run.log"), "2026/12/14 10:30:00 === accounts ===\n")
+	writeFile(t, filepath.Join(ef, scanStatusName), "failed\n")
+	writeFile(t, filepath.Join(ef, listFailedName), "a%2F\nb%2F\nc%2F\n")
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ef"), dir)
+	if err := run(cfgPath, options{ResumeDir: filepath.Join(dir, "out")}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	log := readTestFile(t, filepath.Join(ef, "run.log"))
+	if want := `prefix="(3 prefixes)"`; !strings.Contains(log, want) {
+		t.Errorf("the run.log of the bucket does not say %s:\n%s", want, log)
+	}
+	if strings.Contains(log, "-retry") {
+		t.Errorf("the run.log of the bucket names -retry although the run was a resume:\n%s", log)
+	}
+}

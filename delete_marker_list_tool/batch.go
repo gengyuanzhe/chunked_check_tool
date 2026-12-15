@@ -171,10 +171,10 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, stdout, stder
 	mwOut := io.MultiWriter(stdout, runLog)
 	mwErr := io.MultiWriter(stderr, runLog)
 
-	// prefix 显示：单 prefix 直显，多 prefix（retry 模式）显示数量避免一行过长。
+	// prefix 显示：单 prefix 直显；多个起点（-retry 和补扫都可能有）只显示数量，避免一行过长。
 	prefixDisplay := entries[0].Prefix
 	if len(entries) > 1 {
-		prefixDisplay = fmt.Sprintf("(%d prefixes from -retry)", len(entries))
+		prefixDisplay = fmt.Sprintf("(%d prefixes)", len(entries))
 	}
 	printConfigSnapshot(mwErr, bcfg, bucket, prefixDisplay)
 
