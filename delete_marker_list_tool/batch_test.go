@@ -868,13 +868,13 @@ func TestARunSkipsABucketWhoseVersioningWasNeverEnabled(t *testing.T) {
 	}
 }
 
-// When the versioning of a bucket cannot be read, the bucket is scanned and
-// the run.log of the run says why the state is unknown. That is so when the
-// storage refuses, answers with a state the tool does not know, or answers 200
-// with a body that is not a VersioningConfiguration: empty, only spaces, or
-// another element. To whoever reads only the Status element, those look like
-// "never enabled".
-func TestABucketIsScannedWhenItsVersioningCannotBeRead(t *testing.T) {
+// When the versioning state of a bucket cannot be read, the bucket is not
+// scanned and the run.log of the run says why. That is so when the storage
+// refuses, answers with a state the tool does not know, or answers 200 with a
+// body that is not a VersioningConfiguration: empty, only spaces, or another
+// element. The run goes on with the next bucket, and the bucket counts as not
+// finished.
+func TestABucketIsNotScannedWhenItsVersioningCannotBeRead(t *testing.T) {
 	const open = `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`
 	cases := []struct{ name, answer string }{
 		{"the storage refuses", "err"},
@@ -890,12 +890,24 @@ func TestABucketIsScannedWhenItsVersioningCannotBeRead(t *testing.T) {
 			f, srv := newFakeS3(t)
 			f.versioning["ab"] = c.answer
 			dir := t.TempDir()
-			cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ab"), dir)
-			if err := run(cfgPath, options{}); err != nil {
-				t.Fatalf("run: %v", err)
+			cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ab", "cd"), dir)
+			err := run(cfgPath, options{})
+			if err == nil || !strings.Contains(err.Error(), "1 of 2 buckets are not ok") {
+				t.Fatalf("run = %v, want an error that says one of two buckets is not ok", err)
 			}
-			if got := readTestFile(t, filepath.Join(dir, "out", "ab", scanStatusName)); got != "ok\n" {
-				t.Errorf("scan_status.txt of ab = %q, want \"ok\\n\": a bucket is scanned when its versioning is unknown", got)
+			for _, req := range f.requests() {
+				if req.List && req.Bucket == "ab" {
+					t.Errorf("ab was listed although its versioning state is unknown: %+v", req)
+				}
+			}
+			ab := filepath.Join(dir, "out", "ab")
+			for _, name := range []string{deleteMarkersName, scanStatusName} {
+				if _, err := os.Stat(filepath.Join(ab, name)); !os.IsNotExist(err) {
+					t.Errorf("ab has a %s although it was not scanned: %v", name, err)
+				}
+			}
+			if got := readTestFile(t, filepath.Join(dir, "out", "cd", scanStatusName)); got != "ok\n" {
+				t.Errorf("scan_status.txt of cd = %q, want \"ok\\n\": the run goes on with the next bucket", got)
 			}
 			log := readTestFile(t, filepath.Join(dir, "out", "run.log"))
 			for _, wrong := range []string{"bucket=ab versioning=Enabled", "bucket=ab versioning=never_enabled"} {
@@ -903,8 +915,8 @@ func TestABucketIsScannedWhenItsVersioningCannotBeRead(t *testing.T) {
 					t.Errorf("the run.log of the run claims to know the versioning state of ab:\n%s", log)
 				}
 			}
-			if !strings.Contains(log, "bucket=ab versioning=unknown err=") {
-				t.Errorf("the run.log of the run does not say that the versioning state of ab is unknown and why:\n%s", log)
+			if !strings.Contains(log, "bucket=ab versioning=unknown err=") || !strings.Contains(log, "bucket=ab not_scanned\n") {
+				t.Errorf("the run.log of the run does not say that ab was not scanned and why:\n%s", log)
 			}
 		})
 	}
@@ -1029,7 +1041,6 @@ func TestABucketIsNotScannedWhenItsVersioningQueryTimesOut(t *testing.T) {
 	log := readTestFile(t, filepath.Join(dir, "out", "run.log"))
 	for _, want := range []string{
 		"bucket=ab versioning=unknown err=",
-		"bucket=ab not_scanned err=",
 		"bucket=ab not_scanned\n",
 		"buckets=2 ok=1 not_ok=1",
 	} {

@@ -26,7 +26,7 @@ const (
 	statusOK     = "ok"     // 扫完了，没有失败的列举请求
 	statusFailed = "failed" // 扫完了，但有列举请求失败
 
-	// 没有扫成（扫描前的检查没通过，或者查询多版本状态超时）不写 scan_status.txt，
+	// 没有扫成（扫描前的检查没通过，或者查询多版本状态失败）不写 scan_status.txt，
 	// 只在整批的日志里用它。
 	statusNotScanned = "not_scanned"
 
@@ -43,7 +43,8 @@ const (
 	logTimeFormat = "2006/01/02 15:04:05"
 )
 
-// bucketResult 是一个桶这一轮的结果。Err 只在 Status 是 statusNotScanned 时非空。
+// bucketResult 是一个桶这一轮的结果。Err 只在 Status 是 statusNotScanned、而且原因是
+// 检查桶没通过时非空。因为查询多版本状态失败而没扫成的桶没有 Err：原因写在 versioning 那一行里。
 type bucketResult struct {
 	Bucket     string
 	Status     string
@@ -62,13 +63,6 @@ func logTime() string { return time.Now().Format(logTimeFormat) }
 // errorOnOneLine 把错误信息里的换行换成空格：整批日志的一条记录只占一行。
 func errorOnOneLine(err error) string {
 	return strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\r\n", " "), "\n", " ")
-}
-
-// isTimeout 报告 err 是不是等待存储应答超时。SDK 把这类错误包了好几层，
-// 最里面是一个带 Timeout() 方法的网络错误。
-func isTimeout(err error) bool {
-	var timeout interface{ Timeout() bool }
-	return errors.As(err, &timeout) && timeout.Timeout()
 }
 
 // isHTTPResponse 报告 err 是不是存储给出的应答（例如 403、404）。
@@ -146,7 +140,12 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 		case statusFailed:
 			logBatchf(blog, "bucket=%s failed markers=%d list_failed=%d", bkt, res.Markers, res.ListFailed)
 		case statusNotScanned:
-			logBatchf(blog, "bucket=%s not_scanned err=%s", bkt, errorOnOneLine(res.Err))
+			// 检查桶没通过时在这里写原因；查询多版本状态失败时，原因已经在 versioning 那一行里。
+			if res.Err != nil {
+				logBatchf(blog, "bucket=%s not_scanned err=%s", bkt, errorOnOneLine(res.Err))
+			} else {
+				logBatchf(blog, "bucket=%s not_scanned", bkt)
+			}
 		}
 		results = append(results, res)
 	}
@@ -248,11 +247,11 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, blog io.Write
 	if versioning == versioningNeverEnabled {
 		return bucketResult{Bucket: bucket, Status: statusNoVersioning}, nil
 	}
-	if versioningErr != nil && isTimeout(versioningErr) {
-		// 查询超时：存储收下了连接，却没有及时应答。这时不扫描这个桶，按「没扫成」处理，
-		// 和检查桶时出错一样：继续下一个桶，补扫时再查询。这时去列举，只会再等同一个存储。
-		fmt.Fprintf(mwErr, "bucket %s: its versioning state could not be read in time, the bucket is not scanned: %v\n", bucket, versioningErr)
-		return bucketResult{Bucket: bucket, Status: statusNotScanned, Err: versioningErr}, nil
+	if versioningErr != nil {
+		// 查询失败（超时、没有权限、存储返回的内容不对等）：不扫描这个桶，按「没扫成」处理，
+		// 和检查桶时出错一样：继续下一个桶，补扫时再查询。原因已经写在 versioning 那一行里。
+		fmt.Fprintf(mwErr, "bucket %s: its versioning state could not be read, the bucket is not scanned: %v\n", bucket, versioningErr)
+		return bucketResult{Bucket: bucket, Status: statusNotScanned}, nil
 	}
 
 	out, err := NewOutput(bcfg, bucket)
@@ -314,8 +313,8 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, blog io.Write
 
 // versioningState 查 bucket 的多版本状态。返回 "Enabled"、"Suspended"（存储返回的原样）、
 // versioningNeverEnabled（应答里没有 Status：从来没有开启过），或者 versioningUnknown
-// 加上一个说明原因的错误：接口出错，或者应答里是工具不认识的内容。
-// 后两种里只有 never_enabled 能让调用方跳过这个桶，其余都要扫描。
+// 加上一个说明原因的错误：接口出错（包括超时），或者应答里是工具不认识的内容。
+// 返回 error 时，调用方不扫描这个桶，并把原因写进日志。
 func versioningState(ctx context.Context, c *S3Client, bucket string) (string, error) {
 	status, err := c.BucketVersioning(ctx, bucket)
 	switch {
