@@ -43,14 +43,28 @@ const (
 	logTimeFormat = "2006/01/02 15:04:05"
 )
 
-// bucketResult 是一个桶这一轮的结果。Err 只在 Status 是 statusNotScanned、而且原因是
-// 检查桶没通过时非空。因为查询多版本状态失败而没扫成的桶没有 Err：原因写在 versioning 那一行里。
+// bucketResult 是一个桶这一轮的结果。
+//
+// 扫描过的桶带着它自己汇总里的六个数字，和它目录下 run.log 里 === summary === 那一块相同。
+// 没扫成的桶带着原因 Err。ReasonLogged 为 true 表示这个原因已经写在整批日志的 versioning
+// 那一行里了（查询多版本状态失败），于是告诉用户「没扫成」的那一行不再重复写它。
 type bucketResult struct {
-	Bucket     string
-	Status     string
-	Markers    int64 // 这一轮找到的删除标记数
-	ListFailed int64 // 这一轮失败的列举请求数
-	Err        error
+	Bucket         string
+	Status         string
+	Scanned        int64
+	Versions       int64
+	CommonPrefixes int64
+	DeleteMarkers  int64 // 这一轮找到的删除标记数
+	ListFailed     int64 // 这一轮失败的列举请求数
+	TotalSec       float64
+	Err            error
+	ReasonLogged   bool
+}
+
+// numbers 把一个扫描过的桶自己汇总里的数字写在一行里。
+func (r bucketResult) numbers() string {
+	return fmt.Sprintf("scanned=%d versions=%d common_prefixes=%d delete_markers=%d list_failed=%d total_sec=%.2f",
+		r.Scanned, r.Versions, r.CommonPrefixes, r.DeleteMarkers, r.ListFailed, r.TotalSec)
 }
 
 // logBatchf 往 w 写一行整批的日志：时间、一个空格、内容、换行。
@@ -136,15 +150,15 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 		}
 		switch res.Status {
 		case statusOK:
-			logBatchf(blog, "bucket=%s done markers=%d list_failed=%d", bkt, res.Markers, res.ListFailed)
+			logBatchf(blog, "bucket=%s done %s", bkt, res.numbers())
 		case statusFailed:
-			logBatchf(blog, "bucket=%s failed markers=%d list_failed=%d", bkt, res.Markers, res.ListFailed)
+			logBatchf(blog, "bucket=%s failed %s", bkt, res.numbers())
 		case statusNotScanned:
 			// 检查桶没通过时在这里写原因；查询多版本状态失败时，原因已经在 versioning 那一行里。
-			if res.Err != nil {
-				logBatchf(blog, "bucket=%s not_scanned err=%s", bkt, errorOnOneLine(res.Err))
-			} else {
+			if res.ReasonLogged {
 				logBatchf(blog, "bucket=%s not_scanned", bkt)
+			} else {
+				logBatchf(blog, "bucket=%s not_scanned err=%s", bkt, errorOnOneLine(res.Err))
 			}
 		}
 		results = append(results, res)
@@ -153,8 +167,17 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 	logBatchf(blog, "=== batch summary ===")
 	notOK := 0
 	for _, res := range results {
-		logBatchf(blog, "bucket=%s %s", res.Bucket, res.Status)
-		// 跳过的桶算作完成：它不需要扫描。
+		// 汇总里每个桶一行，不用再打开桶的目录：扫描过的桶带上它自己汇总里的数字，
+		// 没扫成的桶带上原因。
+		switch res.Status {
+		case statusOK, statusFailed:
+			logBatchf(blog, "bucket=%s %s %s", res.Bucket, res.Status, res.numbers())
+		case statusNotScanned:
+			logBatchf(blog, "bucket=%s not_scanned err=%s", res.Bucket, errorOnOneLine(res.Err))
+		default:
+			logBatchf(blog, "bucket=%s %s", res.Bucket, res.Status)
+		}
+		// 因为没开启多版本而跳过的桶算作完成：它不需要扫描。
 		if res.Status != statusOK && res.Status != statusNoVersioning {
 			notOK++
 		}
@@ -251,7 +274,7 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, blog io.Write
 		// 查询失败（超时、没有权限、存储返回的内容不对等）：不扫描这个桶，按「没扫成」处理，
 		// 和检查桶时出错一样：继续下一个桶，补扫时再查询。原因已经写在 versioning 那一行里。
 		fmt.Fprintf(mwErr, "bucket %s: its versioning state could not be read, the bucket is not scanned: %v\n", bucket, versioningErr)
-		return bucketResult{Bucket: bucket, Status: statusNotScanned}, nil
+		return bucketResult{Bucket: bucket, Status: statusNotScanned, Err: versioningErr, ReasonLogged: true}, nil
 	}
 
 	out, err := NewOutput(bcfg, bucket)
@@ -304,10 +327,14 @@ func scanBucket(bcfg *Config, bucket string, entries []RetryEntry, blog io.Write
 		return bucketResult{}, fmt.Errorf("write %s: %w", scanStatusName, err)
 	}
 	return bucketResult{
-		Bucket:     bucket,
-		Status:     status,
-		Markers:    snap.DeleteMarkers,
-		ListFailed: snap.ListFailed,
+		Bucket:         bucket,
+		Status:         status,
+		Scanned:        snap.Scanned,
+		Versions:       snap.Versions,
+		CommonPrefixes: snap.CommonPrefixes,
+		DeleteMarkers:  snap.DeleteMarkers,
+		ListFailed:     snap.ListFailed,
+		TotalSec:       snap.TotalSec,
 	}, nil
 }
 

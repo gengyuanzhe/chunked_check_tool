@@ -94,19 +94,21 @@ out_20261214_103000/
 2026/12/14 10:30:00 === accounts ===
 2026/12/14 10:30:00 account=0 ak=<账户1的AK> sk=*** buckets=[ab, cd, ef]
 2026/12/14 10:30:01 bucket=ab start
-2026/12/14 10:35:20 bucket=ab done markers=678 list_failed=0
+2026/12/14 10:30:01 bucket=ab versioning=Enabled
+2026/12/14 10:35:20 bucket=ab done scanned=124134 versions=120000 common_prefixes=3456 delete_markers=678 list_failed=0 total_sec=199.00
 2026/12/14 10:35:20 bucket=cd start
 2026/12/14 10:35:21 bucket=cd not_scanned err=operation error S3: HeadBucket, https response error StatusCode: 404
 2026/12/14 10:35:21 bucket=ef start
-2026/12/14 11:02:05 bucket=ef failed markers=1000000 list_failed=12
+2026/12/14 10:35:21 bucket=ef versioning=Enabled
+2026/12/14 11:02:05 bucket=ef failed scanned=2000000 versions=1000000 common_prefixes=998988 delete_markers=12 list_failed=12 total_sec=1604.00
 2026/12/14 11:02:05 === batch summary ===
-2026/12/14 11:02:05 bucket=ab ok
-2026/12/14 11:02:05 bucket=cd not_scanned
-2026/12/14 11:02:05 bucket=ef failed
+2026/12/14 11:02:05 bucket=ab ok scanned=124134 versions=120000 common_prefixes=3456 delete_markers=678 list_failed=0 total_sec=199.00
+2026/12/14 11:02:05 bucket=cd not_scanned err=operation error S3: HeadBucket, https response error StatusCode: 404
+2026/12/14 11:02:05 bucket=ef failed scanned=2000000 versions=1000000 common_prefixes=998988 delete_markers=12 list_failed=12 total_sec=1604.00
 2026/12/14 11:02:05 buckets=3 ok=1 not_ok=2
 ```
 
-`markers` 是这一轮找到的删除标记数，`list_failed` 是这一轮失败的列举请求数。补扫时跳过的桶记为 `bucket=<桶名> skipped`。错误信息里的换行换成空格，保证一条记录只占一行。
+每个桶扫完时的那一行（`done`，或者有列举请求失败时的 `failed`）和汇总里的那一行，都带着这个桶自己汇总里的六个数字：`scanned`、`versions`、`common_prefixes`、`delete_markers`、`list_failed`、`total_sec`，和它目录下 `run.log` 里 `=== summary ===` 那一块相同。没扫成的桶在汇总里带着原因（用户 2026-12-15 定）。补扫时跳过的桶记为 `bucket=<桶名> skipped`。错误信息里的换行换成空格，保证一条记录只占一行。
 
 ## 7. 运行过程
 

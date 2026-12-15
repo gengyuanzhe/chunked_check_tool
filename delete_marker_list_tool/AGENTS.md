@@ -188,6 +188,8 @@ flowchart TD
     - 每个查过的桶在整批的 `run.log` 里占一行：`bucket=<桶名> versioning=<状态>`。被跳过的桶也只占这一行，不另外再打一行（用户 2026-12-15 定）。这一行在查到之后马上写入，不等这个桶扫完：一个桶可能要扫几个小时。
     - 被跳过的桶不建结果文件、不写 `scan_status.txt`，所以补扫时会再查询一次。
 
+24. **整批的 `run.log` 不打开桶的目录就能看清每个桶的结果**（用户 2026-12-15 定）。每个桶扫完时的那一行（`done`，或者有列举请求失败时的 `failed`）和最后汇总里的那一行，都带着这个桶自己汇总里的六个数字：`scanned`、`versions`、`common_prefixes`、`delete_markers`、`list_failed`、`total_sec`（`bucketResult.numbers`），和它目录下 `run.log` 里 `=== summary ===` 那一块相同。汇总里没扫成的桶是 `bucket=<桶名> not_scanned err=<原因>`，原因在这里再写一遍。桶扫完时的那一行，只在查询多版本状态失败时省略原因，因为它已经写在紧挨着的 `versioning=unknown` 那一行里。
+
 ## 6. 约束
 
 - 单 `package main`，独立 `go.mod`，与 chunked_check_tool / list_only 平级

@@ -208,8 +208,9 @@ func TestRunBatchLogLines(t *testing.T) {
 		"account=0 ak=ak1 sk=*** buckets=[ab, cd, ef]",
 		"account=1 ak=ak2 sk=*** buckets=[gh]",
 		"bucket=ab start",
-		"bucket=ab done markers=1 list_failed=0",
-		"bucket=gh done markers=1 list_failed=0",
+		"bucket=ab done scanned=1 versions=0 common_prefixes=0 delete_markers=1 list_failed=0 total_sec=",
+		"bucket=gh done scanned=1 versions=0 common_prefixes=0 delete_markers=1 list_failed=0 total_sec=",
+		"bucket=gh ok scanned=1 versions=0 common_prefixes=0 delete_markers=1 list_failed=0 total_sec=",
 		"=== batch summary ===",
 		"bucket=gh ok",
 		"buckets=4 ok=4 not_ok=0",
@@ -320,10 +321,13 @@ func TestRunBucketNotScannedDoesNotStopTheBatch(t *testing.T) {
 		}
 	}
 	log := readTestFile(t, filepath.Join(dir, "out", "run.log"))
-	for _, want := range []string{"bucket=cd not_scanned err=", "bucket=cd not_scanned\n", "buckets=4 ok=3 not_ok=1"} {
-		if !strings.Contains(log, want) {
-			t.Errorf("the run.log of the run has no line with %q:\n%s", want, log)
-		}
+	// The reason is on the line that tells the bucket was not scanned, and once
+	// more in the summary of the run.
+	if got := strings.Count(log, "bucket=cd not_scanned err="); got != 2 {
+		t.Errorf("the run.log of the run tells why cd was not scanned %d times, want 2: once when the bucket is done and once in the summary:\n%s", got, log)
+	}
+	if !strings.Contains(log, "buckets=4 ok=3 not_ok=1") {
+		t.Errorf("the run.log of the run has no line with the count of the buckets:\n%s", log)
 	}
 }
 
@@ -375,7 +379,7 @@ func TestRunBucketWithFailedListingsIsFailed(t *testing.T) {
 				t.Errorf("scan_status.txt of good = %q, want \"ok\\n\"", got)
 			}
 			log := readTestFile(t, filepath.Join(dir, "out", "run.log"))
-			if want := "bucket=bad failed markers=0 list_failed=1"; !strings.Contains(log, want) {
+			if want := "bucket=bad failed scanned=0 versions=0 common_prefixes=0 delete_markers=0 list_failed=1 total_sec="; !strings.Contains(log, want) {
 				t.Errorf("the run.log of the run has no line with %q:\n%s", want, log)
 			}
 		})
@@ -467,7 +471,7 @@ func TestRunResumeFinishesWhatTheFirstRoundCouldNot(t *testing.T) {
 		}
 	}
 	log := readTestFile(t, filepath.Join(out, "run.log"))
-	for _, want := range []string{"bucket=ab skipped", "bucket=ef done markers=1 list_failed=0", "buckets=4 ok=4 not_ok=0"} {
+	for _, want := range []string{"bucket=ab skipped", "bucket=ef done scanned=1 versions=0 common_prefixes=0 delete_markers=1 list_failed=0 total_sec=", "buckets=4 ok=4 not_ok=0"} {
 		if !strings.Contains(log, want) {
 			t.Errorf("the run.log of the run has no line with %q:\n%s", want, log)
 		}
@@ -918,6 +922,10 @@ func TestABucketIsNotScannedWhenItsVersioningCannotBeRead(t *testing.T) {
 			if !strings.Contains(log, "bucket=ab versioning=unknown err=") || !strings.Contains(log, "bucket=ab not_scanned\n") {
 				t.Errorf("the run.log of the run does not say that ab was not scanned and why:\n%s", log)
 			}
+			// The summary of the run says why once more.
+			if got := strings.Count(log, "bucket=ab not_scanned err="); got != 1 {
+				t.Errorf("the summary does not tell why ab was not scanned: %d lines with the reason, want 1:\n%s", got, log)
+			}
 		})
 	}
 }
@@ -1046,6 +1054,43 @@ func TestABucketIsNotScannedWhenItsVersioningQueryTimesOut(t *testing.T) {
 	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("the run.log of the run has no line with %q:\n%s", want, log)
+		}
+	}
+}
+
+// The summary of the run is one line per bucket and tells all there is to know
+// without opening the directory of a bucket: a bucket that was scanned with the
+// numbers of its own summary, a bucket that was not scanned with the reason why.
+func TestTheBatchSummaryCarriesTheNumbersAndTheReasons(t *testing.T) {
+	f, srv := newFakeS3(t)
+	f.missing["cd"] = true
+	f.versioning["ef"] = ""
+	f.versioning["gh"] = "err"
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), accountsOf("ab", "cd", "ef", "gh"), dir)
+	if err := run(cfgPath, options{}); err == nil {
+		t.Fatal("run returned nil, want an error because two buckets were not scanned")
+	}
+	log := readTestFile(t, filepath.Join(dir, "out", "run.log"))
+	const head = "=== batch summary ===\n"
+	if !strings.Contains(log, head) {
+		t.Fatalf("the run.log of the run has no summary:\n%s", log)
+	}
+	summary := log[strings.Index(log, head)+len(head):]
+	for _, want := range []string{
+		" bucket=ab ok scanned=1 versions=0 common_prefixes=0 delete_markers=1 list_failed=0 total_sec=",
+		" bucket=cd not_scanned err=operation error S3: HeadBucket",
+		" bucket=ef no_versioning\n",
+		" bucket=gh not_scanned err=operation error S3: GetBucketVersioning",
+		" buckets=4 ok=2 not_ok=2\n",
+	} {
+		if !strings.Contains(summary, want) {
+			t.Errorf("the summary has no line with %q:\n%s", want, summary)
+		}
+	}
+	for i, line := range strings.Split(strings.TrimRight(summary, "\n"), "\n") {
+		if !oneLineWithTime.MatchString(line) {
+			t.Errorf("line %d of the summary does not begin with the time: %q", i+1, line)
 		}
 	}
 }

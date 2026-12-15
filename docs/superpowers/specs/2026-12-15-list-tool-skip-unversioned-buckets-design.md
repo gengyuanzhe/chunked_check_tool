@@ -65,7 +65,7 @@
 
 - 不生成 `delete_markers.txt`，不写 `scan_status.txt`。
 - 整批的 `run.log` 里先有一行 `bucket=<桶名> versioning=unknown err=<失败的原因>`，再有一行 `bucket=<桶名> not_scanned`。
-- 整批的汇总里记为 `bucket=<桶名> not_scanned`，算作没完成，退出码是 1。
+- 整批的汇总里记为 `bucket=<桶名> not_scanned err=<原因>`，算作没完成，退出码是 1。
 - 之后用 `-resume-dir` 补扫时，这个桶被重新查询。
 
 ## 4. 这次不做的事
