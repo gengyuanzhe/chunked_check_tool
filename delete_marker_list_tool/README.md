@@ -181,12 +181,15 @@ out_20261214_103000/
 2026/12/14 10:35:20 bucket=cd start
 2026/12/14 10:35:21 bucket=cd not_scanned err=operation error S3: HeadBucket, https response error StatusCode: 404
 2026/12/14 10:35:21 === batch summary ===
+2026/12/14 10:35:21 account=0 ak=<AK> sk=*** buckets=[ab, cd]
 2026/12/14 10:35:21 bucket=ab ok scanned=124134 versions=120000 common_prefixes=3456 delete_markers=678 list_failed=0 total_sec=842.37
 2026/12/14 10:35:21 bucket=cd not_scanned err=operation error S3: HeadBucket, https response error StatusCode: 404
 2026/12/14 10:35:21 buckets=2 ok=1 not_ok=1
 ```
 
-每个桶扫完时，`done`（或者有列举请求失败时的 `failed`）那一行带着它自己汇总里的六个数字，和这个桶目录下 `run.log` 里 `=== summary ===` 那一块相同。最后的汇总里每个桶也是一行：扫描过的桶带着这六个数字，没扫成的桶（`not_scanned`）带着原因。所以只看整批目录下的 `run.log`，就能知道每个桶的结果。
+每个桶扫完时，`done`（或者有列举请求失败时的 `failed`）那一行带着它自己汇总里的六个数字，和这个桶目录下 `run.log` 里 `=== summary ===` 那一块相同。最后的汇总按账户分组：先写一行账户（和运行开头的那一行相同），再写这个账户下面的每个桶，每个桶一行。扫描过的桶带着这六个数字，没扫成的桶（`not_scanned`）带着原因。所以只看整批目录下的 `run.log`，就能知道每个桶的结果。
+
+进度行（`[progress] …`）不写进整批的 `run.log`：它们写到终端和这个桶自己目录下的 `run.log`。
 
 **退出码**：全部的桶都是 `ok` 或 `no_versioning` 时是 0。只要有一个桶不是这两种，就是 1，并且报出有几个桶没扫完。检查桶时存储地址连不上，进程直接报错退出。
 

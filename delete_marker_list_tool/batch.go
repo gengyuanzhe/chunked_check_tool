@@ -74,6 +74,12 @@ func logBatchf(w io.Writer, format string, args ...any) {
 
 func logTime() string { return time.Now().Format(logTimeFormat) }
 
+// accountLine 是整批日志里描述一个账户的那一行：序号、AK（SK 显示为 ***）和它的桶。
+// 运行开头写一次，汇总里每个账户再写一次。
+func accountLine(index int, a Account) string {
+	return fmt.Sprintf("account=%d ak=%s sk=*** buckets=[%s]", index, a.AK, strings.Join(a.Buckets, ", "))
+}
+
 // errorOnOneLine 把错误信息里的换行换成空格：整批日志的一条记录只占一行。
 func errorOnOneLine(err error) string {
 	return strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\r\n", " "), "\n", " ")
@@ -112,7 +118,7 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 
 	logBatchf(blog, "=== accounts ===")
 	for i, a := range cfg.Accounts {
-		logBatchf(blog, "account=%d ak=%s sk=*** buckets=[%s]", i, a.AK, strings.Join(a.Buckets, ", "))
+		logBatchf(blog, "%s", accountLine(i, a))
 	}
 
 	var results []bucketResult
@@ -165,21 +171,37 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 	}
 
 	logBatchf(blog, "=== batch summary ===")
-	notOK := 0
+	// 汇总按账户分组（用户 2026-12-16 定）：先写一行账户，和运行开头的那一行相同，
+	// 再写这个账户下面的每个桶，然后是下一个账户。这样不用再打开桶的目录就能看清
+	// 每个桶的结果：扫描过的桶带着它自己汇总里的数字，没扫成的桶带着原因。
+	byBucket := make(map[string]bucketResult, len(results))
 	for _, res := range results {
-		// 汇总里每个桶一行，不用再打开桶的目录：扫描过的桶带上它自己汇总里的数字，
-		// 没扫成的桶带上原因。
-		switch res.Status {
-		case statusOK, statusFailed:
-			logBatchf(blog, "bucket=%s %s %s", res.Bucket, res.Status, res.numbers())
-		case statusNotScanned:
-			logBatchf(blog, "bucket=%s not_scanned err=%s", res.Bucket, errorOnOneLine(res.Err))
-		default:
-			logBatchf(blog, "bucket=%s %s", res.Bucket, res.Status)
-		}
-		// 因为没开启多版本而跳过的桶算作完成：它不需要扫描。
-		if res.Status != statusOK && res.Status != statusNoVersioning {
-			notOK++
+		byBucket[res.Bucket] = res
+	}
+	notOK := 0
+	for i, a := range cfg.Accounts {
+		headingWritten := false
+		for _, bkt := range a.Buckets {
+			res, inRun := byBucket[bkt]
+			if !inRun {
+				continue // -bkt 没有选中这个桶
+			}
+			if !headingWritten {
+				logBatchf(blog, "%s", accountLine(i, a))
+				headingWritten = true
+			}
+			switch res.Status {
+			case statusOK, statusFailed:
+				logBatchf(blog, "bucket=%s %s %s", res.Bucket, res.Status, res.numbers())
+			case statusNotScanned:
+				logBatchf(blog, "bucket=%s not_scanned err=%s", res.Bucket, errorOnOneLine(res.Err))
+			default:
+				logBatchf(blog, "bucket=%s %s", res.Bucket, res.Status)
+			}
+			// 因为没开启多版本而跳过的桶算作完成：它不需要扫描。
+			if res.Status != statusOK && res.Status != statusNoVersioning {
+				notOK++
+			}
 		}
 	}
 	logBatchf(blog, "buckets=%d ok=%d not_ok=%d", len(results), len(results)-notOK, notOK)

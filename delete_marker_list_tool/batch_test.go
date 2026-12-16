@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -1092,6 +1093,77 @@ func TestTheBatchSummaryCarriesTheNumbersAndTheReasons(t *testing.T) {
 		if !oneLineWithTime.MatchString(line) {
 			t.Errorf("line %d of the summary does not begin with the time: %q", i+1, line)
 		}
+	}
+}
+
+// summaryLines returns the summary of a run as the tool wrote it, without the
+// time at the beginning of each line and with the seconds replaced by X.
+func summaryLines(t *testing.T, log string) []string {
+	t.Helper()
+	const head = "=== batch summary ===\n"
+	if !strings.Contains(log, head) {
+		t.Fatalf("the run.log of the run has no summary:\n%s", log)
+	}
+	var lines []string
+	for _, line := range strings.Split(strings.TrimRight(log[strings.Index(log, head):], "\n"), "\n") {
+		if strings.HasPrefix(line, "===") {
+			lines = append(lines, line) // the heading has no time
+			continue
+		}
+		// Drop the date and the time, which are two words.
+		_, line, _ = strings.Cut(line, " ")
+		_, line, _ = strings.Cut(line, " ")
+		lines = append(lines, totalSeconds.ReplaceAllString(line, "total_sec=X"))
+	}
+	return lines
+}
+
+var totalSeconds = regexp.MustCompile(`total_sec=[0-9.]+`)
+
+const scannedOne = "scanned=1 versions=0 common_prefixes=0 delete_markers=1 list_failed=0 total_sec=X"
+
+// The summary of the run is grouped by account: the line of an account as it
+// was written at the beginning of the run, then one line for each of its
+// buckets, then the next account.
+func TestTheBatchSummaryIsGroupedByAccount(t *testing.T) {
+	_, srv := newFakeS3(t)
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), twoAccounts, dir)
+	if err := run(cfgPath, options{}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	want := []string{
+		"=== batch summary ===",
+		"account=0 ak=ak1 sk=*** buckets=[ab, cd, ef]",
+		"bucket=ab ok " + scannedOne,
+		"bucket=cd ok " + scannedOne,
+		"bucket=ef ok " + scannedOne,
+		"account=1 ak=ak2 sk=*** buckets=[gh]",
+		"bucket=gh ok " + scannedOne,
+		"buckets=4 ok=4 not_ok=0",
+	}
+	if got := summaryLines(t, readTestFile(t, filepath.Join(dir, "out", "run.log"))); !reflect.DeepEqual(got, want) {
+		t.Errorf("the summary is:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// When -bkt names one bucket, the summary holds the line of its account and
+// that bucket only.
+func TestTheBatchSummaryOfOneBucketNamesItsAccount(t *testing.T) {
+	_, srv := newFakeS3(t)
+	dir := t.TempDir()
+	cfgPath := writeBatchConfig(t, srv.Listener.Addr().String(), twoAccounts, dir)
+	if err := run(cfgPath, options{OnlyBucket: "gh"}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	want := []string{
+		"=== batch summary ===",
+		"account=1 ak=ak2 sk=*** buckets=[gh]",
+		"bucket=gh ok " + scannedOne,
+		"buckets=1 ok=1 not_ok=0",
+	}
+	if got := summaryLines(t, readTestFile(t, filepath.Join(dir, "out", "run.log"))); !reflect.DeepEqual(got, want) {
+		t.Errorf("the summary is:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
