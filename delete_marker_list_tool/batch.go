@@ -34,6 +34,11 @@ const (
 	// 只在整批的日志和汇总里用 statusNoVersioning。
 	statusNoVersioning = "no_versioning"
 
+	// 补扫时，上一轮已经扫完（scan_status.txt 是 ok）的桶不再扫描，在整批的日志和
+	// 汇总里记为 skipped。它算作完成。它的数字在上一轮的汇总里，这里不写数字：
+	// 写成 0 会让人以为这个桶没有删除标记。
+	statusSkipped = "skipped"
+
 	// 查询多版本状态得到的四种结果。Enabled 和 Suspended 是存储返回的原样，
 	// 另外两个是工具自己的叫法。
 	versioningNeverEnabled = "never_enabled" // 从来没有开启过：应答里没有 Status
@@ -133,7 +138,7 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 			}
 			if skip {
 				logBatchf(blog, "bucket=%s skipped", bkt)
-				results = append(results, bucketResult{Bucket: bkt, Status: statusOK})
+				results = append(results, bucketResult{Bucket: bkt, Status: statusSkipped})
 				continue
 			}
 		} else {
@@ -198,8 +203,8 @@ func runBatch(cfg *Config, opts options, stdout, stderr io.Writer) error {
 			default:
 				logBatchf(blog, "bucket=%s %s", res.Bucket, res.Status)
 			}
-			// 因为没开启多版本而跳过的桶算作完成：它不需要扫描。
-			if res.Status != statusOK && res.Status != statusNoVersioning {
+			// 因为没开启多版本而跳过的桶、上一轮已经扫完的桶，都算作完成：它们不需要再扫描。
+			if res.Status != statusOK && res.Status != statusNoVersioning && res.Status != statusSkipped {
 				notOK++
 			}
 		}

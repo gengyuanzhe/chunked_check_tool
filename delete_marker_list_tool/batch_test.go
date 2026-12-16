@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -475,6 +476,18 @@ func TestRunResumeFinishesWhatTheFirstRoundCouldNot(t *testing.T) {
 	for _, want := range []string{"bucket=ab skipped", "bucket=ef done scanned=1 versions=0 common_prefixes=0 delete_markers=1 list_failed=0 total_sec=", "buckets=4 ok=4 not_ok=0"} {
 		if !strings.Contains(log, want) {
 			t.Errorf("the run.log of the run has no line with %q:\n%s", want, log)
+		}
+	}
+	// A bucket skipped because an earlier round of this directory finished it
+	// is "skipped" in the summary too. It must not be shown with numbers of
+	// zero: that reads as a bucket without delete markers.
+	summary := summaryLines(t, log[strings.LastIndex(log, "=== accounts ==="):])
+	if !slices.Contains(summary, "bucket=ab skipped") {
+		t.Errorf("the summary of the resume does not say that ab was skipped:\n%s", strings.Join(summary, "\n"))
+	}
+	for _, line := range summary {
+		if strings.HasPrefix(line, "bucket=ab ok") {
+			t.Errorf("the summary of the resume shows ab as scanned in this round: %q", line)
 		}
 	}
 }
