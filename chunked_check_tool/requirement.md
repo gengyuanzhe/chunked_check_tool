@@ -7,7 +7,7 @@
 
 现在我需要编写一个go语言的工具，能够并发地列举+检查对象，把结果分类输出到不同文件里。
 
-- 输入: 命令参数 `-c <config.yaml> -bkt <bucket> [-prefix <p>]`（并发度从配置文件读，不再是命令行参数）
+- 输入: 命令参数 `-c <config.yaml> [-bkt <bucket>] [-prefix <p>]`（并发度从配置文件读，不再是命令行参数）。2026-12-19 起配置里写多个账户（`accounts`，每项 `ak`、`sk`、`buckets`），一次扫描运行按配置的顺序逐个桶处理，每个桶的结果在运行目录下以桶名命名的子目录里；没做完的桶用 `-resume-dir <运行目录>` 补完，见 `docs/superpowers/specs/2026-12-19-batch-accounts-design.md`
 - 输出: 把损坏的普通对象、多段对象、列举失败、校验失败分别写入到不同文件中；可选地记录正常对象；统计信息（计时+计数）随进度行 + `=== summary ===` 写入 `run.log` 末尾
 
 **校验逻辑：**
@@ -45,8 +45,10 @@ endpoints:              # ip:port 列表，至少 1 个
   - 10.0.0.1:9000
   - 10.0.0.2:9000
 scheme: http            # http 或 https（https 时忽略证书校验）；默认 http
-ak: <access-key>
-sk: <secret-key>
+accounts:
+  - ak: <access-key>
+    sk: <secret-key>
+    buckets: [bucket1, bucket2]
 list_concurrency: 8     # 列举并发度
 check_concurrency: 16   # 校验并发度
 output_dir: ./out       # 默认当前目录

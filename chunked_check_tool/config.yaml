@@ -1,6 +1,7 @@
 # chunked_check_tool 配置模板
 # 用法:
-#   ./chunked_check_tool -c config.yaml -bkt <bucket> [-prefix <p>]
+#   ./chunked_check_tool -c config.yaml [-bkt <bucket>] [-prefix <p>]   # 扫描配置里的所有桶，或只扫描 -bkt 指定的一个
+#   ./chunked_check_tool -c config.yaml -resume-dir <运行目录>           # 补完一次扫描运行，重复执行到退出码为 0
 #   ./chunked_check_tool -c config.yaml -bkt <bucket> -check-file <path>   # 重查失败对象（check_failed/mp_check_failed/mismatch）
 #   ./chunked_check_tool -c config.yaml -bkt <bucket> -backup-file <path>  # 损坏对象备份（不校验直接中转；需配 backup_bucket）
 
@@ -13,9 +14,14 @@ endpoints:
 # http 或 https；https 时忽略证书校验（InsecureSkipVerify=true）
 scheme: http
 
-# AK/SK
-ak: <access-key>
-sk: <secret-key>
+# 账户列表：每个账户一组密钥（AK/SK）和它下面的桶，写法和 delete_marker_list_tool 相同。
+# 处理一个桶时用它所属账户的密钥。启动时检查：至少一项，每项的 ak、sk、buckets 都填了；
+# 同一个桶名只能出现一次；桶名不能是 . 或 ..，也不能含 / 或 \（桶名会被当作结果目录名）。
+# 最外层的 ak、sk 已经去掉。
+accounts:
+  - ak: <access-key>
+    sk: <secret-key>
+    buckets: [bucket1, bucket2]
 
 # 列举并发度
 list_concurrency: 8
