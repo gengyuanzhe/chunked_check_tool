@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -30,6 +31,10 @@ const prefixName = "prefix.txt"
 
 // runLogName is the log of a run, in the run's directory.
 const runLogName = "run.log"
+
+// ownerIDsName is the file in the directory of a scan run that lists the
+// owners of the run, one owner ID per line (see writeOwnerIDs).
+const ownerIDsName = "ownerIds.txt"
 
 // The names of the files of a bucket's directory that the code of a run
 // reads or removes. output.go opens the files under the same names.
@@ -101,13 +106,16 @@ func (r bucketResult) notOK() bool {
 //
 // The run's own log is <dir>/run.log: the accounts, each bucket's lines
 // as it ends, and a summary grouped by account. Each bucket also keeps its
-// own run.log in its directory, as a scan of one bucket always did.
+// own run.log in its directory, as a scan of one bucket always did. Once
+// every bucket is done, and before the summary, the run writes
+// <dir>/ownerIds.txt, the list of its owners (see writeOwnerIDs).
 //
 // The returned error is nil when every bucket is ok or was skipped. A
 // bucket the storage refused, or one with failures left, makes the run
 // end with an error that says how to finish the buckets. An error that
-// stops the run before it gets to the end (the storage gives no answer,
-// the results cannot be written) is returned as it is.
+// stops the run before it gets to the end (the storage gives no answer, a
+// result file cannot be written, the owner list cannot be read or
+// written) is returned as it is, and the run has no summary.
 func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, stdout, stderr io.Writer) error {
 	buckets, err := cfg.buckets(onlyBucket)
 	if err != nil {
@@ -131,7 +139,7 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 	// of the run's own files could not have a directory there, so it is
 	// refused before anything is written, with the reason.
 	for _, bkt := range buckets {
-		if bkt == runLogName || bkt == prefixName {
+		if bkt == runLogName || bkt == prefixName || bkt == ownerIDsName {
 			return fmt.Errorf("bucket %q cannot be scanned in a scan run: %s in %s is the run's own file, and the bucket's results would need a directory of that name", bkt, bkt, dir)
 		}
 	}
@@ -183,6 +191,15 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 		}
 		results = append(results, res)
 	}
+
+	// The owners are read from the directories once every bucket is done:
+	// by then every owner directory of the run is there.
+	n, err := writeOwnerIDs(dir, buckets)
+	if err != nil {
+		logBatchf(blog, "ownerIds.txt: not written err=%s", errorOnOneLine(err))
+		return fmt.Errorf("ownerIds.txt: %w", err)
+	}
+	logBatchf(blog, "ownerIds.txt: %d owners", n)
 
 	logBatchf(blog, "=== batch summary ===")
 	// The summary is grouped by account: a line for the account, then each
@@ -667,6 +684,43 @@ func readScanPrefix(dir string) (string, error) {
 		return "", fmt.Errorf("%s holds %q, which is not a prefix in the escaped form the tool writes: %w", path, data, err)
 	}
 	return prefix, nil
+}
+
+// writeOwnerIDs writes the list of the run's owners to <dir>/ownerIds.txt:
+// the name of every directory under the directory of each of the buckets,
+// whether or not the directory holds result files. _unknown, where the
+// objects without an owner are, is one of them. Each name is on a line of
+// its own and comes once, in sorted order. The file replaces the one an
+// execution before wrote; a run without an owner directory gets an empty
+// file. It returns how many owners were written.
+func writeOwnerIDs(dir string, buckets []string) (int, error) {
+	var owners []string
+	seen := make(map[string]bool)
+	for _, bkt := range buckets {
+		bucketDir := filepath.Join(dir, bkt)
+		entries, err := os.ReadDir(bucketDir)
+		if err != nil {
+			return 0, fmt.Errorf("the owners under %s cannot be read: %w", bucketDir, err)
+		}
+		for _, e := range entries {
+			if !e.IsDir() || seen[e.Name()] {
+				continue
+			}
+			seen[e.Name()] = true
+			owners = append(owners, e.Name())
+		}
+	}
+	sort.Strings(owners)
+	var list strings.Builder
+	for _, owner := range owners {
+		list.WriteString(owner)
+		list.WriteByte('\n')
+	}
+	path := filepath.Join(dir, ownerIDsName)
+	if err := os.WriteFile(path, []byte(list.String()), 0644); err != nil {
+		return 0, fmt.Errorf("%s cannot be written: %w", path, err)
+	}
+	return len(owners), nil
 }
 
 // accountLine is the log's description of one account: its number, its

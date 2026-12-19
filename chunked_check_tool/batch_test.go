@@ -263,6 +263,10 @@ func TestScanBatchReportsABucketWithFailures(t *testing.T) {
 		}
 	}
 	after(t, log, "bucket=cd start", "bucket=ef start")
+	// The owner list is written all the same: the run went to its end.
+	if got, want := readFile(t, filepath.Join(dir, "ownerIds.txt")), "_unknown\n"; got != want {
+		t.Errorf("ownerIds.txt = %q, want %q although a bucket is not ok", got, want)
+	}
 }
 
 // TestScanBatchGoesOnPastABucketTheStorageRefuses — when the storage
@@ -307,6 +311,10 @@ func TestScanBatchStopsWhenTheStorageDoesNotAnswer(t *testing.T) {
 	log := readFile(t, filepath.Join(cfg.OutputDir, "run.log"))
 	if !strings.Contains(log, "bucket=ab start") || strings.Contains(log, "bucket=cd start") || strings.Contains(log, "=== batch summary ===") {
 		t.Errorf("the run did not stop at the first bucket:\n%s", log)
+	}
+	// The run stopped before its end: no owner list is written.
+	if _, statErr := os.Stat(filepath.Join(cfg.OutputDir, "ownerIds.txt")); statErr == nil {
+		t.Error("ownerIds.txt was written although the run stopped before its end")
 	}
 }
 
@@ -1010,12 +1018,12 @@ func TestScanBatchSaysWhetherItIsANewRunOrAResume(t *testing.T) {
 
 // TestScanBatchRefusesABucketNamedLikeTheRunsOwnFiles — a bucket's results
 // go into a directory named after the bucket, under the run's directory.
-// A bucket named run.log or prefix.txt would need a directory where the
-// run keeps one of its own files. Such a bucket is refused before any
-// bucket is scanned, with a reason; it can still be processed one bucket
-// at a time with the flags that take -bkt.
+// A bucket named run.log, prefix.txt or ownerIds.txt would need a directory
+// where the run keeps one of its own files. Such a bucket is refused before
+// any bucket is scanned, with a reason; it can still be processed one
+// bucket at a time with the flags that take -bkt.
 func TestScanBatchRefusesABucketNamedLikeTheRunsOwnFiles(t *testing.T) {
-	for _, name := range []string{"run.log", "prefix.txt"} {
+	for _, name := range []string{"run.log", "prefix.txt", "ownerIds.txt"} {
 		f := newBatchS3(t, map[string]map[string]string{name: {"k1": "one"}})
 		dir := t.TempDir()
 		cfg := batchConfig(f, dir)
@@ -1077,5 +1085,174 @@ func TestScanBatchWritesThePrefixBeforeTheRunIsKnown(t *testing.T) {
 	}
 	if isScanRunDir(dir) {
 		t.Error("a directory with the prefix but without the run's log counts as the directory of a scan run")
+	}
+}
+
+// TestScanBatchListsTheOwnersOfItsBuckets — a scan run ends by writing the
+// owners under its buckets' directories into ownerIds.txt in the run's
+// directory, and its log says how many there are.
+func TestScanBatchListsTheOwnersOfItsBuckets(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	runBatch(t, batchConfig(f, dir), "", "", "")
+	// The fake's listing names no owner, so every object is under _unknown.
+	if got, want := readFile(t, filepath.Join(dir, "ownerIds.txt")), "_unknown\n"; got != want {
+		t.Errorf("ownerIds.txt = %q, want %q", got, want)
+	}
+	after(t, readFile(t, filepath.Join(dir, "run.log")), " ownerIds.txt: 1 owners\n", "=== batch summary ===")
+}
+
+// TestScanBatchOwnerIDsListOnlyTheBucketsOfTheExecution — the list holds
+// the owner directories of the buckets the execution processed. With -bkt
+// that is the one bucket named; directories under the other buckets' are
+// not read.
+func TestScanBatchOwnerIDsListOnlyTheBucketsOfTheExecution(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	put(t, filepath.Join(dir, "ab", "alice", "ok_objects.txt"), "a row")
+	put(t, filepath.Join(dir, "ef", "bob", "ok_objects.txt"), "a row")
+	runBatch(t, batchConfig(f, dir), "ef", "", "")
+	if got, want := readFile(t, filepath.Join(dir, "ownerIds.txt")), "_unknown\nbob\n"; got != want {
+		t.Errorf("ownerIds.txt = %q, want %q: the directories under ef only", got, want)
+	}
+}
+
+// TestResumeOwnerIDsIncludeTheDirectoriesOfEarlierExecutions — the list of
+// a run that is finished is read from the directories on disk, so it also
+// holds the owner directories the executions before left, for buckets this
+// execution skipped.
+func TestResumeOwnerIDsIncludeTheDirectoriesOfEarlierExecutions(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	cfg := batchConfig(f, dir)
+	runBatch(t, cfg, "", "", "")
+	// Left by an execution of the run before this one, under the last
+	// bucket of the config.
+	put(t, filepath.Join(dir, "ef", "alice", "corrupted_objects.txt"), "a row")
+	if err := resumeBatch(t, cfg, dir); err != nil {
+		t.Fatalf("resumeBatch: %v", err)
+	}
+	if got, want := readFile(t, filepath.Join(dir, "ownerIds.txt")), "_unknown\nalice\n"; got != want {
+		t.Errorf("ownerIds.txt = %q, want %q", got, want)
+	}
+}
+
+// TestScanBatchStopsWhenTheOwnerListCannotBeWritten — a run whose owner
+// list cannot be written ends with an error that names the list. Its log
+// says why after the lines of the buckets, and it has no summary.
+func TestScanBatchStopsWhenTheOwnerListCannotBeWritten(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	// A directory stands where the list is written.
+	put(t, filepath.Join(dir, "ownerIds.txt", "in-the-way"), "")
+	err := runScanBatch(batchConfig(f, dir), "", "", "", "", io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "ownerIds.txt") {
+		t.Fatalf("runScanBatch error = %v, want one that names ownerIds.txt", err)
+	}
+	log := readFile(t, filepath.Join(dir, "run.log"))
+	if !strings.Contains(log, " bucket=ef scan ok ") {
+		t.Errorf("the buckets were not all scanned before the run stopped:\n%s", log)
+	}
+	after(t, log, "bucket=ef scan ok", "ownerIds.txt: not written err=")
+	if strings.Contains(log, "=== batch summary ===") {
+		t.Errorf("the run wrote a summary although it stopped at the owner list:\n%s", log)
+	}
+}
+
+// TestWriteOwnerIDsListsEveryDirectoryOnce — the owner list of a scan run
+// holds the name of every directory under the directory of each bucket the
+// execution processed, whether or not the directory holds result files.
+// _unknown is one of them. A name that is under several buckets is written
+// once, and files under a bucket's directory are not owners.
+func TestWriteOwnerIDsListsEveryDirectoryOnce(t *testing.T) {
+	dir := t.TempDir()
+	// ab has a file next to its owner directories. cd comes second and
+	// has the owner that sorts first (alice), one that ab has too (carol),
+	// and one without a file in it (dave). ef has no owner directory.
+	put(t, filepath.Join(dir, "ab", "list_checkpoint.txt"), "")
+	put(t, filepath.Join(dir, "ab", "carol", "mp.txt"), "a row")
+	put(t, filepath.Join(dir, "ab", "_unknown", "ok_objects.txt"), "a row")
+	put(t, filepath.Join(dir, "cd", "run.log"), "")
+	put(t, filepath.Join(dir, "cd", "alice", "ok_objects.txt"), "a row")
+	put(t, filepath.Join(dir, "cd", "carol", "ok_objects.txt"), "a row")
+	put(t, filepath.Join(dir, "ef", "list_checkpoint.txt"), "")
+	if err := os.MkdirAll(filepath.Join(dir, "cd", "dave"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := writeOwnerIDs(dir, []string{"ab", "cd", "ef"})
+	if err != nil {
+		t.Fatalf("writeOwnerIDs: %v", err)
+	}
+	if n != 4 {
+		t.Errorf("writeOwnerIDs returned %d owners, want 4", n)
+	}
+	if got, want := readFile(t, filepath.Join(dir, "ownerIds.txt")), "_unknown\nalice\ncarol\ndave\n"; got != want {
+		t.Errorf("ownerIds.txt = %q, want %q", got, want)
+	}
+}
+
+// TestWriteOwnerIDsWritesAnEmptyFileWithoutDirectories — a run whose
+// buckets have no owner directory gets an empty owner list, and the file
+// exists all the same.
+func TestWriteOwnerIDsWritesAnEmptyFileWithoutDirectories(t *testing.T) {
+	dir := t.TempDir()
+	put(t, filepath.Join(dir, "ab", "list_checkpoint.txt"), "")
+
+	n, err := writeOwnerIDs(dir, []string{"ab"})
+	if err != nil {
+		t.Fatalf("writeOwnerIDs: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("writeOwnerIDs returned %d owners, want 0", n)
+	}
+	if got := readFile(t, filepath.Join(dir, "ownerIds.txt")); got != "" {
+		t.Errorf("ownerIds.txt = %q, want an empty file", got)
+	}
+}
+
+// TestWriteOwnerIDsReplacesTheFileOfTheExecutionBefore — each execution
+// writes the list anew, so an owner of the execution before that has no
+// directory now is not left in the file.
+func TestWriteOwnerIDsReplacesTheFileOfTheExecutionBefore(t *testing.T) {
+	dir := t.TempDir()
+	put(t, filepath.Join(dir, "ownerIds.txt"), "gone\n")
+	put(t, filepath.Join(dir, "ab", "alice", "ok_objects.txt"), "a row")
+
+	n, err := writeOwnerIDs(dir, []string{"ab"})
+	if err != nil {
+		t.Fatalf("writeOwnerIDs: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("writeOwnerIDs returned %d owners, want 1", n)
+	}
+	if got, want := readFile(t, filepath.Join(dir, "ownerIds.txt")), "alice\n"; got != want {
+		t.Errorf("ownerIds.txt = %q, want %q: the list of the execution before is replaced", got, want)
+	}
+}
+
+// TestWriteOwnerIDsFailsWhenABucketDirectoryCannotBeRead — the owners are
+// read from the directories on disk. A bucket's directory that cannot be
+// read is an error, not an empty list.
+func TestWriteOwnerIDsFailsWhenABucketDirectoryCannotBeRead(t *testing.T) {
+	dir := t.TempDir()
+	put(t, filepath.Join(dir, "ab", "alice", "ok_objects.txt"), "a row")
+	// cd has no directory.
+
+	if _, err := writeOwnerIDs(dir, []string{"ab", "cd"}); err == nil {
+		t.Fatal("writeOwnerIDs returned no error although the directory of cd cannot be read")
+	}
+}
+
+// TestWriteOwnerIDsFailsWhenTheFileCannotBeWritten — when the list cannot
+// be written, the error reaches the caller.
+func TestWriteOwnerIDsFailsWhenTheFileCannotBeWritten(t *testing.T) {
+	dir := t.TempDir()
+	put(t, filepath.Join(dir, "ab", "alice", "ok_objects.txt"), "a row")
+	// A directory stands where the list is written.
+	put(t, filepath.Join(dir, "ownerIds.txt", "in-the-way"), "")
+
+	if _, err := writeOwnerIDs(dir, []string{"ab"}); err == nil {
+		t.Fatal("writeOwnerIDs returned no error although the list cannot be written")
 	}
 }
