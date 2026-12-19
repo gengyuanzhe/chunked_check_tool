@@ -105,7 +105,9 @@ func TestCheckFileRunSurvivesKillAndResumesToEnd(t *testing.T) {
 			t.Errorf("ok_objects.txt has no line for row %d, which the checkpoint says is over", n)
 		}
 	}
-	if !fileHasLine(t, filepath.Join(outDir, "check_failed.txt"), row(backupKillMissingRow)) {
+	// The failure row is the input row and the owner the input row named:
+	// none here.
+	if !fileHasLine(t, filepath.Join(outDir, "check_failed.txt"), row(backupKillMissingRow)+"\x1f_unknown") {
 		t.Errorf("check_failed.txt has no line for row %d, which the checkpoint says is over", backupKillMissingRow)
 	}
 

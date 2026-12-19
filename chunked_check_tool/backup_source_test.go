@@ -100,8 +100,22 @@ func TestParseBackupFileLine(t *testing.T) {
 		},
 		{
 			name:    "multipart row whose etag has no part count",
-			line:    "mybucket\x1fk\x1f" + md5 + "\x1f0",
-			wantErr: "not a multipart ETag",
+			line:    "mybucket\x1fk\x1f" + md5 + "\x1f0\x1f5242880",
+			wantErr: "a regular object's row",
+		},
+		{
+			name:     "regular row with an owner",
+			line:     "mybucket\x1fk1\x1f" + md5 + "\x1falice",
+			wantKey:  "k1",
+			wantETag: md5,
+		},
+		{
+			name:     "multipart row with an owner",
+			line:     "mybucket\x1fk1\x1f" + md5 + "-2\x1falice\x1f0\x1f5242880",
+			wantKey:  "k1",
+			wantETag: md5 + "-2",
+			wantMP:   true,
+			wantOffs: []int64{0, 5242880},
 		},
 		// The multipart rules are parseMultipartLine's — spot-check the
 		// main ones to lock the delegation in place.

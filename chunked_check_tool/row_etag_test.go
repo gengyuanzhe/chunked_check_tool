@@ -238,6 +238,37 @@ func TestCheckerCheckFileRewrittenRegularIsChecked(t *testing.T) {
 	}
 }
 
+// TestCheckerCheckFileRowNamesTheOwner — the result of a row goes under the
+// owner the row names, under _unknown when it names none.
+func TestCheckerCheckFileRowNamesTheOwner(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{OutputDir: dir, IsCheck: true}
+	out, err := NewOutput(cfg, "bkt", FileInputCheckFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("a clean object")
+	worker := &FakeS3{Heads: map[string]HeadInfo{"k": {ETag: md5Hex(body), Size: int64(len(body))}}, Body: body}
+	stats := NewStats()
+	for _, owner := range []string{"alice", ""} {
+		line := "bkt\x1fk\x1f" + md5Hex(body)
+		if owner != "" {
+			line += "\x1f" + owner
+		}
+		task, err := parseCheckFileLine(line, "bkt", 1)
+		if err != nil {
+			t.Fatalf("parseCheckFileLine(%q): %v", line, err)
+		}
+		NewChecker(worker, out, stats, cfg).Handle(task)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := "bkt\x1fk\x1f" + md5Hex(body) + "\n"
+	assertFileContent(t, dir, filepath.Join("alice", "ok_objects.txt"), want)
+	assertFileContent(t, dir, filepath.Join("_unknown", "ok_objects.txt"), want)
+}
+
 // TestBackupCheckerUnchangedObjectIsRelayed — the HEAD gives the ETag the
 // row carries: the object is the one the check judged corrupt, and it is
 // relayed.

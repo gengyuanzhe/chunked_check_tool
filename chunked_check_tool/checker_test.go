@@ -190,14 +190,15 @@ func TestCheckerHandleCheckFailedLogsStructured(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	// check_failed.txt carries the key and the ETag, nothing else — the .log
-	// next to it carries the structured error info.
+	// check_failed.txt carries the key, the ETag and the owner (_unknown: the
+	// object was not given one) — the .log next to it carries the structured
+	// error info.
 	cfBytes, err := os.ReadFile(filepath.Join(dir, "check_failed.txt"))
 	if err != nil {
 		t.Fatalf("read check_failed.txt: %v", err)
 	}
-	if line := strings.TrimSpace(string(cfBytes)); line != "test-bkt\x1fpath/obj\x1f0123456789abcdef0123456789abcdef" {
-		t.Errorf("check_failed.txt = %q, want %q", line, "test-bkt\x1fpath/obj\x1f0123456789abcdef0123456789abcdef")
+	if line := strings.TrimSpace(string(cfBytes)); line != "test-bkt\x1fpath/obj\x1f0123456789abcdef0123456789abcdef\x1f_unknown" {
+		t.Errorf("check_failed.txt = %q, want %q", line, "test-bkt\x1fpath/obj\x1f0123456789abcdef0123456789abcdef\x1f_unknown")
 	}
 
 	// check_failed.log is slog text-handler output. req_id must appear
@@ -378,8 +379,8 @@ func TestCheckerOffsetModeRangeErrorRoutesToMpCheckFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read mp_check_failed: %v", err)
 	}
-	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1f0\x1f5242880" {
-		t.Errorf("mp_check_failed.txt = %q, want %q", line, "test-bkt\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1f0\x1f5242880")
+	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1fowner-A\x1f0\x1f5242880" {
+		t.Errorf("mp_check_failed.txt = %q, want %q", line, "test-bkt\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1fowner-A\x1f0\x1f5242880")
 	}
 }
 
@@ -1315,10 +1316,10 @@ func TestCheckerHeadFirstHeadFailureRoutesToMpCheckFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read mp_check_failed.txt: %v", err)
 	}
-	// Line shape = bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1foff1, feedable back
+	// Line shape = bkt\x1fkey\x1f<md5>-<partcnt>\x1f<owner>\x1foff0\x1foff1, feedable back
 	// into -check-file. The ETag is the input row's: the HEAD that would give
-	// the object's current one is what failed.
-	wantLine := "mybucket\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1f0\x1f5242880"
+	// the object's current one is what failed. The row named no owner.
+	wantLine := "mybucket\x1fk\x1f0123456789abcdef0123456789abcdef-2\x1f_unknown\x1f0\x1f5242880"
 	if !strings.Contains(string(data), wantLine) {
 		t.Errorf("mp_check_failed.txt = %q, want substring %q", string(data), wantLine)
 	}
@@ -1342,7 +1343,7 @@ func TestCheckerHeadFirstHeadFailureRegularRoutesToCheckFailed(t *testing.T) {
 
 	worker := &FakeS3{HeadErr: fakeS3Err(404, "NoSuchKey", "", "")}
 	c := NewChecker(worker, out, s, cfg)
-	c.Handle(VerifyTask{Key: "k", LineETag: "0123456789abcdef0123456789abcdef", HeadFirst: true})
+	c.Handle(VerifyTask{Key: "k", OwnerID: "alice", LineETag: "0123456789abcdef0123456789abcdef", HeadFirst: true})
 
 	if got := s.Snapshot().CheckFailed; got != 1 {
 		t.Errorf("CheckFailed=%d want 1", got)
@@ -1354,9 +1355,10 @@ func TestCheckerHeadFirstHeadFailureRegularRoutesToCheckFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read check_failed.txt: %v", err)
 	}
-	// The row carries the ETag of the input row (the HEAD failed), so it
-	// stays in the shape -check-file reads.
-	if got, want := string(data), "mybucket\x1fk\x1f0123456789abcdef0123456789abcdef\n"; got != want {
+	// The row carries the ETag of the input row (the HEAD failed) and the
+	// owner the input row named, so it stays in the shape -check-file reads
+	// and the next recheck knows the owner as this one did.
+	if got, want := string(data), "mybucket\x1fk\x1f0123456789abcdef0123456789abcdef\x1falice\n"; got != want {
 		t.Errorf("check_failed.txt = %q, want %q", got, want)
 	}
 }

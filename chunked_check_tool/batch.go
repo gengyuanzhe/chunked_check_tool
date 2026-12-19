@@ -536,7 +536,7 @@ func recheckWithBucketLog(bcfg *Config, bucket, bucketDir, cfgPath string, stdou
 	log.SetOutput(io.MultiWriter(stderr, runLog))
 	defer log.SetOutput(os.Stderr)
 	printConfig(bucketOut, cfgPath, bcfg, bucket, "", "", "", "", "", bucketDir, "", runLogPath)
-	return checkFileBucket(bcfg, bucket, "", bucketDir, bucketOut)
+	return checkFileBucket(bcfg, bucket, "", bucketDir, FileInputRecheck, bucketOut)
 }
 
 // scanBucketDone reports whether the bucket in bucketDir is finished:

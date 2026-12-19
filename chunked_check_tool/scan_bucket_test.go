@@ -75,7 +75,7 @@ func TestCheckFileBucketReturnsItsSummaryNumbers(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	snap, err := checkFileBucket(cfg, "srcbucket", checkPath, "", &buf)
+	snap, err := checkFileBucket(cfg, "srcbucket", checkPath, "", FileInputCheckFile, &buf)
 	if err != nil {
 		t.Fatalf("checkFileBucket: %v", err)
 	}

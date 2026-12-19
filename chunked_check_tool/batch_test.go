@@ -27,6 +27,9 @@ type batchS3 struct {
 	missing map[string]bool // "<bucket>/<key>"
 	aks     map[string][]string
 	lists   []string // "<bucket> prefix=<prefix>", in the order asked
+	// owners names the owner of a bucket's objects: a bucket in it is
+	// listed with an Owner of that ID.
+	owners map[string]string
 	// failList makes the LIST of "<bucket>/<prefix>" answer 507; failHEAD
 	// makes the HEAD of a bucket answer 500.
 	failList map[string]bool
@@ -76,7 +79,11 @@ func newBatchS3(t *testing.T, buckets map[string]map[string]string) *batchS3 {
 					continue
 				}
 				body := f.buckets[bucket][k]
-				fmt.Fprintf(&b, `<Contents><Key>%s</Key><ETag>&#34;%s&#34;</ETag><Size>%d</Size></Contents>`, k, md5Hex([]byte(body)), len(body))
+				owner := ""
+				if o := f.owners[bucket]; o != "" {
+					owner = "<Owner><ID>" + o + "</ID></Owner>"
+				}
+				fmt.Fprintf(&b, `<Contents><Key>%s</Key><ETag>&#34;%s&#34;</ETag><Size>%d</Size>%s</Contents>`, k, md5Hex([]byte(body)), len(body), owner)
 			}
 			b.WriteString(`</ListBucketResult>`)
 			w.Header().Set("Content-Type", "application/xml")
@@ -402,6 +409,11 @@ func TestScanBatchClearsTheOldResultsOfABucket(t *testing.T) {
 	}
 }
 
+// failedRow is the check_failed.txt row of an object without an owner.
+func failedRow(bucket, key, body string) string {
+	return strings.TrimSuffix(row(bucket, key, body), "\n") + "\x1f_unknown\n"
+}
+
 // startRun makes dir the directory of a scan run: its run.log holds the
 // account list, and prefix.txt the given prefix.
 func startRun(t *testing.T, dir, prefix string) {
@@ -566,7 +578,7 @@ func TestResumeChecksTheFailedObjectsOnceAndLeavesNewFailures(t *testing.T) {
 	}
 	// k1 failed while listing; it is still in check_failed.txt: this
 	// execution does not check it again.
-	if got := readFile(t, filepath.Join(ab, checkFailedName)); got != row("ab", "a/k1", "one") {
+	if got := readFile(t, filepath.Join(ab, checkFailedName)); got != failedRow("ab", "a/k1", "one") {
 		t.Errorf("check_failed.txt = %q, want only the row of the object that failed in this execution", got)
 	}
 	if line := logLine(t, dir, "bucket=ab recheck failed"); !strings.Contains(line, " read=1 ") {
@@ -597,6 +609,8 @@ func TestResumeFinishesAnInterruptedRecheckAndStartsNoOther(t *testing.T) {
 	if strings.Contains(logLine(t, dir, " bucket=ab "), "bucket=ab scan") {
 		t.Errorf("the listing is done; this execution must not list again:\n%s", logLine(t, dir, " bucket=ab "))
 	}
+	// The row is the one that was there before this execution: the object
+	// is not checked again here, so the row is not written again.
 	if got := readFile(t, filepath.Join(ab, checkFailedName)); got != row("ab", "k3", "three") {
 		t.Errorf("check_failed.txt = %q, want the row that failed before the kill, left for the next execution", got)
 	}
@@ -628,7 +642,7 @@ func TestResumeChecksTheFailedObjectsAgainOnTheNextExecution(t *testing.T) {
 	if err := resumeBatch(t, cfg, dir); err == nil {
 		t.Fatal("first execution: no error although k2 is still failed")
 	}
-	if got := readFile(t, filepath.Join(ab, checkFailedName)); got != row("ab", "k2", "two") {
+	if got := readFile(t, filepath.Join(ab, checkFailedName)); got != failedRow("ab", "k2", "two") {
 		t.Fatalf("after the first execution check_failed.txt = %q, want only k2", got)
 	}
 	// Second execution: k2 is back; it is checked again, from row 1.
@@ -973,6 +987,87 @@ func TestStartRecheckRoundTakesTheRowsOfBothFailuresFiles(t *testing.T) {
 	}
 }
 
+// TestResumeRecheckWritesUnderTheObjectsOwner — the recheck of a resume
+// writes the result of an object under the owner its failure row named,
+// next to the results of the scan, not under _unknown.
+func TestResumeRecheckWritesUnderTheObjectsOwner(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{"ab": {"k1": "one", "k2": "two"}, "cd": {}, "ef": {}})
+	f.owners = map[string]string{"ab": "alice"}
+	f.missing["ab/k1"] = true
+	dir := t.TempDir()
+	cfg := batchConfig(f, dir)
+	if err := runScanBatch(cfg, "", "", "", "", io.Discard, io.Discard); err == nil {
+		t.Fatal("the first execution returned no error although a check failed")
+	}
+	// The row of the failed check names the owner of the object.
+	if got, want := readFile(t, filepath.Join(dir, "ab", checkFailedName)), "ab\x1fk1\x1f"+md5Hex([]byte("one"))+"\x1falice\n"; got != want {
+		t.Fatalf("check_failed.txt = %q, want %q", got, want)
+	}
+
+	// The object can be read again: the recheck of the next execution passes.
+	f.missing["ab/k1"] = false
+	if err := resumeBatch(t, cfg, dir); err != nil {
+		t.Fatalf("resumeBatch: %v", err)
+	}
+	if got, want := readFile(t, filepath.Join(dir, "ab", "alice", "ok_objects.txt")), row("ab", "k2", "two")+row("ab", "k1", "one"); got != want {
+		t.Errorf("alice/ok_objects.txt = %q, want %q: the object of the recheck next to the one of the scan", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ab", "_unknown")); !os.IsNotExist(err) {
+		t.Errorf("the bucket has an _unknown directory (err=%v): a result went to an owner the listing did not name", err)
+	}
+	if got, want := readFile(t, filepath.Join(dir, "ownerIds.txt")), "alice\n"; got != want {
+		t.Errorf("ownerIds.txt = %q, want %q", got, want)
+	}
+}
+
+// TestResumeRecheckThatFailsAgainKeepsTheOwnerInTheRow — a row that fails
+// its recheck is written back with the owner its row named.
+func TestResumeRecheckThatFailsAgainKeepsTheOwnerInTheRow(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{"ab": {"k1": "one", "k2": "two"}, "cd": {}, "ef": {}})
+	f.owners = map[string]string{"ab": "alice"}
+	f.missing["ab/k1"] = true
+	dir := t.TempDir()
+	cfg := batchConfig(f, dir)
+	if err := runScanBatch(cfg, "", "", "", "", io.Discard, io.Discard); err == nil {
+		t.Fatal("the first execution returned no error although a check failed")
+	}
+	// The object is still missing: the recheck fails again.
+	if err := resumeBatch(t, cfg, dir); err == nil {
+		t.Fatal("the resume returned no error although the object is still missing")
+	}
+	if got, want := readFile(t, filepath.Join(dir, "ab", checkFailedName)), "ab\x1fk1\x1f"+md5Hex([]byte("one"))+"\x1falice\n"; got != want {
+		t.Errorf("check_failed.txt = %q, want %q: the row of the failed recheck names the owner", got, want)
+	}
+}
+
+// TestResumeRecheckFollowsTheSuccessLogSwitches — the recheck of a scan run
+// writes ok rows only when the scan does: is_success_log and
+// is_multipart_success_log apply to it as they do to the scan.
+func TestResumeRecheckFollowsTheSuccessLogSwitches(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{"ab": {"k1": "one", "k2": "two"}, "cd": {}, "ef": {}})
+	f.owners = map[string]string{"ab": "alice"}
+	f.missing["ab/k1"] = true
+	dir := t.TempDir()
+	cfg := batchConfig(f, dir)
+	cfg.IsSuccessLog = false
+	if err := runScanBatch(cfg, "", "", "", "", io.Discard, io.Discard); err == nil {
+		t.Fatal("the first execution returned no error although a check failed")
+	}
+	f.missing["ab/k1"] = false
+	if err := resumeBatch(t, cfg, dir); err != nil {
+		t.Fatalf("resumeBatch: %v", err)
+	}
+	if line := logLine(t, dir, "bucket=ab recheck ok"); !strings.Contains(line, " ok_obj=1 ") {
+		t.Errorf("the recheck line does not count the object it checked:\n%s", line)
+	}
+	// The scan wrote no ok row, so the recheck writes none either.
+	for _, name := range []string{"alice", "_unknown"} {
+		if _, err := os.Stat(filepath.Join(dir, "ab", name)); !os.IsNotExist(err) {
+			t.Errorf("ab/%s exists after the resume (err=%v), although is_success_log is false", name, err)
+		}
+	}
+}
+
 // TestResumeFinishesARecheckWhoseFailuresWereNotYetRemoved — killed right
 // after the recheck's list was written and before the failures files were
 // removed, the directory holds the same rows twice. The next execution
@@ -994,6 +1089,7 @@ func TestResumeFinishesARecheckWhoseFailuresWereNotYetRemoved(t *testing.T) {
 	if line := logLine(t, dir, "bucket=ab recheck"); !strings.Contains(line, " read=1 ") {
 		t.Errorf("the first execution should check the one row of the list:\n%s", line)
 	}
+	// The row is the one that was there before this execution.
 	if got := readFile(t, filepath.Join(ab, checkFailedName)); got != row("ab", "k1", "one") {
 		t.Errorf("check_failed.txt = %q, want the row the kill left behind", got)
 	}

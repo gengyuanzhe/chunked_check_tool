@@ -697,14 +697,15 @@ func objChCapacity(cfg *Config) int {
 // and returns only its error. The numbers of the recheck come from
 // checkFileBucket, which it calls.
 func runCheckFile(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.Writer) error {
-	_, err := checkFileBucket(cfg, bucket, checkFile, resumeCheck, stdout)
+	_, err := checkFileBucket(cfg, bucket, checkFile, resumeCheck, FileInputCheckFile, stdout)
 	return err
 }
 
 // checkFileBucket drives the -check-file and -resume-check modes and
 // returns the numbers of the recheck, the ones its summary prints. A
-// recheck that stops before it produces any returns none.
-func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.Writer) (StatsSnapshot, error) {
+// recheck that stops before it produces any returns none. fileInput is
+// FileInputCheckFile, or FileInputRecheck for the recheck of a scan run.
+func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, fileInput FileInputMode, stdout io.Writer) (StatsSnapshot, error) {
 	if err := preflightCheck(cfg, bucket); err != nil {
 		return StatsSnapshot{}, err
 	}
@@ -720,7 +721,7 @@ func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, stdout 
 	// and read by the progress line (nodes_ok=<not isolated>/<total>). Built
 	// from the same cfg.Endpoints the worker indexes are reduced against.
 	nodes := newNodeStatus(cfg.Endpoints)
-	out, err := NewOutput(cfg, bucket, FileInputCheckFile)
+	out, err := NewOutput(cfg, bucket, fileInput)
 	if err != nil {
 		return StatsSnapshot{}, fmt.Errorf("output: %w", err)
 	}

@@ -120,6 +120,10 @@ const (
 	// regular line whose HEAD reveals a multipart object (type drift) has no
 	// offsets and must land unverified in mp.txt.
 	FileInputCheckFile
+	// FileInputRecheck: the recheck of a scan run (-resume-dir). The files
+	// are routed as in FileInputCheckFile; the ok files follow the config's
+	// switches, as the scan's do.
+	FileInputRecheck
 )
 
 type Output struct {
@@ -191,7 +195,8 @@ type Output struct {
 // land in those files even when the mode is off. It also forces the success
 // logs (ok_objects/ok_mp) on regardless of is_success_log /
 // is_multipart_success_log: every line of a finite input list must leave a
-// result line, as in backup mode.
+// result line, as in backup mode. The recheck of a scan run
+// (FileInputRecheck) keeps following the switches, as the scan does.
 func NewOutput(cfg *Config, bucket string, fileInput FileInputMode) (*Output, error) {
 	if err := os.MkdirAll(cfg.OutputDir, 0755); err != nil {
 		return nil, fmt.Errorf("mkdir output: %w", err)
@@ -215,7 +220,7 @@ func NewOutput(cfg *Config, bucket string, fileInput FileInputMode) (*Output, er
 	var multipartAll bool
 	var listParseFailed bool
 	switch fileInput {
-	case FileInputCheckFile:
+	case FileInputCheckFile, FileInputRecheck:
 		multipartAll = isCheck
 	default:
 		multipartAll = isCheck && cfg.MultipartCheckMode == MultipartCheckModeOff
@@ -895,12 +900,12 @@ func (o *Output) WriteListParseFailed(key, etag string) {
 }
 
 // WriteCheckFailed records a failed RangeGet on a regular object. Line
-// format `bkt\x1fkey\x1f<etag>` — the shape of every regular-object row, so
-// the file can be fed straight back to -check-file or -backup-file. Size is
-// not on the row: the retry HEADs the object for it.
-func (o *Output) WriteCheckFailed(key, etag string) {
+// format `bkt\x1fkey\x1f<etag>\x1f<owner>`, so the file can be fed straight
+// back to -check-file or -backup-file and the recheck writes its result
+// under the owner. Size is not on the row: the retry HEADs the object for it.
+func (o *Output) WriteCheckFailed(ownerID, key, etag string) {
 	if o.checkEnabled {
-		o.checkFailedCh <- o.bucket + rowSep + escapeServerField(key) + rowSep + escapeServerField(etag)
+		o.checkFailedCh <- o.bucket + rowSep + escapeServerField(key) + rowSep + escapeServerField(etag) + rowSep + ownerDirName(ownerID)
 	}
 }
 func (o *Output) WriteCheckFailedLog(key string, statusCode int, s3Code, reqID string, err error) {
@@ -922,11 +927,10 @@ func (o *Output) WriteCheckFailedLog(key string, statusCode int, s3Code, reqID s
 }
 
 // WriteMpCheckFailed records a failed RangeGet on a multipart object's probe.
-// Line format `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1foff1...` (key and
-// ETag escaped, offsets raw) — aligned with corrupted_mp.txt and
-// -backup-file multipart input, so the file can be fed straight back for
-// backup or re-check.
-func (o *Output) WriteMpCheckFailed(key, etag string, offsets []int64) {
+// Line format `bkt\x1fkey\x1f<md5>-<partcnt>\x1f<owner>\x1foff0\x1foff1...`: the
+// owner sits between the ETag and the offsets, so that the row of a
+// one-part object with an owner is not taken for a row without one.
+func (o *Output) WriteMpCheckFailed(ownerID, key, etag string, offsets []int64) {
 	if !o.mpCheckFailedEnabled {
 		return
 	}
@@ -936,6 +940,8 @@ func (o *Output) WriteMpCheckFailed(key, etag string, offsets []int64) {
 	b = append(b, escapeServerField(key)...)
 	b = append(b, rowSep...)
 	b = append(b, escapeServerField(etag)...)
+	b = append(b, rowSep...)
+	b = append(b, ownerDirName(ownerID)...)
 	for _, off := range offsets {
 		b = append(b, rowSep...)
 		b = strconv.AppendInt(b, off, 10)
