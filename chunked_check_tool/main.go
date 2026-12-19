@@ -44,6 +44,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
+	// The keys are those of the account the bucket is listed in.
+	cfg = cfg.forBucket(*bucket)
 
 	// The six file flags are mutually exclusive input sources. They are
 	// listed in the order the usage gives them, as are the checks below.

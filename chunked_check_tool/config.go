@@ -58,15 +58,25 @@ const defaultSlowModeIntervalSec = 60
 // config leaves it out.
 const defaultResponseHeaderTimeoutSec = 30
 
+// Account is one account: a pair of keys and the buckets under it.
+type Account struct {
+	AK      string   `yaml:"ak"`
+	SK      string   `yaml:"sk"`
+	Buckets []string `yaml:"buckets"`
+}
+
 type Config struct {
-	Endpoints          []string `yaml:"endpoints"`
-	Scheme             string   `yaml:"scheme"`
-	AK                 string   `yaml:"ak"`
-	SK                 string   `yaml:"sk"`
-	ListConcurrency    int      `yaml:"list_concurrency"`
-	CheckConcurrency   int      `yaml:"check_concurrency"`
-	OutputDir          string   `yaml:"output_dir"`
-	OutputDirTimestamp bool     `yaml:"output_dir_timestamp"`
+	Endpoints []string `yaml:"endpoints"`
+	Scheme    string   `yaml:"scheme"`
+	// AK and SK are not read from the file: forBucket fills them in with
+	// the keys of the account its bucket is listed in.
+	AK                 string    `yaml:"-"`
+	SK                 string    `yaml:"-"`
+	Accounts           []Account `yaml:"accounts"`
+	ListConcurrency    int       `yaml:"list_concurrency"`
+	CheckConcurrency   int       `yaml:"check_concurrency"`
+	OutputDir          string    `yaml:"output_dir"`
+	OutputDirTimestamp bool      `yaml:"output_dir_timestamp"`
 	// BackupOutputDir is the output directory for -backup-file mode. Kept
 	// separate from OutputDir so a single config can drive both list/check
 	// runs and backup runs without their result files mixing. Required when
@@ -202,6 +212,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if len(cfg.Endpoints) == 0 {
 		return nil, fmt.Errorf("endpoints must not be empty")
+	}
+	if err := validateAccounts(cfg.Accounts); err != nil {
+		return nil, err
 	}
 	if cfg.Scheme == "" {
 		cfg.Scheme = "http"
@@ -357,4 +370,64 @@ func secondsFromConfig(v, def float64) time.Duration {
 // built without LoadConfig leaves it zero and gets the default.
 func inflightThreshold(cfg *Config) time.Duration {
 	return secondsFromConfig(cfg.InflightThresholdSec, defaultInflightThresholdSec)
+}
+
+// validateAccounts checks the accounts list: at least one entry; each has
+// ak, sk and buckets; every bucket name can be a directory name, since
+// each bucket's results go into a directory named after it; and no bucket
+// is listed twice, since the results of two accounts would then be mixed
+// in one directory.
+func validateAccounts(accounts []Account) error {
+	if len(accounts) == 0 {
+		return fmt.Errorf("accounts must have at least one entry")
+	}
+	seen := make(map[string]bool)
+	for i, a := range accounts {
+		if a.AK == "" || a.SK == "" || len(a.Buckets) == 0 {
+			return fmt.Errorf("accounts[%d]: ak, sk and buckets are required", i)
+		}
+		for _, bkt := range a.Buckets {
+			if bkt == "" || bkt == "." || bkt == ".." || strings.ContainsAny(bkt, `/\`) {
+				return fmt.Errorf("accounts: bucket %q cannot be used as a directory name", bkt)
+			}
+			if seen[bkt] {
+				return fmt.Errorf("accounts: bucket %q is listed more than once", bkt)
+			}
+			seen[bkt] = true
+		}
+	}
+	return nil
+}
+
+// forBucket returns the Config to process bucket with: a copy whose AK and
+// SK are those of the account bucket is listed in. Everything else is as
+// in cfg.
+func (cfg *Config) forBucket(bucket string) *Config {
+	bcfg := *cfg
+	for _, a := range cfg.Accounts {
+		for _, b := range a.Buckets {
+			if b == bucket {
+				bcfg.AK, bcfg.SK = a.AK, a.SK
+			}
+		}
+	}
+	return &bcfg
+}
+
+// buckets lists the buckets to process, in the order of the config; a
+// non-empty only selects just that one, which has to be listed in the
+// config.
+func (cfg *Config) buckets(only string) ([]string, error) {
+	var out []string
+	for _, a := range cfg.Accounts {
+		for _, b := range a.Buckets {
+			if only == "" || b == only {
+				out = append(out, b)
+			}
+		}
+	}
+	if only != "" && len(out) == 0 {
+		return nil, fmt.Errorf("bucket %q is not listed in accounts", only)
+	}
+	return out, nil
 }

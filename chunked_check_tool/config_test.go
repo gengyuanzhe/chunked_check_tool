@@ -17,8 +17,10 @@ func TestLoadConfig_DefaultsAndParse(t *testing.T) {
 endpoints:
   - 10.0.0.1:9000
   - 10.0.0.2:9000
-ak: ACCESSKEY
-sk: SECRETKEY
+accounts:
+  - ak: ACCESSKEY
+    sk: SECRETKEY
+    buckets: [bkt]
 max_keys: 1000
 list_concurrency: 4
 check_concurrency: 8
@@ -62,8 +64,10 @@ func TestLoadConfig_ChannelCapacityDefaults(t *testing.T) {
 	content := []byte(`
 endpoints:
   - 10.0.0.1:9000
-ak: ak
-sk: sk
+accounts:
+  - ak: ak
+    sk: sk
+    buckets: [bkt]
 max_keys: 1000
 bucket: b
 `)
@@ -87,7 +91,7 @@ bucket: b
 func TestLoadConfig_MissingEndpoints(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	if err := os.WriteFile(path, []byte("ak: x\nsk: y\n"), 0644); err != nil {
+	if err := os.WriteFile(path, []byte("accounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	_, err := LoadConfig(path)
@@ -99,7 +103,7 @@ func TestLoadConfig_MissingEndpoints(t *testing.T) {
 func TestLoadConfig_SchemeHttps(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 1.2.3.4:9000\nscheme: https\nak: x\nsk: y\nmax_keys: 1000\n")
+	content := []byte("endpoints:\n  - 1.2.3.4:9000\nscheme: https\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 1000\n")
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +139,7 @@ func TestLoadConfig_SchemeRange(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cfg.yaml")
-			content := "endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n"
+			content := "endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 500\n"
 			if tc.value != "" {
 				content += "scheme: " + tc.value + "\n"
 			}
@@ -162,7 +166,7 @@ func TestLoadConfig_SchemeRange(t *testing.T) {
 func TestLoadConfig_MultipartCheckMode(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 1000\nmultipart_check_mode: 1\n")
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 1000\nmultipart_check_mode: 1\n")
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +185,7 @@ func TestLoadConfig_MultipartCheckMode(t *testing.T) {
 func TestLoadConfig_MultipartCheckModeDefault(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 1000\n")
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 1000\n")
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +206,7 @@ func TestLoadConfig_MultipartCheckModeInvalid(t *testing.T) {
 		t.Run("mode="+mode, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "cfg.yaml")
-			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 1000\nmultipart_check_mode: " + mode + "\n")
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 1000\nmultipart_check_mode: " + mode + "\n")
 			if err := os.WriteFile(path, content, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -220,8 +224,10 @@ func TestLoadConfig_BackupBucket(t *testing.T) {
 	content := []byte(`
 endpoints:
   - 10.0.0.1:9000
-ak: x
-sk: y
+accounts:
+  - ak: x
+    sk: y
+    buckets: [bkt]
 max_keys: 1000
 backup_bucket: backup-target
 `)
@@ -243,7 +249,7 @@ backup_bucket: backup-target
 func TestLoadConfig_BackupBucketDefaultEmpty(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 1000\n")
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 1000\n")
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +284,7 @@ func assertStampedOutputDir(t *testing.T, cfg *Config, base string) {
 func TestLoadConfig_OutputDirTimestampDefaultOn(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 1000\noutput_dir: ./out\n")
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 1000\noutput_dir: ./out\n")
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +304,7 @@ func TestLoadConfig_OutputDirTimestampDefaultOn(t *testing.T) {
 func TestLoadConfig_OutputDirTimestampExplicitFalse(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 1000\noutput_dir: ./out\noutput_dir_timestamp: false\n")
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 1000\noutput_dir: ./out\noutput_dir_timestamp: false\n")
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +326,7 @@ func TestLoadConfig_OutputDirTimestampExplicitFalse(t *testing.T) {
 func TestLoadConfig_OutputDirTimestampTrailingSlash(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 1000\noutput_dir: ./out/\n")
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 1000\noutput_dir: ./out/\n")
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +342,7 @@ func TestLoadConfig_OutputDirTimestampTrailingSlash(t *testing.T) {
 func TestLoadConfig_OutputDirTimestampEmptyDir(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 1000\n")
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 1000\n")
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +358,7 @@ func TestLoadConfig_OutputDirTimestampEmptyDir(t *testing.T) {
 func TestLoadConfig_OutputDirTimestampExplicitTrue(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 1000\noutput_dir: /tmp/e2e_out\noutput_dir_timestamp: true\n")
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 1000\noutput_dir: /tmp/e2e_out\noutput_dir_timestamp: true\n")
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -376,8 +382,10 @@ func TestLoadConfig_BackupOutputDir(t *testing.T) {
 	content := []byte(`
 endpoints:
   - 10.0.0.1:9000
-ak: x
-sk: y
+accounts:
+  - ak: x
+    sk: y
+    buckets: [bkt]
 max_keys: 1000
 output_dir: ./out
 backup_output_dir: ./backup_out
@@ -410,8 +418,10 @@ func TestLoadConfig_BackupOutputDirTimestampOff(t *testing.T) {
 	content := []byte(`
 endpoints:
   - 10.0.0.1:9000
-ak: x
-sk: y
+accounts:
+  - ak: x
+    sk: y
+    buckets: [bkt]
 max_keys: 1000
 output_dir: ./out
 backup_output_dir: ./backup_out
@@ -439,7 +449,7 @@ output_dir_timestamp: false
 func TestLoadConfig_BackupOutputDirDefaultEmpty(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 1000\n")
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 1000\n")
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -467,7 +477,7 @@ func TestLoadConfig_MaxKeysDefault(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "cfg.yaml")
-			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\n" + tc.yaml)
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\n" + tc.yaml)
 			if err := os.WriteFile(path, content, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -496,7 +506,7 @@ func TestLoadConfig_MaxKeysRange(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "cfg.yaml")
-			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: " + tc.v + "\n")
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: " + tc.v + "\n")
 			if err := os.WriteFile(path, content, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -535,7 +545,7 @@ func TestLoadConfig_LatencyWindowSec(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "cfg.yaml")
-			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 500\n" + tc.yaml)
 			if err := os.WriteFile(path, content, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -573,7 +583,7 @@ func TestLoadConfig_ListCheckpointIntervalSec(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "cfg.yaml")
-			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 500\n" + tc.yaml)
 			if err := os.WriteFile(path, content, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -627,7 +637,7 @@ func TestLoadConfig_ProgressIntervalSec(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "cfg.yaml")
-			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 500\n" + tc.yaml)
 			if err := os.WriteFile(path, content, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -670,7 +680,7 @@ func TestLoadConfig_InflightThresholdSec(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "cfg.yaml")
-			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 500\n" + tc.yaml)
 			if err := os.WriteFile(path, content, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -698,7 +708,7 @@ func TestLoadConfig_InflightThresholdSec(t *testing.T) {
 func TestLoadConfig_RetiredListTypeIsIgnored(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nlist_type: 1\n")
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nlist_type: 1\n")
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -724,7 +734,7 @@ func TestLoadConfig_IsCheckDefaultTrue(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cfg.yaml")
-			content := "endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml
+			content := "endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 500\n" + tc.yaml
 			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -747,8 +757,10 @@ func TestLoadConfig_EncodingTypeURLAndDebugLog(t *testing.T) {
 	content := []byte(`
 endpoints:
   - 10.0.0.1:9000
-ak: x
-sk: y
+accounts:
+  - ak: x
+    sk: y
+    buckets: [bkt]
 max_keys: 500
 encoding_type_url: true
 debug_log: true
@@ -765,7 +777,7 @@ debug_log: true
 	}
 
 	path2 := filepath.Join(dir, "cfg2.yaml")
-	content2 := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n")
+	content2 := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 500\n")
 	if err := os.WriteFile(path2, content2, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -833,7 +845,7 @@ func TestLoadConfig_ResponseHeaderTimeout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "cfg.yaml")
-			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 500\n" + tc.yaml)
 			if err := os.WriteFile(path, content, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -904,7 +916,7 @@ func TestLoadConfig_SlowMode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "cfg.yaml")
-			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 500\n" + tc.yaml)
 			if err := os.WriteFile(path, content, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -942,7 +954,7 @@ func TestLoadConfig_BackupCheckpointIntervalSec(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "cfg.yaml")
-			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 500\n" + tc.yaml)
 			if err := os.WriteFile(path, content, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -1004,7 +1016,7 @@ func TestLoadConfig_CheckCheckpointIntervalSec(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "cfg.yaml")
-			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 500\n" + tc.yaml)
 			if err := os.WriteFile(path, content, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -1077,7 +1089,7 @@ func TestLoadConfig_CorruptionRegexes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "cfg.yaml")
-			content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\nmax_keys: 500\n" + tc.yaml)
+			content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 500\n" + tc.yaml)
 			if err := os.WriteFile(path, content, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -1136,7 +1148,7 @@ func TestPrintConfigNamesTheCorruptionRegexes(t *testing.T) {
 func TestARunSharesOneSetOfRegexes(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	if err := os.WriteFile(path, []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\n"), 0644); err != nil {
+	if err := os.WriteFile(path, []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadConfig(path)
@@ -1150,5 +1162,108 @@ func TestARunSharesOneSetOfRegexes(t *testing.T) {
 	a, b := NewChecker(nil, nil, nil, cfg), NewChecker(nil, nil, nil, cfg)
 	if a.patterns != shared || b.patterns != shared {
 		t.Errorf("two checkers do not share the set LoadConfig compiled")
+	}
+}
+
+// TestLoadConfig_Accounts — the keys come from accounts: each has ak, sk
+// and its buckets. Config.AK and Config.SK are not read from the file;
+// forBucket fills them with the keys of the account its bucket is in and
+// leaves everything else as it is.
+func TestLoadConfig_Accounts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cfg.yaml")
+	content := []byte(`
+endpoints:
+  - 10.0.0.1:9000
+accounts:
+  - ak: A1
+    sk: S1
+    buckets: [ab, cd]
+  - ak: A2
+    sk: S2
+    buckets: [ef]
+max_keys: 700
+`)
+	if err := os.WriteFile(path, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Accounts) != 2 {
+		t.Fatalf("accounts = %+v, want two", cfg.Accounts)
+	}
+	a0, a1 := cfg.Accounts[0], cfg.Accounts[1]
+	if a0.AK != "A1" || a0.SK != "S1" || len(a0.Buckets) != 2 || a0.Buckets[1] != "cd" {
+		t.Errorf("accounts[0] = %+v", a0)
+	}
+	if a1.AK != "A2" || a1.SK != "S2" || len(a1.Buckets) != 1 || a1.Buckets[0] != "ef" {
+		t.Errorf("accounts[1] = %+v", a1)
+	}
+	if cfg.AK != "" || cfg.SK != "" {
+		t.Errorf("AK, SK read from the file: %q, %q; they come from accounts", cfg.AK, cfg.SK)
+	}
+	for bucket, want := range map[string][2]string{
+		"ab": {"A1", "S1"}, "cd": {"A1", "S1"}, "ef": {"A2", "S2"},
+	} {
+		b := cfg.forBucket(bucket)
+		if b.AK != want[0] || b.SK != want[1] {
+			t.Errorf("forBucket(%q): AK, SK = %q, %q; want %q, %q", bucket, b.AK, b.SK, want[0], want[1])
+		}
+		if b.MaxKeys != cfg.MaxKeys || b.OutputDir != cfg.OutputDir || b.ListConcurrency != cfg.ListConcurrency {
+			t.Errorf("forBucket(%q) changed another setting: %+v", bucket, b)
+		}
+	}
+	if cfg.forBucket("ef") == cfg {
+		t.Error("forBucket returned the Config itself: filling in a bucket's keys would change the run's Config")
+	}
+}
+
+// TestLoadConfig_AccountsRequired — a config is refused, before anything
+// runs, when accounts is missing or not filled in, when a bucket name
+// cannot be a directory name (every bucket's results go into a directory
+// named after it), or when a bucket is listed twice (the results of two
+// accounts would be mixed).
+func TestLoadConfig_AccountsRequired(t *testing.T) {
+	const head = "endpoints:\n  - 10.0.0.1:9000\n"
+	for _, tc := range []struct{ name, yaml, wantErr string }{
+		{"no accounts", head + "ak: x\nsk: y\n", "accounts must have at least one entry"},
+		{"ak missing", head + "accounts:\n  - sk: y\n    buckets: [ab]\n", "accounts[0]: ak, sk and buckets are required"},
+		{"sk missing", head + "accounts:\n  - ak: x\n    buckets: [ab]\n", "accounts[0]: ak, sk and buckets are required"},
+		{"buckets missing", head + "accounts:\n  - ak: x\n    sk: y\n", "accounts[0]: ak, sk and buckets are required"},
+		{"bucket empty", head + "accounts:\n  - ak: x\n    sk: y\n    buckets: [\"\"]\n", `bucket "" cannot be used as a directory name`},
+		{"bucket dot", head + "accounts:\n  - ak: x\n    sk: y\n    buckets: [ab, .]\n", `bucket "." cannot be used as a directory name`},
+		{"bucket dot-dot", head + "accounts:\n  - ak: x\n    sk: y\n    buckets: [..]\n", `bucket ".." cannot be used as a directory name`},
+		{"bucket slash", head + "accounts:\n  - ak: x\n    sk: y\n    buckets: [a/b]\n", `bucket "a/b" cannot be used as a directory name`},
+		{"bucket backslash", head + "accounts:\n  - ak: x\n    sk: y\n    buckets: ['a\\b']\n", `bucket "a\\b" cannot be used as a directory name`},
+		{"bucket listed twice", head + "accounts:\n  - ak: x\n    sk: y\n    buckets: [ab]\n  - ak: z\n    sk: w\n    buckets: [cd, ab]\n", `bucket "ab" is listed more than once`},
+	} {
+		path := filepath.Join(t.TempDir(), "cfg.yaml")
+		if err := os.WriteFile(path, []byte(tc.yaml), 0644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadConfig(path)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%s: LoadConfig error = %v, want one containing %q", tc.name, err, tc.wantErr)
+		}
+	}
+}
+
+// TestConfig_BucketsInConfigOrder — buckets lists every bucket in the
+// order of the config, or only the one named; a named bucket that is not
+// in the config is an error.
+func TestConfig_BucketsInConfigOrder(t *testing.T) {
+	cfg := &Config{Accounts: []Account{
+		{AK: "a", SK: "b", Buckets: []string{"ab", "cd"}},
+		{AK: "c", SK: "d", Buckets: []string{"ef"}},
+	}}
+	if got, err := cfg.buckets(""); err != nil || strings.Join(got, ",") != "ab,cd,ef" {
+		t.Errorf("buckets(\"\") = %v, %v; want [ab cd ef]", got, err)
+	}
+	if got, err := cfg.buckets("cd"); err != nil || strings.Join(got, ",") != "cd" {
+		t.Errorf("buckets(\"cd\") = %v, %v; want [cd]", got, err)
+	}
+	if _, err := cfg.buckets("gh"); err == nil || !strings.Contains(err.Error(), `bucket "gh" is not listed in accounts`) {
+		t.Errorf("buckets(\"gh\") error = %v, want one naming the bucket", err)
 	}
 }

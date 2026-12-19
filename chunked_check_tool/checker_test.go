@@ -1476,7 +1476,7 @@ func TestCheckerCheckFileMultipartWithoutOffsetsAlwaysWritesMpTxt(t *testing.T) 
 func TestCheckerWithRegexesFromAConfigFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 10.0.0.1:9000\nak: x\nsk: y\n" +
+	content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\n" +
 		"output_dir: " + dir + "\noutput_dir_timestamp: false\n" +
 		"chunk_sig_regex: '^MYMARKER'\n")
 	if err := os.WriteFile(path, content, 0644); err != nil {

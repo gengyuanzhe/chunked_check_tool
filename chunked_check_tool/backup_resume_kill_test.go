@@ -216,8 +216,10 @@ func writeBackupKillConfig(t *testing.T, path, endpoint, outDir string) {
 	cfg := fmt.Sprintf(`endpoints:
   - %s
 scheme: http
-ak: t
-sk: t
+accounts:
+  - ak: t
+    sk: t
+    buckets: [srcbucket]
 list_concurrency: 2
 check_concurrency: 2
 output_dir: %s

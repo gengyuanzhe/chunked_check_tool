@@ -793,7 +793,7 @@ func TestJournalNotCreatedForFileInput(t *testing.T) {
 	host := strings.TrimPrefix(f.srv.URL, "http://")
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "cfg.yaml")
-	cfgContent := "endpoints:\n  - " + host + "\nscheme: http\nak: test\nsk: test\nmax_keys: 1000\n" +
+	cfgContent := "endpoints:\n  - " + host + "\nscheme: http\naccounts:\n  - ak: test\n    sk: test\n    buckets: [srcbucket]\nmax_keys: 1000\n" +
 		"list_concurrency: 2\ncheck_concurrency: 2\noutput_dir: " + dir + "\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
 		t.Fatal(err)
@@ -802,6 +802,8 @@ func TestJournalNotCreatedForFileInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The keys are those of the account the bucket is listed in.
+	cfg = cfg.forBucket("srcbucket")
 	checkPath := filepath.Join(dir, "check.txt")
 	if err := os.WriteFile(checkPath, []byte("wrongbucket|k\n"), 0644); err != nil {
 		t.Fatal(err)

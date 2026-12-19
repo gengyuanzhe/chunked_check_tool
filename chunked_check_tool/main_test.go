@@ -65,8 +65,10 @@ func TestRunCheckFileDispatch(t *testing.T) {
 	cfgPath := filepath.Join(dir, "cfg.yaml")
 	cfgContent := "endpoints:\n  - " + host + "\n" +
 		"scheme: http\n" +
-		"ak: test\n" +
-		"sk: test\n" +
+		"accounts:\n" +
+		"  - ak: test\n" +
+		"    sk: test\n" +
+		"    buckets: [srcbucket]\n" +
 		"list_concurrency: 2\n" +
 		"check_concurrency: 2\n" +
 		"output_dir: " + dir + "\n" +
@@ -79,6 +81,8 @@ func TestRunCheckFileDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The keys are those of the account the bucket is listed in.
+	cfg = cfg.forBucket("srcbucket")
 
 	checkPath := filepath.Join(dir, "check.txt")
 	if err := os.WriteFile(checkPath, []byte("wrongbucket\x1fk\x1f0123456789abcdef0123456789abcdef\n"), 0644); err != nil {

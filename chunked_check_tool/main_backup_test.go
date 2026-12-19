@@ -317,7 +317,7 @@ func TestRunBackupFileEndToEnd(t *testing.T) {
 
 	cfgPath := filepath.Join(dir, "cfg.yaml")
 	cfgContent := "endpoints:\n  - " + host + "\n" +
-		"scheme: http\nak: test\nsk: test\n" +
+		"scheme: http\naccounts:\n  - ak: test\n    sk: test\n    buckets: [srcbucket]\n" +
 		"list_concurrency: 2\ncheck_concurrency: 2\n" +
 		"output_dir: " + dir + "\nbackup_output_dir: " + dir + "\n" +
 		"backup_bucket: dstbucket\nmax_keys: 1000\n"
@@ -328,6 +328,8 @@ func TestRunBackupFileEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The keys are those of the account the bucket is listed in.
+	cfg = cfg.forBucket("srcbucket")
 
 	// The list holds the rows a check run writes: the object's ETag after
 	// the key, <md5>-<partcnt> before the offsets of a multipart object.
