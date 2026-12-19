@@ -1054,16 +1054,25 @@ func TestResumeRecheckFollowsTheSuccessLogSwitches(t *testing.T) {
 		t.Fatal("the first execution returned no error although a check failed")
 	}
 	f.missing["ab/k1"] = false
+	// What an earlier version left: its recheck wrote ok rows under _unknown
+	// whatever the switches said.
+	for _, name := range []string{"ok_objects.txt", "ok_mp.txt"} {
+		put(t, filepath.Join(dir, "ab", "_unknown", name), "a row of an earlier execution\n")
+	}
 	if err := resumeBatch(t, cfg, dir); err != nil {
 		t.Fatalf("resumeBatch: %v", err)
 	}
 	if line := logLine(t, dir, "bucket=ab recheck ok"); !strings.Contains(line, " ok_obj=1 ") {
 		t.Errorf("the recheck line does not count the object it checked:\n%s", line)
 	}
-	// The scan wrote no ok row, so the recheck writes none either.
-	for _, name := range []string{"alice", "_unknown"} {
-		if _, err := os.Stat(filepath.Join(dir, "ab", name)); !os.IsNotExist(err) {
-			t.Errorf("ab/%s exists after the resume (err=%v), although is_success_log is false", name, err)
+	// The scan wrote no ok row, so the recheck writes none either: nothing
+	// new under the owner, and the files that were there are as they were.
+	if _, err := os.Stat(filepath.Join(dir, "ab", "alice")); !os.IsNotExist(err) {
+		t.Errorf("ab/alice exists after the resume (err=%v), although is_success_log is false", err)
+	}
+	for _, name := range []string{"ok_objects.txt", "ok_mp.txt"} {
+		if got, want := readFile(t, filepath.Join(dir, "ab", "_unknown", name)), "a row of an earlier execution\n"; got != want {
+			t.Errorf("_unknown/%s = %q after the resume, want %q: the recheck added a row although is_success_log is false", name, got, want)
 		}
 	}
 }
