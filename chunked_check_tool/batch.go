@@ -137,6 +137,7 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 	}
 	if !resume {
 		if err := writeScanPrefix(dir, prefix); err != nil {
+			logBatchf(blog, "stopped err=%s", errorOnOneLine(err))
 			return err
 		}
 	}
@@ -149,6 +150,8 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 		// could not be scanned (that is statusNotScanned), and the
 		// execution's round of the bucket did not end normally.
 		if err != nil {
+			// The run stops here; its log says why, after the bucket it stopped on.
+			logBatchf(blog, "bucket=%s stopped err=%s", bkt, errorOnOneLine(err))
 			return fmt.Errorf("bucket %s: %w", bkt, err)
 		}
 		for _, line := range res.lines() {
@@ -260,8 +263,12 @@ func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, 
 	}
 	listed := checkpointEmpty(bucketDir)
 	fromTheBeginning := false
-	if !listed && !checkpointUsable(bucketDir, bcfg) {
-		fromTheBeginning = true
+	if !listed {
+		if err := checkpointUsable(bucketDir); err != nil {
+			fromTheBeginning = true
+			// Hours of listing are given up here: the bucket's log says why.
+			noteInBucketLog(bucketDir, "list_checkpoint.txt is not used to go on with (%s): the earlier results are removed and the bucket is scanned from the beginning", errorOnOneLine(err))
+		}
 	}
 	if !fromTheBeginning {
 		// The rows of list_failed.txt name directories that the checkpoint
@@ -341,14 +348,21 @@ func checkpointEmpty(bucketDir string) bool {
 	return err == nil && fi.Size() == 0
 }
 
-// checkpointUsable reports whether the bucket's list_checkpoint.txt can
-// seed a scan: it exists, is not empty, and every line of it reads. The
-// same reading that a -resume-list run does tells it, on a lister that is
-// thrown away.
-func checkpointUsable(bucketDir string, cfg *Config) bool {
-	l := NewLister(NewQueue(), nil, nil, cfg)
-	_, err := seedFromJournal(filepath.Join(bucketDir, listCheckpointName), l)
-	return err == nil
+// checkpointUsable returns nil when the bucket's list_checkpoint.txt can
+// seed a scan — it exists, is whole, and every line of it reads — and
+// otherwise the reason it cannot. It only reads the file: the scan that
+// goes on from it queues the directories itself. Reading it once more
+// than, and apart from, queuing it keeps a bucket with millions of
+// directories from holding the listing in memory twice.
+func checkpointUsable(bucketDir string) error {
+	_, err := forEachJournalRow(filepath.Join(bucketDir, listCheckpointName), func(_ int, line string) (bool, error) {
+		ev, err := parseJournalLine(line)
+		if err != nil {
+			return false, err
+		}
+		return ev.Kind != journalEventListed, nil
+	})
+	return err
 }
 
 // startRecheckRound begins a recheck of the objects whose check failed:

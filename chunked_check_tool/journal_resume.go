@@ -33,6 +33,19 @@ import (
 // row at all. On an error nothing has been scanned; directories queued
 // before the error stay in the queue, which the caller closes.
 func seedFromJournal(path string, l *Lister) (seeded bool, err error) {
+	return forEachJournalRow(path, func(_ int, line string) (bool, error) {
+		return seedJournalLine(l, line)
+	})
+}
+
+// forEachJournalRow reads the snapshot at path one line at a time and hands
+// each line to fn with its number, from 1; fn reports whether the line
+// was a directory row. It returns whether the file holds at least one
+// directory row. Every way the file can be unusable is an error, the same
+// ones seedFromJournal returns, so that a caller who only wants to know
+// whether the file can be read gets the scan's own answer — and queues
+// nothing (see checkpointUsable in batch.go).
+func forEachJournalRow(path string, fn func(lineNum int, line string) (bool, error)) (anyDirectory bool, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return false, fmt.Errorf("journal %q: %w", path, err)
@@ -62,16 +75,16 @@ func seedFromJournal(path string, l *Lister) (seeded bool, err error) {
 	lineNum := 0
 	for scanner.Scan() {
 		lineNum++
-		dir, err := seedJournalLine(l, scanner.Text())
+		directory, err := fn(lineNum, scanner.Text())
 		if err != nil {
 			return false, fmt.Errorf("journal %q line %d: %w", path, lineNum, err)
 		}
-		seeded = seeded || dir
+		anyDirectory = anyDirectory || directory
 	}
 	if err := scanner.Err(); err != nil {
 		return false, fmt.Errorf("journal %q: %w", path, err)
 	}
-	if !seeded {
+	if !anyDirectory {
 		return false, fmt.Errorf("journal %q has no pending directories: the run that wrote it had nothing left to do, or the path is wrong", path)
 	}
 	return true, nil
