@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -819,9 +820,8 @@ func TestResumeStopsWhenTheStorageDoesNotAnswer(t *testing.T) {
 	dir := t.TempDir()
 	startRun(t, dir, "")
 	// The owner list an execution before wrote. The execution that stops
-	// here does not get to rewriting it.
-	const list = "_unknown\nalice\n"
-	put(t, filepath.Join(dir, "ownerIds.txt"), list)
+	// here removes it when it starts and does not get to writing a new one.
+	put(t, filepath.Join(dir, "ownerIds.txt"), "_unknown\nalice\n")
 	ab := filepath.Join(dir, "ab")
 	put(t, filepath.Join(ab, listCheckpointName), "discovered\x1f\n")
 	put(t, filepath.Join(ab, checkFailedName), row("ab", "k1", "one"))
@@ -835,8 +835,10 @@ func TestResumeStopsWhenTheStorageDoesNotAnswer(t *testing.T) {
 	if err := resumeBatch(t, down, dir); err == nil || !strings.Contains(err.Error(), "preflight") {
 		t.Fatalf("resumeBatch with the storage down: error = %v, want the startup check's", err)
 	}
-	if got := readFile(t, filepath.Join(dir, "ownerIds.txt")); got != list {
-		t.Errorf("ownerIds.txt = %q after the execution that stopped, want %q: the list is written only by an execution that reaches its end", got, list)
+	// A list written before is not the state of the directories now: none
+	// is left behind by an execution that stops.
+	if _, statErr := os.Stat(filepath.Join(dir, "ownerIds.txt")); statErr == nil {
+		t.Error("ownerIds.txt is still there after the execution that stopped")
 	}
 	if !hasRows(t, filepath.Join(ab, listCheckpointName)) {
 		t.Error("the bucket's checkpoint is gone after the stopped execution; the listing could not be continued")
@@ -853,6 +855,10 @@ func TestResumeStopsWhenTheStorageDoesNotAnswer(t *testing.T) {
 	}
 	if err := resumeBatch(t, cfg, dir); err != nil {
 		t.Fatalf("a further execution: %v, want nothing left to do", err)
+	}
+	// Each execution that reaches its end writes the list of that moment.
+	if got, want := readFile(t, filepath.Join(dir, "ownerIds.txt")), "_unknown\n"; got != want {
+		t.Errorf("ownerIds.txt = %q once the run is finished, want %q", got, want)
 	}
 }
 
@@ -1152,13 +1158,28 @@ func TestResumeOwnerIDsIncludeTheDirectoriesOfEarlierExecutions(t *testing.T) {
 // list cannot be written ends with an error that names the list. Its log
 // says why after the lines of the buckets, and it has no summary.
 func TestScanBatchStopsWhenTheOwnerListCannotBeWritten(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("it needs a directory the user may not create a file in; file permissions give that only to a user other than root, and not on Windows")
+	}
 	f := newBatchS3(t, threeBuckets())
 	dir := t.TempDir()
-	// A directory stands where the list is written.
-	put(t, filepath.Join(dir, "ownerIds.txt", "in-the-way"), "")
-	err := runScanBatch(batchConfig(f, dir), "", "", "", "", io.Discard, io.Discard)
+	// A run whose buckets were not scanned yet. The buckets have their
+	// directories already, so the scan writes into them; nothing can be
+	// created in the run's directory itself, so the list cannot be written
+	// at the end of the execution.
+	startRun(t, dir, "")
+	for _, bucket := range []string{"ab", "cd", "ef"} {
+		if err := os.Mkdir(filepath.Join(dir, bucket), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(dir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0755) })
+	err := resumeBatch(t, batchConfig(f, dir), dir)
 	if err == nil || !strings.Contains(err.Error(), "ownerIds.txt") {
-		t.Fatalf("runScanBatch error = %v, want one that names ownerIds.txt", err)
+		t.Fatalf("resumeBatch error = %v, want one that names ownerIds.txt", err)
 	}
 	log := readFile(t, filepath.Join(dir, "run.log"))
 	if !strings.Contains(log, " bucket=ef scan ok ") {
@@ -1170,6 +1191,31 @@ func TestScanBatchStopsWhenTheOwnerListCannotBeWritten(t *testing.T) {
 	}
 	if strings.Contains(log, "=== batch summary ===") {
 		t.Errorf("the run wrote a summary although it stopped at the owner list:\n%s", log)
+	}
+}
+
+// TestScanBatchStopsWhenTheOwnerListCannotBeRemoved — an execution removes
+// the owner list of the execution before it starts, so that no list stays
+// behind that does not describe the directories. When the list cannot be
+// removed (here a directory stands where the list is), the run stops before
+// any bucket is scanned with an error that names the list, on a new run and
+// on a resume.
+func TestScanBatchStopsWhenTheOwnerListCannotBeRemoved(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	put(t, filepath.Join(dir, "ownerIds.txt", "in-the-way"), "")
+	err := runScanBatch(batchConfig(f, dir), "", "", "", "", io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "ownerIds.txt") {
+		t.Fatalf("runScanBatch error = %v, want one that names ownerIds.txt", err)
+	}
+	startRun(t, dir, "")
+	if err := resumeBatch(t, batchConfig(f, dir), dir); err == nil || !strings.Contains(err.Error(), "ownerIds.txt") {
+		t.Fatalf("resumeBatch error = %v, want one that names ownerIds.txt", err)
+	}
+	for _, bucket := range []string{"ab", "cd", "ef"} {
+		if keys := f.keysOf(bucket); len(keys) != 0 {
+			t.Errorf("%s: %d requests were sent, although the run has to stop before any bucket is scanned", bucket, len(keys))
+		}
 	}
 }
 

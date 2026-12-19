@@ -106,16 +106,18 @@ func (r bucketResult) notOK() bool {
 //
 // The run's own log is <dir>/run.log: the accounts, each bucket's lines
 // as it ends, and a summary grouped by account. Each bucket also keeps its
-// own run.log in its directory, as a scan of one bucket always did. Once
-// every bucket is done, and before the summary, the run writes
-// <dir>/ownerIds.txt, the list of its owners (see writeOwnerIDs).
+// own run.log in its directory, as a scan of one bucket always did. Before
+// any bucket is processed, <dir>/ownerIds.txt is removed when an execution
+// before left one: the file exists only after an execution that reached its
+// end. Once every bucket is done, and before the summary, the run writes
+// it anew, the list of its owners at that moment (see writeOwnerIDs).
 //
 // The returned error is nil when every bucket is ok or was skipped. A
 // bucket the storage refused, or one with failures left, makes the run
 // end with an error that says how to finish the buckets. An error that
 // stops the run before it gets to the end (the storage gives no answer, a
-// result file cannot be written, the owner list cannot be read or
-// written) is returned as it is, and the run has no summary.
+// result file cannot be written, the owner list cannot be removed, read
+// or written) is returned as it is, and the run has no summary.
 func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, stdout, stderr io.Writer) error {
 	buckets, err := cfg.buckets(onlyBucket)
 	if err != nil {
@@ -153,6 +155,16 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 		if err := writeScanPrefix(dir, prefix); err != nil {
 			return fmt.Errorf("write %s: %w", filepath.Join(dir, prefixName), err)
 		}
+	}
+	// The owner list of the execution before is removed before any bucket
+	// is touched. It does not describe the directories while this
+	// execution changes them, nor after one that stops before its end; the
+	// list is written again when an execution reaches its end (see
+	// writeOwnerIDs), so a list on disk is always that of a moment at which
+	// an execution had just finished.
+	ownerIDsPath := filepath.Join(dir, ownerIDsName)
+	if err := os.Remove(ownerIDsPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove %s: %w", ownerIDsPath, err)
 	}
 	// The run's log opens before any bucket's files do.
 	runLog, err := os.OpenFile(filepath.Join(dir, runLogName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
@@ -690,9 +702,10 @@ func readScanPrefix(dir string) (string, error) {
 // the name of every directory under the directory of each of the buckets,
 // whether or not the directory holds result files. _unknown, where the
 // objects without an owner are, is one of them. Each name is on a line of
-// its own and comes once, in sorted order. The file replaces the one an
-// execution before wrote; a run without an owner directory gets an empty
-// file. It returns how many owners were written.
+// its own and comes once, in sorted order. The list of the execution before
+// was removed when the execution started (see runScanBatch). A run without
+// an owner directory gets an empty file. It returns how many owners were
+// written.
 func writeOwnerIDs(dir string, buckets []string) (int, error) {
 	var owners []string
 	seen := make(map[string]bool)
