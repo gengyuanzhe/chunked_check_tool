@@ -162,8 +162,12 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 `-check-file <path>` 是 check 失败对象的统一重试入口（也是任意外部清单的检查入口）。输入是 **mixed 格式**（与 `-backup-file` 完全一致，按字段数自描述，字段分隔符 `\x1f`）：
 
-    bkt\x1fkey\x1f<md5>                                          # 普通对象（check_failed.txt 的行格式）
-    bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset0\x1foffset1\x1f...   # 多段对象（mp_check_failed.txt / corrupted_mp.txt 的行格式）
+    bkt\x1fkey\x1f<md5>                                          # 普通对象（结果文件的行格式）
+    bkt\x1fkey\x1f<md5>\x1f<owner>                               # 普通对象，带 owner（check_failed.txt 的行格式）
+    bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset0\x1foffset1\x1f...   # 多段对象（corrupted_mp.txt 的行格式）
+    bkt\x1fkey\x1f<md5>-<partcnt>\x1f<owner>\x1foffset0\x1f...   # 多段对象，带 owner（mp_check_failed.txt 的行格式）
+
+owner 字段可以没有（结果文件的行就没有），有则不能为空；它只有数字和字母，不做转义。
 
 典型输入 = 上一轮（或多轮）运行产出的 `check_failed.txt` + `mp_check_failed.txt` + `mismatch.txt` 的并集。
 
@@ -174,8 +178,8 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 - 每行先 HEAD 取对象现在的 ETag 和 Size，**第一件事是拿这个 ETag 和行里的比**（行里的 ETag 是写这一行时对象的，此后对象可能被改写）：
   - 一样：对象还是行写的那个，行里的 offsets 就是它的分段边界。普通对象按 head+tail 探测 → `corrupted_objects.txt` / `ok_objects.txt` / `check_failed.txt`；多段对象每个 offset 探测一次 → `corrupted_mp.txt`（带 offsets）/ `ok_mp.txt`（带 offsets）/ `mp_check_failed.txt`
   - 不一样：对象在写这一行之后被改写过，按它现在的样子处理，行里的 offsets 不再用。现在是普通对象 → 照常按普通对象检查；现在是多段对象 → 没有属于它的 offsets，写 `mp.txt` 不认干净（无边界无法逐段验证），要检查得重新拿分段边界。run.log 里记一行（`rewritten since its row was written`，带 key 和两个 ETag）
-- HEAD 失败按**行声明的类型**分流：普通行 → `check_failed.txt`（`bkt\x1fkey\x1f<etag>`）；多段行 → `mp_check_failed.txt`（ETag 和 offsets 都保留）——两个文件都可再喂回本模式循环重试
-- 无 S3 LIST，无需配 `multipart_check_mode`（offsets 来自输入行）；结果文件落在 `_unknown/` 子目录（行内无 owner）
+- HEAD 失败按**行声明的类型**分流：普通行 → `check_failed.txt`（`bkt\x1fkey\x1f<etag>\x1f<owner>`）；多段行 → `mp_check_failed.txt`（ETag、owner 和 offsets 都保留）——两个文件都可再喂回本模式循环重试
+- 无 S3 LIST，无需配 `multipart_check_mode`（offsets 来自输入行）；结果写到行里 owner 字段指的目录下，行里没有 owner 的写到 `_unknown/`
 - **成功和失败都记录**：`ok_objects.txt` / `ok_mp.txt` 恒写，不受 `is_success_log` / `is_multipart_success_log` 控制（两个开关只管主扫描），与失败文件、备份模式一致
 - **输入文件读不出来时，进程以退出码 1 结束**：文件打不开时，复制清单那一步就失败，不检查任何对象、不打印汇总，只报错退出，错误信息带文件路径。读取中途出错（例如某一行超过 1 MiB 的长度上限）时，已读入的行照常处理、汇总照常打印，然后报错退出，错误信息带文件路径和出错的行号。坏行不属于这种情况：坏行写 `parse_failed.txt` 后继续
 - 进度行 `[progress] read=X ok_obj=… corrupt_obj=… ok_mp=… corrupt_mp=… check_failed=… mp_check_failed=… get_calls=… get_avg_ms=… get_max_ms=… (rate=N/s) check_active=忙/总 nodes_ok=正常/总 q=obj:N`（每 `progress_interval_sec` 一行，见「进度行」）；汇总 `read: X` + `list_failed`（仅坏行）+ `get_calls` + `ok_obj/corrupt_obj/ok_mp/corrupt_mp/check_failed/mp_check_failed`
@@ -275,9 +279,9 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 ├── list_failed.txt             # 列举失败 `prefix\x1f<marker>`；marker 是失败那一页的 marker，即上一页的 `NextMarker`（第一页失败/未启动时为单字段 prefix）。未配 `-prefix` 时根 prefix 失败写空行（合法条目，可喂 `-list-file` 续跑）
 ├── list_failed.log             # 列举失败结构化错误
 ├── parse_failed.txt            # -list-file / -check-file / -backup-file 输入解析失败的原始行（坏行、bkt 不匹配、whitespace-only 行、无效 %XX 转义）；不可自动续跑，需人工修输入文件
-├── check_failed.txt            # 普通对象 RangeGet 失败 `bkt\x1fkey\x1f<md5>`（可直喂 -check-file / -backup-file 普通对象输入）
+├── check_failed.txt            # 普通对象 RangeGet 失败 `bkt\x1fkey\x1f<md5>\x1f<owner>`（可直喂 -check-file / -backup-file 普通对象输入）
 ├── check_failed.log            # 普通对象 RangeGet 失败结构化错误
-├── mp_check_failed.txt         # 多段分段 RangeGet 失败 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1f...`（可直喂 -check-file / -backup-file 多段输入）
+├── mp_check_failed.txt         # 多段分段 RangeGet 失败 `bkt\x1fkey\x1f<md5>-<partcnt>\x1f<owner>\x1foff0\x1f...`（可直喂 -check-file / -backup-file 多段输入）
 ├── mp_check_failed.log         # 多段分段 RangeGet 失败结构化错误
 ├── list_parse_failed.txt       # mode=offset 多段 ETag 解析失败 `bkt\x1fkey\x1f<服务端返回的原始 ETag>`（无 offsets，无法自动中转；直接喂回 -check-file 会进 parse_failed.txt，要检查需人工补 part 边界）
 ├── list_parse_failed.log       # mode=offset 多段 ETag 解析失败结构化诊断（key/owner/size/原始 ETag，不截断）
@@ -290,7 +294,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 ├── check_checkpoint.txt        # 一个行号：本轮清单的第 1 行到这一行都已处理完；被杀后 -resume-check 从下一行接着检查（check-file 模式）
 ├── backup_list.txt             # 本轮打算备份的清单：-backup-file 时是输入文件的副本，-resume-backup 时是上一轮清单里没做完的部分（备份模式）
 ├── backup_checkpoint.txt       # 一个行号：本轮清单的第 1 行到这一行都已处理完；被杀后 -resume-backup 从下一行接着备份（备份模式）
-└── <ownerID>/                  # OwnerID 为空（含全部文件输入模式）时落到 _unknown/
+└── <ownerID>/                  # OwnerID 为空时落到 _unknown/；-check-file 的行里没有 owner 字段时结果也落到 _unknown/
     ├── corrupted_objects.txt   # 损坏普通对象：key + ETag（Range GET 命中 chunk-signature/trailer）
     ├── ok_objects.txt          # 正常普通对象：key + ETag（主扫描 is_success_log=true 时；-check-file 恒写）
     ├── mp.txt                  # 多段对象：key + ETag `<md5>-<partcnt>`，无 offsets（multipart_check_mode=0 时全部多段；-check-file 时 HEAD 的 ETag 和行里不一样的多段对象，或行里的 offsets 放不进对象大小的多段行）
@@ -403,6 +407,8 @@ out_20261219_103000/
 6. 按上面的条件判断这个桶现在是不是做完了。
 
 第 3 步在第 4 步之前。接着扫时新列出来的对象里可能有检查失败的，它们写进新的 `check_failed.txt`，留给下一次执行。
+
+重查的结果写在失败行里 owner 对应的目录下，和扫描的结果放在一起。重查正常的对象是否写进 `ok_objects.txt`、`ok_mp.txt`，和扫描一样由 `is_success_log`、`is_multipart_success_log` 决定。用改动之前的版本写下的失败行里没有 owner，重查的结果仍然写到 `_unknown/`。
 
 **出错时**。
 
