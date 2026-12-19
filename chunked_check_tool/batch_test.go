@@ -544,6 +544,9 @@ func TestResumeScansFromTheBeginningWhenTheCheckpointCannotBeUsed(t *testing.T) 
 			if err := resumeBatch(t, batchConfig(f, dir), dir); err != nil {
 				t.Fatalf("resumeBatch: %v", err)
 			}
+			// The run's log says that the bucket is scanned from the
+			// beginning, before the scan's line.
+			after(t, readFile(t, filepath.Join(dir, "run.log")), " bucket=ab listing: from the beginning\n", "bucket=ab scan ok")
 			if got, want := readFile(t, filepath.Join(ab, "_unknown", "ok_objects.txt")), row("ab", "k1", "ab body"); got != want {
 				t.Errorf("ok_objects.txt = %q, want only the new scan's row %q", got, want)
 			}
@@ -587,6 +590,31 @@ func TestResumeChecksTheFailedObjectsOnceAndLeavesNewFailures(t *testing.T) {
 	after(t, readFile(t, filepath.Join(dir, "run.log")), "bucket=ab scan failed", "bucket=ab recheck failed")
 }
 
+// TestResumeSaysWhatItDoesBeforeItDoesIt — before a resume goes on with a
+// bucket's listing, and before it rechecks the failed objects, the run's log
+// and the terminal say so.
+func TestResumeSaysWhatItDoesBeforeItDoesIt(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{"ab": {"a/k": "a body", "b/k": "b body"}, "cd": {}, "ef": {}})
+	dir := t.TempDir()
+	startRun(t, dir, "")
+	ab := filepath.Join(dir, "ab")
+	put(t, filepath.Join(ab, listCheckpointName), "discovered\x1fa/\n")
+	put(t, filepath.Join(ab, checkFailedName), row("ab", "b/k", "b body"))
+	var out bytes.Buffer
+	if err := runScanBatch(batchConfig(f, dir), "", "", dir, "", &out, io.Discard); err != nil {
+		t.Fatalf("runScanBatch: %v", err)
+	}
+	const listLine = " bucket=ab listing: go on from list_checkpoint.txt\n"
+	const recheckLine = " bucket=ab checking: new round from check_failed.txt and mp_check_failed.txt\n"
+	log := readFile(t, filepath.Join(dir, "run.log"))
+	after(t, log, "bucket=ab start", listLine)
+	after(t, log, listLine, recheckLine)
+	after(t, log, recheckLine, "bucket=ab recheck ok")
+	if !strings.Contains(out.String(), listLine) || !strings.Contains(out.String(), recheckLine) {
+		t.Errorf("the terminal does not get the two lines:\n%s", out.String())
+	}
+}
+
 // TestResumeFinishesAnInterruptedRecheckAndStartsNoOther — a recheck that
 // was killed goes on from its checkpoint, and this execution starts no
 // other recheck for the same bucket: the objects that failed before the
@@ -622,6 +650,11 @@ func TestResumeFinishesAnInterruptedRecheckAndStartsNoOther(t *testing.T) {
 	if got := readFile(t, filepath.Join(ab, checkCheckpointName)); got != "1\n" {
 		t.Errorf("check_checkpoint.txt = %q, want 1: the one row left is done", got)
 	}
+	// The listing is done: the run's log says that the recheck in progress
+	// goes on, and says nothing about listing.
+	if log := readFile(t, filepath.Join(dir, "run.log")); !strings.Contains(log, " bucket=ab checking: go on with the round in progress\n") || strings.Contains(log, " bucket=ab listing: ") {
+		t.Errorf("the run's log does not say that the recheck in progress goes on:\n%s", log)
+	}
 }
 
 // TestResumeChecksTheFailedObjectsAgainOnTheNextExecution — a bucket can
@@ -644,6 +677,11 @@ func TestResumeChecksTheFailedObjectsAgainOnTheNextExecution(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(ab, checkFailedName)); got != failedRow("ab", "k2", "two") {
 		t.Fatalf("after the first execution check_failed.txt = %q, want only k2", got)
+	}
+	// The listing is done: the run's log says that a new recheck round
+	// starts, and says nothing about listing.
+	if log := readFile(t, filepath.Join(dir, "run.log")); !strings.Contains(log, " bucket=ab checking: new round from check_failed.txt and mp_check_failed.txt\n") || strings.Contains(log, " bucket=ab listing: ") {
+		t.Errorf("the run's log does not say that a new recheck round starts:\n%s", log)
 	}
 	// Second execution: k2 is back; it is checked again, from row 1.
 	delete(f.missing, "ab/k2")

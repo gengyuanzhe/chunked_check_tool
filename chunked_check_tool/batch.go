@@ -187,9 +187,11 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 	logBatchf(blog, "run=%s dir=%s prefix=%s", kind, dir, escapeServerField(prefix))
 
 	var results []bucketResult
+	// A line about the step a bucket is in goes where this loop's lines go.
+	note := func(format string, args ...any) { logBatchf(blog, format, args...) }
 	for _, bkt := range buckets {
 		logBatchf(blog, "bucket=%s start", bkt)
-		res, err := scanBucketInRun(cfg, bkt, prefix, dir, resume, cfgPath, stdout, stderr)
+		res, err := scanBucketInRun(cfg, bkt, prefix, dir, resume, cfgPath, note, stdout, stderr)
 		// An error here is one that stops the run: it is not a bucket that
 		// could not be scanned (that is statusNotScanned), and the
 		// execution's round of the bucket did not end normally.
@@ -261,15 +263,16 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 // When the storage answers the check of a bucket with a refusal, the
 // bucket is not scanned and the run goes on (statusNotScanned); when it
 // gives no answer, the error is returned and the run stops, as every
-// bucket would meet the same.
-func scanBucketInRun(cfg *Config, bucket, prefix, dir string, resume bool, cfgPath string, stdout, stderr io.Writer) (bucketResult, error) {
+// bucket would meet the same. note writes a line into the run's log and the
+// terminal.
+func scanBucketInRun(cfg *Config, bucket, prefix, dir string, resume bool, cfgPath string, note func(string, ...any), stdout, stderr io.Writer) (bucketResult, error) {
 	bcfg := cfg.forBucket(bucket)
 	bucketDir := filepath.Join(dir, bucket)
 	// The bucket's results go into its own directory: to a scan of the
 	// bucket it is what output_dir is to a scan of one bucket on its own.
 	bcfg.OutputDir = bucketDir
 	if resume {
-		return finishBucketInRun(bcfg, bucket, prefix, bucketDir, cfgPath, stdout, stderr)
+		return finishBucketInRun(bcfg, bucket, prefix, bucketDir, cfgPath, note, stdout, stderr)
 	}
 	res := bucketResult{Bucket: bucket}
 	if err := os.MkdirAll(bucketDir, 0755); err != nil {
@@ -308,12 +311,14 @@ func scanBucketInRun(cfg *Config, bucket, prefix, dir string, resume bool, cfgPa
 // Step 3 comes before step 4 on purpose: an object that fails its check
 // while step 4 lists lands in check_failed.txt after the earlier rows were
 // taken, so it is not checked again in this execution.
-func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, stdout, stderr io.Writer) (bucketResult, error) {
+func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, note func(string, ...any), stdout, stderr io.Writer) (bucketResult, error) {
 	res := bucketResult{Bucket: bucket}
 	// Whether a recheck is in progress means counting the rows of its list,
 	// a file that can hold millions of rows. It is found out once here and
 	// carried through the execution; the list changes only where this says so.
 	rechecking := recheckInProgress(bucketDir)
+	// A recheck this execution started, as against one it found in progress.
+	newRound := false
 	if bucketDone(bucketDir, rechecking) {
 		res.Status = statusSkipped
 		return res, nil
@@ -340,6 +345,7 @@ func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, 
 				return res, err
 			}
 			rechecking = started
+			newRound = started
 		}
 	}
 	if !listed {
@@ -352,7 +358,10 @@ func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, 
 			if err := clearBucketResults(bucketDir); err != nil {
 				return res, err
 			}
-			rechecking = false
+			rechecking, newRound = false, false
+			note("bucket=%s listing: from the beginning", bucket)
+		} else {
+			note("bucket=%s listing: go on from list_checkpoint.txt", bucket)
 		}
 		resumeList := ""
 		if !fromTheBeginning {
@@ -365,6 +374,11 @@ func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, 
 		res = withScanNumbers(bcfg, res, snap, bucketDir)
 	}
 	if rechecking {
+		if newRound {
+			note("bucket=%s checking: new round from check_failed.txt and mp_check_failed.txt", bucket)
+		} else {
+			note("bucket=%s checking: go on with the round in progress", bucket)
+		}
 		snap, err := recheckWithBucketLog(bcfg, bucket, bucketDir, cfgPath, stdout, stderr)
 		if err != nil {
 			return scanStopped(res, err)
