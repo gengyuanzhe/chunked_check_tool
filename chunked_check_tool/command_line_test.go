@@ -135,3 +135,21 @@ func TestCommandLineRefusesABucketNotInAccounts(t *testing.T) {
 		t.Errorf("-bkt elsewhere: want the error naming the bucket, and no config snapshot. Output:\n%s", out)
 	}
 }
+
+// TestCommandLineRefusesResumeDirWithPrefix — the prefix of a run that is
+// finished is the one its directory holds; -prefix next to -resume-dir
+// would be ignored or silently disagree with it.
+func TestCommandLineRefusesResumeDirWithPrefix(t *testing.T) {
+	work := t.TempDir()
+	cfgPath := filepath.Join(work, "cfg.yaml")
+	writeKillConfig(t, cfgPath, "127.0.0.1:1", filepath.Join(work, "out"), 1000)
+	r := startKillRound(t, work, "resume-dir-prefix", "-c", cfgPath, "-resume-dir", work, "-prefix", "p/")
+	waitExit(t, r)
+	out := r.output()
+	if code := r.state.ExitCode(); code != 2 {
+		t.Errorf("-resume-dir with -prefix: exit code %d, want 2. Output:\n%s", code, out)
+	}
+	if !strings.Contains(out, "-resume-dir cannot be combined with -prefix") || strings.Contains(out, "=== config ===") {
+		t.Errorf("-resume-dir with -prefix: want the usage that refuses the two together, and no config snapshot. Output:\n%s", out)
+	}
+}

@@ -26,11 +26,16 @@ type batchS3 struct {
 	missing map[string]bool // "<bucket>/<key>"
 	aks     map[string][]string
 	lists   []string // "<bucket> prefix=<prefix>", in the order asked
+	// failList makes the LIST of "<bucket>/<prefix>" answer 507; failHEAD
+	// makes the HEAD of a bucket answer 500.
+	failList map[string]bool
+	failHEAD map[string]bool
 }
 
 func newBatchS3(t *testing.T, buckets map[string]map[string]string) *batchS3 {
 	t.Helper()
-	f := &batchS3{buckets: buckets, refuse: map[string]bool{}, missing: map[string]bool{}, aks: map[string][]string{}}
+	f := &batchS3{buckets: buckets, refuse: map[string]bool{}, missing: map[string]bool{}, aks: map[string][]string{},
+		failList: map[string]bool{}, failHEAD: map[string]bool{}}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawQuery == "location=" {
 			io.WriteString(w, `<LocationConstraint>us-east-1</LocationConstraint>`)
@@ -48,7 +53,16 @@ func newBatchS3(t *testing.T, buckets map[string]map[string]string) *batchS3 {
 					w.WriteHeader(http.StatusNotFound)
 					return
 				}
+				if f.failHEAD[bucket] {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
 				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if f.failList[bucket+"/"+r.URL.Query().Get("prefix")] {
+				w.WriteHeader(http.StatusInsufficientStorage)
+				io.WriteString(w, `<Error><Code>InsufficientStorage</Code><Message>node is bad</Message></Error>`)
 				return
 			}
 			f.mu.Lock()
@@ -70,6 +84,12 @@ func newBatchS3(t *testing.T, buckets map[string]map[string]string) *batchS3 {
 		}
 		if f.missing[bucket+"/"+key] {
 			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Method == "HEAD" {
+			// HEAD object: the ETag and the size of the object.
+			w.Header().Set("ETag", "\""+md5Hex([]byte(f.buckets[bucket][key]))+"\"")
+			w.Header().Set("Content-Length", fmt.Sprint(len(f.buckets[bucket][key])))
 			return
 		}
 		io.WriteString(w, f.buckets[bucket][key])
@@ -370,5 +390,356 @@ func TestScanBatchClearsTheOldResultsOfABucket(t *testing.T) {
 	}
 	if cp := readFile(t, filepath.Join(ab, "list_checkpoint.txt")); strings.Contains(cp, "stale") {
 		t.Errorf("the old checkpoint is still there: %q", cp)
+	}
+}
+
+// startRun makes dir the directory of a scan run: its run.log holds the
+// account list, and prefix.txt the given prefix.
+func startRun(t *testing.T, dir, prefix string) {
+	t.Helper()
+	put(t, filepath.Join(dir, "run.log"), "2026/12/19 10:30:00 === accounts ===\n")
+	put(t, filepath.Join(dir, prefixName), escapeServerField(prefix))
+}
+
+// put writes content to path, creating the directories on the way.
+func put(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// row is the result row of a regular object: bucket, key, the MD5 of body.
+func row(bucket, key, body string) string {
+	return bucket + "\x1f" + key + "\x1f" + md5Hex([]byte(body)) + "\n"
+}
+
+// resumeBatch finishes the scan run in dir and returns the run's error
+// (nil when every bucket ended ok or was skipped).
+func resumeBatch(t *testing.T, cfg *Config, dir string) error {
+	t.Helper()
+	return runScanBatch(cfg, "", "", dir, "", io.Discard, io.Discard)
+}
+
+// TestResumeSkipsABucketThatIsFinished — a bucket whose listing is done
+// and that has nothing failed is not touched: no request is made for it.
+func TestResumeSkipsABucketThatIsFinished(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	startRun(t, dir, "")
+	put(t, filepath.Join(dir, "ab", listCheckpointName), "")
+	if err := resumeBatch(t, batchConfig(f, dir), dir); err != nil {
+		t.Fatalf("resumeBatch: %v", err)
+	}
+	if keys := f.keysOf("ab"); len(keys) != 0 {
+		t.Errorf("the finished bucket was asked for %d requests; it should be left alone", len(keys))
+	}
+	if log := readFile(t, filepath.Join(dir, "run.log")); !strings.Contains(log, " bucket=ab skipped\n") || strings.Contains(log, "bucket=ab scan") {
+		t.Errorf("the finished bucket is not reported as skipped:\n%s", log)
+	}
+}
+
+// TestResumeContinuesABucketFromItsCheckpoint — a bucket that was killed
+// while being listed goes on from its checkpoint: only the directories the
+// checkpoint still holds are listed, and what was scanned before the kill
+// stays where it is.
+func TestResumeContinuesABucketFromItsCheckpoint(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{"ab": {"a/k": "a body", "b/k": "b body"}, "cd": {}, "ef": {}})
+	dir := t.TempDir()
+	startRun(t, dir, "")
+	// Before the kill: b/ was scanned and is finished; a/ was found but
+	// not listed yet.
+	ab := filepath.Join(dir, "ab")
+	put(t, filepath.Join(ab, listCheckpointName), "discovered\x1fa/\n")
+	put(t, filepath.Join(ab, "_unknown", "ok_objects.txt"), row("ab", "b/k", "b body"))
+	if err := resumeBatch(t, batchConfig(f, dir), dir); err != nil {
+		t.Fatalf("resumeBatch: %v", err)
+	}
+	if got, want := readFile(t, filepath.Join(ab, "_unknown", "ok_objects.txt")), row("ab", "b/k", "b body")+row("ab", "a/k", "a body"); got != want {
+		t.Errorf("ok_objects.txt = %q, want %q: b/ once (it was done before the kill) and a/ once", got, want)
+	}
+	if cp := readFile(t, filepath.Join(ab, listCheckpointName)); cp != "" {
+		t.Errorf("list_checkpoint.txt = %q, want an empty file once the listing is done", cp)
+	}
+	if !strings.Contains(logLine(t, dir, "bucket=ab scan ok"), " list_all=1 ") {
+		t.Errorf("the scan line of the continued bucket does not count the one object it listed:\n%s", logLine(t, dir, "bucket=ab scan"))
+	}
+}
+
+// logLine returns the first line of the run's log that contains part.
+func logLine(t *testing.T, dir, part string) string {
+	t.Helper()
+	for _, line := range strings.Split(readFile(t, filepath.Join(dir, "run.log")), "\n") {
+		if strings.Contains(line, part) {
+			return line
+		}
+	}
+	t.Fatalf("the run's log has no line with %q", part)
+	return ""
+}
+
+// TestResumeDropsTheOldListFailuresBeforeContinuing — the rows an earlier
+// execution wrote into list_failed.txt name directories the checkpoint
+// lists again anyway. They are removed before the bucket goes on, so that
+// the file holds only the failures of this execution.
+func TestResumeDropsTheOldListFailuresBeforeContinuing(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	startRun(t, dir, "")
+	ab := filepath.Join(dir, "ab")
+	put(t, filepath.Join(ab, listCheckpointName), "discovered\x1f\n")
+	put(t, filepath.Join(ab, listFailedName), "old\x1fmarker\n")
+	if err := resumeBatch(t, batchConfig(f, dir), dir); err != nil {
+		t.Fatalf("resumeBatch: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(ab, listFailedName)); err == nil && strings.Contains(string(data), "old") {
+		t.Errorf("list_failed.txt still holds the row of the earlier execution: %q", data)
+	}
+}
+
+// TestResumeScansFromTheBeginningWhenTheCheckpointCannotBeUsed — a bucket
+// that has no checkpoint (it was not reached, or killed before its first
+// one) or whose checkpoint cannot be read (a torn last line) is scanned
+// from the beginning. The results of the earlier attempt are removed
+// first, so that nothing is mixed with the new scan's.
+func TestResumeScansFromTheBeginningWhenTheCheckpointCannotBeUsed(t *testing.T) {
+	for _, tc := range []struct{ name, checkpoint string }{
+		{"no checkpoint", "\x00absent"},
+		{"torn checkpoint", "discovered\x1fab/\ndiscovered\x1fcd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBatchS3(t, threeBuckets())
+			dir := t.TempDir()
+			startRun(t, dir, "")
+			ab := filepath.Join(dir, "ab")
+			put(t, filepath.Join(ab, "_unknown", "ok_objects.txt"), "ab\x1fhalf\x1f"+md5Hex([]byte("half"))+"\n")
+			put(t, filepath.Join(ab, listFailedName), "ab\x1fnever finished\n")
+			if tc.checkpoint != "\x00absent" {
+				put(t, filepath.Join(ab, listCheckpointName), tc.checkpoint)
+			}
+			if err := resumeBatch(t, batchConfig(f, dir), dir); err != nil {
+				t.Fatalf("resumeBatch: %v", err)
+			}
+			if got, want := readFile(t, filepath.Join(ab, "_unknown", "ok_objects.txt")), row("ab", "k1", "ab body"); got != want {
+				t.Errorf("ok_objects.txt = %q, want only the new scan's row %q", got, want)
+			}
+			if data, err := os.ReadFile(filepath.Join(ab, listFailedName)); err == nil && strings.Contains(string(data), "never finished") {
+				t.Errorf("list_failed.txt still holds a row of the earlier attempt: %q", data)
+			}
+		})
+	}
+}
+
+// TestResumeChecksTheFailedObjectsOnceAndLeavesNewFailures — the objects
+// whose check failed before this execution are checked again in it. An
+// object that fails while this execution lists is left for the next one.
+func TestResumeChecksTheFailedObjectsOnceAndLeavesNewFailures(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{
+		"ab": {"a/k1": "one", "b/k2": "two", "b/k3": "three"}, "cd": {}, "ef": {},
+	})
+	f.missing["ab/a/k1"] = true
+	dir := t.TempDir()
+	startRun(t, dir, "")
+	ab := filepath.Join(dir, "ab")
+	put(t, filepath.Join(ab, listCheckpointName), "discovered\x1fa/\n")
+	put(t, filepath.Join(ab, checkFailedName), row("ab", "b/k2", "two"))
+	put(t, filepath.Join(ab, "_unknown", "ok_objects.txt"), row("ab", "b/k3", "three"))
+	if err := resumeBatch(t, batchConfig(f, dir), dir); err == nil {
+		t.Fatal("resumeBatch returned no error although an object is still failed")
+	}
+	// k2 was checked again and passed; k3 was not touched.
+	ok := readFile(t, filepath.Join(ab, "_unknown", "ok_objects.txt"))
+	if !strings.Contains(ok, row("ab", "b/k2", "two")) || strings.Count(ok, "b/k3") != 1 {
+		t.Errorf("ok_objects.txt = %q, want b/k2 once more and b/k3 not again", ok)
+	}
+	// k1 failed while listing; it is still in check_failed.txt: this
+	// execution does not check it again.
+	if got := readFile(t, filepath.Join(ab, checkFailedName)); got != row("ab", "a/k1", "one") {
+		t.Errorf("check_failed.txt = %q, want only the row of the object that failed in this execution", got)
+	}
+	if line := logLine(t, dir, "bucket=ab recheck failed"); !strings.Contains(line, " read=1 ") {
+		t.Errorf("the recheck line does not say that one object was checked again:\n%s", line)
+	}
+	after(t, readFile(t, filepath.Join(dir, "run.log")), "bucket=ab scan failed", "bucket=ab recheck failed")
+}
+
+// TestResumeFinishesAnInterruptedRecheckAndStartsNoOther — a recheck that
+// was killed goes on from its checkpoint, and this execution starts no
+// other recheck for the same bucket: the objects that failed before the
+// kill wait for the next execution.
+func TestResumeFinishesAnInterruptedRecheckAndStartsNoOther(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{"ab": {"k1": "one", "k2": "two", "k3": "three"}, "cd": {}, "ef": {}})
+	dir := t.TempDir()
+	startRun(t, dir, "")
+	ab := filepath.Join(dir, "ab")
+	put(t, filepath.Join(ab, listCheckpointName), "")
+	put(t, filepath.Join(ab, checkListName), row("ab", "k1", "one")+row("ab", "k2", "two"))
+	put(t, filepath.Join(ab, checkCheckpointName), "1\n")
+	put(t, filepath.Join(ab, checkFailedName), row("ab", "k3", "three"))
+	if err := resumeBatch(t, batchConfig(f, dir), dir); err == nil {
+		t.Fatal("resumeBatch returned no error although an object is still failed")
+	}
+	if line := logLine(t, dir, "bucket=ab recheck"); !strings.Contains(line, " read=1 ") {
+		t.Errorf("only the second row of the interrupted recheck should be checked:\n%s", line)
+	}
+	if strings.Contains(logLine(t, dir, " bucket=ab "), "bucket=ab scan") {
+		t.Errorf("the listing is done; this execution must not list again:\n%s", logLine(t, dir, " bucket=ab "))
+	}
+	if got := readFile(t, filepath.Join(ab, checkFailedName)); got != row("ab", "k3", "three") {
+		t.Errorf("check_failed.txt = %q, want the row that failed before the kill, left for the next execution", got)
+	}
+	// A resumed recheck works on a list of the rows it had left, and its
+	// checkpoint counts the rows of that list: one row was left, and it is done.
+	if got, want := readFile(t, filepath.Join(ab, checkListName)), row("ab", "k2", "two"); got != want {
+		t.Errorf("check_list.txt = %q, want only the row that was left: %q", got, want)
+	}
+	if got := readFile(t, filepath.Join(ab, checkCheckpointName)); got != "1\n" {
+		t.Errorf("check_checkpoint.txt = %q, want 1: the one row left is done", got)
+	}
+}
+
+// TestResumeChecksTheFailedObjectsAgainOnTheNextExecution — a bucket can
+// be finished over three executions. The second finds the objects that
+// failed again; the third checks them again, from the first row of the new
+// list, although the checkpoint of the recheck before says every row of
+// its longer list was done.
+func TestResumeChecksTheFailedObjectsAgainOnTheNextExecution(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{"ab": {"k1": "one", "k2": "two"}, "cd": {}, "ef": {}})
+	dir := t.TempDir()
+	startRun(t, dir, "")
+	ab := filepath.Join(dir, "ab")
+	cfg := batchConfig(f, dir)
+	put(t, filepath.Join(ab, listCheckpointName), "")
+	put(t, filepath.Join(ab, checkFailedName), row("ab", "k1", "one")+row("ab", "k2", "two"))
+	f.missing["ab/k2"] = true
+	// First execution: k1 passes, k2 fails again.
+	if err := resumeBatch(t, cfg, dir); err == nil {
+		t.Fatal("first execution: no error although k2 is still failed")
+	}
+	if got := readFile(t, filepath.Join(ab, checkFailedName)); got != row("ab", "k2", "two") {
+		t.Fatalf("after the first execution check_failed.txt = %q, want only k2", got)
+	}
+	// Second execution: k2 is back; it is checked again, from row 1.
+	delete(f.missing, "ab/k2")
+	if err := resumeBatch(t, cfg, dir); err != nil {
+		t.Fatalf("second execution: %v (the checkpoint of the recheck before must not be used for the new list)", err)
+	}
+	ok := readFile(t, filepath.Join(ab, "_unknown", "ok_objects.txt"))
+	for _, key := range []string{"k1", "k2"} {
+		if !strings.Contains(ok, "\x1f"+key+"\x1f") {
+			t.Errorf("after the second execution ok_objects.txt has no row for %s:\n%s", key, ok)
+		}
+	}
+	// Third execution: nothing is left to do.
+	if err := resumeBatch(t, cfg, dir); err != nil {
+		t.Fatalf("third execution: %v, want nothing left to do", err)
+	}
+	if log := readFile(t, filepath.Join(dir, "run.log")); !strings.Contains(log, " bucket=ab skipped\n") {
+		t.Errorf("the third execution does not skip the finished bucket:\n%s", log)
+	}
+}
+
+// TestResumeScansABucketNotReachedYetWithTheRunsPrefix — a bucket the
+// first execution did not reach is scanned from the beginning when the
+// run is finished, with the prefix the run started with.
+func TestResumeScansABucketNotReachedYetWithTheRunsPrefix(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{"ab": {}, "cd": {"p/k1": "under p", "q/k2": "under q"}, "ef": {}})
+	dir := t.TempDir()
+	startRun(t, dir, "p/")
+	put(t, filepath.Join(dir, "ab", listCheckpointName), "")
+	if err := resumeBatch(t, batchConfig(f, dir), dir); err != nil {
+		t.Fatalf("resumeBatch: %v", err)
+	}
+	if got, want := readFile(t, filepath.Join(dir, "cd", "_unknown", "ok_objects.txt")), row("cd", "p/k1", "under p"); got != want {
+		t.Errorf("ok_objects.txt = %q, want only the object under p/: %q", got, want)
+	}
+}
+
+// TestResumeRefusesADirectoryThatIsNotAScanRun — -resume-dir is given a
+// directory that is not one of a scan run: the error says so and nothing
+// in the directory is touched.
+func TestResumeRefusesADirectoryThatIsNotAScanRun(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	put(t, filepath.Join(dir, "list_checkpoint.txt"), "discovered\x1f\n")
+	err := runScanBatch(batchConfig(f, t.TempDir()), "", "", dir, "", io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "not the output directory of a scan run") {
+		t.Fatalf("runScanBatch error = %v, want one that says the directory is not a scan run's", err)
+	}
+	// The directory of one bucket has a run.log too, without the accounts.
+	bucketDir := t.TempDir()
+	put(t, filepath.Join(bucketDir, "run.log"), "2026/12/19 10:30:00 === config ===\n")
+	put(t, filepath.Join(bucketDir, listCheckpointName), "discovered\x1f\n")
+	if err := runScanBatch(batchConfig(f, t.TempDir()), "", "", bucketDir, "", io.Discard, io.Discard); err == nil ||
+		!strings.Contains(err.Error(), "not the output directory of a scan run") {
+		t.Fatalf("runScanBatch on a bucket's directory: error = %v, want one that says it is not a scan run's", err)
+	}
+	if got := readFile(t, filepath.Join(bucketDir, listCheckpointName)); got != "discovered\x1f\n" {
+		t.Errorf("the refused directory was changed: list_checkpoint.txt = %q", got)
+	}
+	if keys := f.keysOf("ab"); len(keys) != 0 {
+		t.Errorf("a refused directory made the tool send %d requests", len(keys))
+	}
+}
+
+// TestResumeReportsABucketRefusedWith500AndGoesOn — a 500 on the check of
+// a bucket is an answer: the bucket is reported as not scanned and the run
+// goes on with the next bucket.
+func TestResumeReportsABucketRefusedWith500AndGoesOn(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	f.failHEAD["cd"] = true
+	dir := t.TempDir()
+	startRun(t, dir, "")
+	put(t, filepath.Join(dir, "ab", listCheckpointName), "")
+	put(t, filepath.Join(dir, "ef", listCheckpointName), "")
+	if err := resumeBatch(t, batchConfig(f, dir), dir); err == nil {
+		t.Fatal("resumeBatch returned no error although a bucket was not scanned")
+	}
+	log := readFile(t, filepath.Join(dir, "run.log"))
+	if !strings.Contains(log, " bucket=cd not_scanned err=") || !strings.Contains(log, " buckets=3 ok=2 not_ok=1\n") {
+		t.Errorf("the bucket refused with 500 is not reported as not scanned:\n%s", log)
+	}
+}
+
+// TestResumeDropsATornRowOfTheFailuresFile — the last row of a failures
+// file may be half-written when the process was killed: it has no
+// newline. It is left out of the recheck's list, and the bucket's log
+// says so.
+func TestResumeDropsATornRowOfTheFailuresFile(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{"ab": {"k1": "one"}, "cd": {}, "ef": {}})
+	dir := t.TempDir()
+	startRun(t, dir, "")
+	ab := filepath.Join(dir, "ab")
+	put(t, filepath.Join(ab, listCheckpointName), "")
+	put(t, filepath.Join(ab, checkFailedName), row("ab", "k1", "one")+"ab\x1fk2\x1f0123")
+	if err := resumeBatch(t, batchConfig(f, dir), dir); err != nil {
+		t.Fatalf("resumeBatch: %v", err)
+	}
+	if got, want := readFile(t, filepath.Join(ab, checkListName)), row("ab", "k1", "one"); got != want {
+		t.Errorf("check_list.txt = %q, want only the whole row: %q", got, want)
+	}
+	if !strings.Contains(readFile(t, filepath.Join(ab, "run.log")), "torn row") {
+		t.Errorf("the bucket's run.log does not say that a torn row was dropped:\n%s", readFile(t, filepath.Join(ab, "run.log")))
+	}
+}
+
+// TestResumeTreatsARecheckCheckpointWithoutAListAsNoRecheck — a
+// check_checkpoint.txt whose list is gone says nothing about a recheck in
+// progress; a bucket that holds only that is finished.
+func TestResumeTreatsARecheckCheckpointWithoutAListAsNoRecheck(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	startRun(t, dir, "")
+	ab := filepath.Join(dir, "ab")
+	put(t, filepath.Join(ab, listCheckpointName), "")
+	put(t, filepath.Join(ab, checkCheckpointName), "3\n")
+	if err := resumeBatch(t, batchConfig(f, dir), dir); err != nil {
+		t.Fatalf("resumeBatch: %v", err)
+	}
+	if keys := f.keysOf("ab"); len(keys) != 0 {
+		t.Errorf("the bucket was asked for %d requests; it should be left alone", len(keys))
 	}
 }

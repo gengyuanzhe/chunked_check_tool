@@ -198,43 +198,230 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 //
 // A fresh run scans the bucket from the beginning: the results an earlier
 // run left in the bucket's directory are removed first, since everything
-// in them is produced again. When the storage answers the check of the
-// bucket with a refusal, the bucket is not scanned and the run goes on
-// (statusNotScanned); when it gives no answer, the error is returned and
-// the run stops, as every bucket would meet the same.
+// in them is produced again. A run that is being finished goes on from
+// where the bucket's directory says the bucket stopped (see
+// finishBucketInRun).
+//
+// When the storage answers the check of a bucket with a refusal, the
+// bucket is not scanned and the run goes on (statusNotScanned); when it
+// gives no answer, the error is returned and the run stops, as every
+// bucket would meet the same.
 func scanBucketInRun(cfg *Config, bucket, prefix, dir string, resume bool, cfgPath string, stdout, stderr io.Writer) (bucketResult, error) {
 	bcfg := cfg.forBucket(bucket)
 	bucketDir := filepath.Join(dir, bucket)
-	// The bucket's results go into its own directory: to the scan it is
-	// what output_dir is to a scan of one bucket.
+	// The bucket's results go into its own directory: to a scan of the
+	// bucket it is what output_dir is to a scan of one bucket on its own.
 	bcfg.OutputDir = bucketDir
+	if resume {
+		return finishBucketInRun(bcfg, bucket, prefix, bucketDir, cfgPath, stdout, stderr)
+	}
 	res := bucketResult{Bucket: bucket}
-	if !resume {
-		if err := os.MkdirAll(bucketDir, 0755); err != nil {
-			return res, fmt.Errorf("mkdir output: %w", err)
-		}
-		if err := clearBucketResults(bucketDir); err != nil {
-			return res, err
-		}
+	if err := os.MkdirAll(bucketDir, 0755); err != nil {
+		return res, fmt.Errorf("mkdir output: %w", err)
+	}
+	if err := clearBucketResults(bucketDir); err != nil {
+		return res, err
 	}
 	snap, err := scanWithBucketLog(bcfg, bucket, prefix, "", "", bucketDir, cfgPath, stdout, stderr)
 	if err != nil {
-		if extractHTTPStatusCode(err) != 0 {
-			res.Status, res.Err = statusNotScanned, err
-			return res, nil
+		return scanStopped(res, err)
+	}
+	return withScanNumbers(bcfg, res, snap, bucketDir), nil
+}
+
+// finishBucketInRun is one execution's work on one bucket of a run that is
+// being finished with -resume-dir. One execution moves a bucket forward by
+// at most one round of each kind; failures that appear in a round wait for
+// the next execution, because some never go away (a deleted object fails
+// every check) and an execution has to end.
+//
+//  1. A bucket that is finished (scanBucketDone) is skipped.
+//  2. The listing needs nothing more when the checkpoint is an empty
+//     file. A checkpoint that can be read continues the listing. Without a
+//     usable checkpoint the bucket is listed from the beginning, after the
+//     results of the earlier attempt are removed: the scan produces all of
+//     them again.
+//  3. The objects whose check failed before this execution get a recheck
+//     round of their own, unless one is in progress: their rows become
+//     check_list.txt and leave the failures files, which fixes what this
+//     round covers.
+//  4. The listing of step 2, when there is one.
+//  5. The recheck that is in progress, started in step 3 or earlier.
+//  6. Whether the bucket is finished now.
+//
+// Step 3 comes before step 4 on purpose: an object that fails its check
+// while step 4 lists lands in check_failed.txt after the earlier rows were
+// taken, so it is not checked again in this execution.
+func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, stdout, stderr io.Writer) (bucketResult, error) {
+	res := bucketResult{Bucket: bucket}
+	if scanBucketDone(bucketDir) {
+		res.Status = statusSkipped
+		return res, nil
+	}
+	listed := checkpointEmpty(bucketDir)
+	fromTheBeginning := false
+	if !listed && !checkpointUsable(bucketDir, bcfg) {
+		fromTheBeginning = true
+	}
+	if !fromTheBeginning {
+		// The rows of list_failed.txt name directories that the checkpoint
+		// lists again, or that the listing rediscovers. Left in place they
+		// would mix with this round's failures and be retried once more.
+		if err := os.Remove(filepath.Join(bucketDir, listFailedName)); err != nil && !os.IsNotExist(err) {
+			return res, err
 		}
-		return res, err
+		if !recheckInProgress(bucketDir) {
+			if err := startRecheckRound(bucketDir); err != nil {
+				return res, err
+			}
+		}
 	}
-	mode := ModeListOnly
-	if bcfg.IsCheck {
-		mode = ModeListCheck
+	if !listed {
+		if fromTheBeginning {
+			if err := os.MkdirAll(bucketDir, 0755); err != nil {
+				return res, fmt.Errorf("mkdir output: %w", err)
+			}
+			if err := clearBucketResults(bucketDir); err != nil {
+				return res, err
+			}
+		}
+		resumeList := ""
+		if !fromTheBeginning {
+			resumeList = bucketDir
+		}
+		snap, err := scanWithBucketLog(bcfg, bucket, prefix, "", resumeList, bucketDir, cfgPath, stdout, stderr)
+		if err != nil {
+			return scanStopped(res, err)
+		}
+		res = withScanNumbers(bcfg, res, snap, bucketDir)
 	}
-	res.Scan, res.ScanMode = &snap, mode
+	if !fromTheBeginning && recheckInProgress(bucketDir) {
+		snap, err := recheckWithBucketLog(bcfg, bucket, bucketDir, cfgPath, stdout, stderr)
+		if err != nil {
+			return scanStopped(res, err)
+		}
+		res.Recheck = &snap
+	}
 	res.Status = statusFailed
 	if scanBucketDone(bucketDir) {
 		res.Status = statusOK
 	}
 	return res, nil
+}
+
+// withScanNumbers records the numbers of a scan the execution ran.
+func withScanNumbers(bcfg *Config, res bucketResult, snap StatsSnapshot, bucketDir string) bucketResult {
+	res.Scan, res.ScanMode = &snap, ModeListOnly
+	if bcfg.IsCheck {
+		res.ScanMode = ModeListCheck
+	}
+	res.Status = statusFailed
+	if scanBucketDone(bucketDir) {
+		res.Status = statusOK
+	}
+	return res
+}
+
+// scanStopped sorts out an error that ended a scan or a recheck before it
+// did anything: a refusal from the storage leaves the bucket not scanned
+// and the run goes on; anything else stops the run.
+func scanStopped(res bucketResult, err error) (bucketResult, error) {
+	if extractHTTPStatusCode(err) != 0 {
+		res.Status, res.Err = statusNotScanned, err
+		return res, nil
+	}
+	return res, err
+}
+
+// checkpointEmpty reports whether the bucket's list_checkpoint.txt exists
+// and is empty: the listing found nothing left to do, and wrote so after
+// the results were on disk.
+func checkpointEmpty(bucketDir string) bool {
+	fi, err := os.Stat(filepath.Join(bucketDir, listCheckpointName))
+	return err == nil && fi.Size() == 0
+}
+
+// checkpointUsable reports whether the bucket's list_checkpoint.txt can
+// seed a scan: it exists, is not empty, and every line of it reads. The
+// same reading that a -resume-list run does tells it, on a lister that is
+// thrown away.
+func checkpointUsable(bucketDir string, cfg *Config) bool {
+	l := NewLister(NewQueue(), nil, nil, cfg)
+	_, err := seedFromJournal(filepath.Join(bucketDir, listCheckpointName), l)
+	return err == nil
+}
+
+// startRecheckRound begins a recheck of the objects whose check failed:
+// the rows of check_failed.txt and mp_check_failed.txt become the recheck's
+// list, and the two files are removed, so that what fails from now on is
+// told apart from what failed before. putRunList writes the list: it also
+// removes the checkpoint of the recheck before, which names a row of that
+// recheck's list and would send this one past its own first rows. Nothing
+// happens when neither file holds a row.
+func startRecheckRound(bucketDir string) error {
+	var failures []string
+	for _, name := range []string{checkFailedName, mpCheckFailedName} {
+		if fi, err := os.Stat(filepath.Join(bucketDir, name)); err == nil && fi.Size() > 0 {
+			failures = append(failures, name)
+		}
+	}
+	if len(failures) == 0 {
+		return nil
+	}
+	err := putRunList(bucketDir, checkRunFiles, func(w *bufio.Writer) error {
+		for _, name := range failures {
+			if err := copyWholeRows(w, filepath.Join(bucketDir, name), bucketDir); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, name := range failures {
+		if err := os.Remove(filepath.Join(bucketDir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// copyWholeRows writes the lines of the file at path to w. A last line
+// without a newline is left out: it was being written when the process
+// stopped, and half a row names no object. The bucket's log says so.
+func copyWholeRows(w *bufio.Writer, path, bucketDir string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 1<<20)
+	for {
+		line, err := r.ReadString('\n')
+		if errors.Is(err, io.EOF) {
+			if len(line) > 0 {
+				noteInBucketLog(bucketDir, "%s ends with a torn row (it has no newline; the process stopped while writing it); the row is left out of the recheck", filepath.Base(path))
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := w.WriteString(line); err != nil {
+			return err
+		}
+	}
+}
+
+// noteInBucketLog writes one line, with the time, to the bucket's run.log.
+func noteInBucketLog(bucketDir, format string, args ...any) {
+	f, err := os.OpenFile(filepath.Join(bucketDir, "run.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s "+format+"\n", append([]any{logTime()}, args...)...)
 }
 
 // scanWithBucketLog scans one bucket with its own run.log open: the
@@ -253,6 +440,23 @@ func scanWithBucketLog(bcfg *Config, bucket, prefix, listFile, resumeList, bucke
 	defer log.SetOutput(os.Stderr)
 	printConfig(bucketOut, cfgPath, bcfg, bucket, prefix, listFile, "", "", resumeList, "", "", runLogPath)
 	return scanBucket(bcfg, bucket, prefix, listFile, resumeList, bucketOut)
+}
+
+// recheckWithBucketLog is scanWithBucketLog for the recheck of the objects
+// whose check failed: the recheck of the bucket's directory goes on from
+// its own checkpoint, or starts at its first row when it has none.
+func recheckWithBucketLog(bcfg *Config, bucket, bucketDir, cfgPath string, stdout, stderr io.Writer) (StatsSnapshot, error) {
+	runLogPath := filepath.Join(bucketDir, "run.log")
+	runLog, err := os.OpenFile(runLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return StatsSnapshot{}, fmt.Errorf("open %s: %w", runLogPath, err)
+	}
+	defer runLog.Close()
+	bucketOut := io.MultiWriter(stdout, runLog)
+	log.SetOutput(io.MultiWriter(stderr, runLog))
+	defer log.SetOutput(os.Stderr)
+	printConfig(bucketOut, cfgPath, bcfg, bucket, "", "", "", "", "", bucketDir, "", runLogPath)
+	return checkFileBucket(bcfg, bucket, "", bucketDir, bucketOut)
 }
 
 // scanBucketDone reports whether the bucket in bucketDir is finished:
