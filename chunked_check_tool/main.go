@@ -225,6 +225,26 @@ func preflightProbeEndpoint(cfg *Config, bucket, ep string) error {
 	return nil
 }
 
+// run scans one bucket, or hands the bucket to the recheck or the backup
+// when checkFile or backupFile is set (see runCheckFile and runBackup). It
+// returns only the scan's error; the numbers of the scan come from
+// scanBucket, which it calls.
+func run(cfg *Config, bucket, prefix, listFile, checkFile, backupFile, resumeList string, stdout io.Writer) error {
+	// The file flags are taken in the order the usage lists them. The
+	// -check-file mode has a pipeline of its own, one that works through a
+	// list and keeps a checkpoint of it; see runCheckFile.
+	if checkFile != "" {
+		return runCheckFile(cfg, bucket, checkFile, "", stdout)
+	}
+	// Backup mode: an entirely separate pipeline (HEAD + type gate + relay);
+	// see runBackup. Dispatched before any list/check wiring.
+	if backupFile != "" {
+		return runBackup(cfg, bucket, backupFile, "", stdout)
+	}
+	_, err := scanBucket(cfg, bucket, prefix, listFile, resumeList, stdout)
+	return err
+}
+
 // run wires Output, Stats, Lister, and Checker workers together.
 //
 // The process installs no signal handler: a Ctrl-C or kill ends it at once,
@@ -243,25 +263,18 @@ func preflightProbeEndpoint(cfg *Config, bucket, ep string) error {
 //
 // The list workers start after seeding and the first journal snapshot; the
 // reasons are at the call site.
-func run(cfg *Config, bucket, prefix, listFile, checkFile, backupFile, resumeList string, stdout io.Writer) error {
-	// The file flags are taken in the order the usage lists them. The
-	// -check-file mode has a pipeline of its own, one that works through a
-	// list and keeps a checkpoint of it; see runCheckFile.
-	if checkFile != "" {
-		return runCheckFile(cfg, bucket, checkFile, "", stdout)
-	}
-	// Backup mode: an entirely separate pipeline (HEAD + type gate + relay);
-	// see runBackup. Dispatched before any list/check wiring.
-	if backupFile != "" {
-		return runBackup(cfg, bucket, backupFile, "", stdout)
-	}
+// scanBucket is the scan of one bucket: the listing and the checking of
+// what it lists. It returns the numbers of the scan, the ones its summary
+// prints, for the log of a run over several buckets; a scan that stops
+// before it produces any returns none.
+func scanBucket(cfg *Config, bucket, prefix, listFile, resumeList string, stdout io.Writer) (StatsSnapshot, error) {
 
 	// Preflight: verify every endpoint and the bucket before starting. Catches
 	// wrong AK/SK (403), wrong endpoint (connection refused / 5xx), and
 	// non-existent bucket (404) up front instead of silently failing every
 	// request.
 	if err := preflightCheck(cfg, bucket); err != nil {
-		return err
+		return StatsSnapshot{}, err
 	}
 
 	// The per-node slow-worker table, shared by every worker's slow mode and
@@ -280,7 +293,7 @@ func run(cfg *Config, bucket, prefix, listFile, checkFile, backupFile, resumeLis
 
 	out, err := NewOutput(cfg, bucket, FileInputNone)
 	if err != nil {
-		return fmt.Errorf("output: %w", err)
+		return StatsSnapshot{}, fmt.Errorf("output: %w", err)
 	}
 	stats := NewStats()
 	stats.SetLatencyWindow(time.Duration(cfg.LatencyWindowSec) * time.Second)
@@ -481,7 +494,7 @@ func run(cfg *Config, bucket, prefix, listFile, checkFile, backupFile, resumeLis
 	}
 	stats.SetTotalDuration(time.Since(start))
 	stats.PrintSummary(stdout, mode)
-	return seedErr
+	return stats.Snapshot(), seedErr
 }
 
 // newWorker builds a per-worker S3API bound to one node, chosen by
@@ -652,16 +665,27 @@ func objChCapacity(cfg *Config) int {
 // checkpoint, the rows that run did not handle, and the work goes on from
 // there. Either way the run keeps a checkpoint of its own, so it can be
 // resumed in turn. Exactly one of checkFile and resumeCheck is set.
+// runCheckFile is the recheck of one bucket, -check-file or -resume-check,
+// and returns only its error. The numbers of the recheck come from
+// checkFileBucket, which it calls.
 func runCheckFile(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.Writer) error {
+	_, err := checkFileBucket(cfg, bucket, checkFile, resumeCheck, stdout)
+	return err
+}
+
+// checkFileBucket drives the -check-file and -resume-check modes and
+// returns the numbers of the recheck, the ones its summary prints. A
+// recheck that stops before it produces any returns none.
+func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.Writer) (StatsSnapshot, error) {
 	if err := preflightCheck(cfg, bucket); err != nil {
-		return err
+		return StatsSnapshot{}, err
 	}
 	if resumeCheck != "" {
 		// Checked before this run opens its result files. With
 		// output_dir_timestamp: false they are the previous run's files, and
 		// a run that cannot resume has to leave them as they are.
 		if _, err := os.Stat(filepath.Join(resumeCheck, checkRunFiles.list)); err != nil {
-			return fmt.Errorf("resume check: %s has no %s (it is not the result directory of a check-file run, or that run was killed before its list was in place; start again with -check-file)", resumeCheck, checkRunFiles.list)
+			return StatsSnapshot{}, fmt.Errorf("resume check: %s has no %s (it is not the result directory of a check-file run, or that run was killed before its list was in place; start again with -check-file)", resumeCheck, checkRunFiles.list)
 		}
 	}
 	// The per-node slow-worker table, shared by the check workers' slow modes
@@ -670,7 +694,7 @@ func runCheckFile(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.
 	nodes := newNodeStatus(cfg.Endpoints)
 	out, err := NewOutput(cfg, bucket, FileInputCheckFile)
 	if err != nil {
-		return fmt.Errorf("output: %w", err)
+		return StatsSnapshot{}, fmt.Errorf("output: %w", err)
 	}
 	stats := NewStats()
 	stats.SetLatencyWindow(time.Duration(cfg.LatencyWindowSec) * time.Second)
@@ -687,13 +711,13 @@ func runCheckFile(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.
 		listRows, checkpoint, remaining, err := writeResumeList(resumeCheck, cfg.OutputDir, checkRunFiles)
 		if err != nil {
 			out.Close()
-			return fmt.Errorf("resume check: %w", err)
+			return StatsSnapshot{}, fmt.Errorf("resume check: %w", err)
 		}
 		log.Printf("check: resume from %s: %d rows in its list, checkpoint after row %d, %d rows to check", resumeCheck, listRows, checkpoint, remaining)
 	default:
 		if err := copyRunList(checkFile, cfg.OutputDir, checkRunFiles); err != nil {
 			out.Close()
-			return fmt.Errorf("copy the check list to %s: %w", listPath, err)
+			return StatsSnapshot{}, fmt.Errorf("copy the check list to %s: %w", listPath, err)
 		}
 	}
 
@@ -753,7 +777,7 @@ func runCheckFile(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.
 	}
 	stats.SetTotalDuration(time.Since(start))
 	stats.PrintSummary(stdout, ModeCheckFile)
-	return srcErr
+	return stats.Snapshot(), srcErr
 }
 
 // uploadBackupList archives the run's list into the backup bucket under

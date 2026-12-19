@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -223,4 +224,29 @@ func (s *Stats) PrintSummary(w io.Writer, mode RunMode) {
 		fmt.Fprintf(w, "list_failed: %d\n", snap.ListFailed)
 		fmt.Fprintf(w, "journal_snapshot_failed: %d\n", snap.JournalSnapshotFailed)
 	}
+}
+
+// snapshotValues writes a snapshot's numbers as name=value pairs on one
+// line, total_sec last. It is the form the log of a run over several
+// buckets uses (batch.go): every number is one the summary of the same
+// mode prints, under the same name. The numbers belong to the one run
+// that produced the snapshot; nothing is added up over several runs.
+func snapshotValues(snap StatsSnapshot, mode RunMode) string {
+	var b strings.Builder
+	switch mode {
+	case ModeListCheck:
+		fmt.Fprintf(&b, "list_all=%d list_obj=%d list_mp=%d list_calls=%d get_calls=%d ok_obj=%d corrupt_obj=%d ok_mp=%d corrupt_mp=%d list_failed=%d list_parse_failed=%d check_failed=%d mp_check_failed=%d journal_snapshot_failed=%d",
+			snap.ListedAll, snap.ListedObjects, snap.ListedMp, snap.ListCalls, snap.GetCalls,
+			snap.OkObjects, snap.CorruptedObjects, snap.OkMp, snap.CorruptedMp,
+			snap.ListFailed, snap.ListParseFailed, snap.CheckFailed, snap.MpCheckFailed, snap.JournalSnapshotFailed)
+	case ModeListOnly:
+		fmt.Fprintf(&b, "list_all=%d list_obj=%d list_mp=%d list_calls=%d list_failed=%d journal_snapshot_failed=%d",
+			snap.ListedAll, snap.ListedObjects, snap.ListedMp, snap.ListCalls, snap.ListFailed, snap.JournalSnapshotFailed)
+	case ModeCheckFile:
+		fmt.Fprintf(&b, "read=%d list_failed=%d get_calls=%d ok_obj=%d corrupt_obj=%d ok_mp=%d corrupt_mp=%d check_failed=%d mp_check_failed=%d parse_failed=%d",
+			snap.ReadLines, snap.ListFailed, snap.GetCalls, snap.OkObjects, snap.CorruptedObjects,
+			snap.OkMp, snap.CorruptedMp, snap.CheckFailed, snap.MpCheckFailed, snap.ParseFailed)
+	}
+	fmt.Fprintf(&b, " total_sec=%.2f", snap.TotalSec)
+	return b.String()
 }
