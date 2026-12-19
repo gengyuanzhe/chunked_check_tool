@@ -38,7 +38,7 @@
 
 - 结果文件不改动，里面的行仍然不带 owner。
 - 带六个单桶参数的运行（`-list-file`、`-check-file` 等）不写这个文件。它们的结果直接写在 `output_dir` 下，没有「每个桶的结果目录」这一层。
-- 列表里只有有目录的 owner。默认配置（`is_success_log: false`）下，对象全部正常的 owner 没有目录，所以不在列表里；`is_success_log: true` 时，有正常对象的 owner 都有目录。
+- 列表里只有有目录的 owner，在列表里不说明这个 owner 的对象有问题。默认配置（`is_success_log: false`、`multipart_check_mode: 0`）下正常的普通对象不记录、多段对象都记在 `mp.txt` 里，所以对象全部是正常的普通对象的 owner 没有目录，不在列表里；有多段对象的 owner 有目录，在列表里。`is_success_log: true` 时，有正常普通对象的 owner 都有目录。
 
 ## 没验证的
 

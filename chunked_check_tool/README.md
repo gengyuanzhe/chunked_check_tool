@@ -267,7 +267,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 
 ## 输出
 
-全部以 append 模式打开。目录结构（`output_dir_timestamp=true`（默认）时目录名为 `<output_dir>_<YYYYMMDD_HHMMSS>`，如 `./out` → `./out_20260908_175201`；`false` 时即 `output_dir` 本身）。扫描运行（多个桶）时，这个目录是运行目录：里面多一层以桶名命名的子目录，下面这些文件在每个桶的子目录里，运行目录本身只有 `run.log` 和 `prefix.txt`（见「多个桶的扫描与补完」）。带六个单桶参数运行时，这些文件直接在 `output_dir` 下：
+全部以 append 模式打开。目录结构（`output_dir_timestamp=true`（默认）时目录名为 `<output_dir>_<YYYYMMDD_HHMMSS>`，如 `./out` → `./out_20260908_175201`；`false` 时即 `output_dir` 本身）。扫描运行（多个桶）时，这个目录是运行目录：里面多一层以桶名命名的子目录，下面这些文件在每个桶的子目录里，运行目录本身只有 `run.log`、`prefix.txt` 和 `ownerIds.txt`（见「多个桶的扫描与补完」）。带六个单桶参数运行时，这些文件直接在 `output_dir` 下：
 
 ```
 <output_dir>/
@@ -375,7 +375,7 @@ out_20261219_103000/
 
 - 去重，按字符串顺序排列，所以 `_unknown` 排在小写字母开头的 ownerId 前面。
 - 每个子目录都算，不管里面有没有结果文件。`_unknown` 也在其中，它放的是 Owner.ID 为空的对象。
-- 默认配置（`is_success_log: false`）不记录正常的对象，所以对象全部正常的 owner 没有目录，也不在这个文件里。
+- 这个文件不等于「有问题的 owner」。默认配置（`is_success_log: false`、`multipart_check_mode: 0`）不记录正常的普通对象，多段对象都记在 `mp.txt` 里。所以对象全部是正常的普通对象的 owner 不在文件里，有多段对象的 owner 在文件里。把 `is_success_log` 设为 `true`，有正常普通对象的 owner 也会出现在文件里。
 - 每次执行走到最后都重写这个文件。带 `-bkt` 时只列这一个桶的；用 `-resume-dir` 补完所有桶之后，列的是这次运行里所有桶的目录。
 - 运行中途停下时不写，文件保持原样。
 
