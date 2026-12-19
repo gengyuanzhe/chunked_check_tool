@@ -65,7 +65,7 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
 | `s3client.go` | `S3API` 接口、`S3Client`（`awsS3API` 接口包装 `*s3.Client`，LIST 只发 V1）、`PutObjectLocal`（归档流式上传，>16MiB 自动分段 multipart）/`PutObjectStream`（中转流式上传，`withUnsignedPayload`）的双流式设计（**任何路径不整文件缓冲**）。worker 绑定节点：每个 worker 一个 client、绑定的节点整轮不变，失败的请求**原样返回给调用方**（不重试、不换节点），由调用方写 `list_failed`/`check_failed`/`backup_failed`。**请求在途上报**（进度行的 `inflight`，见不变量 28）：`SetActivity` 给客户端挂上所属 worker 的 `workerSlot`，之后 `c.api` 是 `tracedAPI`——`awsS3API` 的 8 个方法在它里面逐个列出，每个请求发出时写 `slot.req`、返回（成功或失败）时清零。`NewAWSClient` 在 `http.Transport` 上绑 `DialContext`（`dial_timeout`，默认 10s 兜底黑洞 IP）和 `ResponseHeaderTimeout`（`response_header_timeout`，默认 30s，0 = 不限时；transport 级的设置，对所有请求生效。**它是 LIST、HEAD、GET 唯一的超时**：2026-12-02 起这几个读请求在代码里没有自己的超时——此前 HEAD 和 GET 各带一个 30 秒的 ctx 超时，配了 12 秒的 `response_header_timeout` 也要 30 秒才放弃（实测），用户要求三者共用这一个配置后删掉。`TestReadsCarryNoTimeoutOfTheirOwn` 用 `go/parser` 检查这些函数里没有 `WithTimeout`/`WithDeadline`。这一组钉子 2026-12-02 用 8 处故意改坏验过，全部被抓住），TLS 握手固定 10 秒（`tlsHandshakeTimeout`，不可配置；2026-12-02 补上——自建的 transport 不带 SDK 默认的 10 秒，此前 `https` 下握手卡死没有任何超时）；所有 s3 client 构造（`newWorker`——worker client 和归档上传的 client、preflight）共用这三项。**每次超时要乘 3**：SDK 自己对同一次请求最多尝试 3 次（`retry` 包的 `DefaultMaxAttempts`），节点不应答时每次尝试到 `response_header_timeout` 被切断，一次请求要到约 3 倍之后才报错，报错原样返回给调用方（2026-12-02 实测：`response_header_timeout: 2` 的 LIST 对不应答的节点发了 3 个请求、6.1 秒后报 `exceeded maximum number of attempts`）。回归钉：`TestNewAWSClientCapsTheTLSHandshake`、`TestListPageTimesOutOnANodeThatNeverAnswers`。**wire 层**：`wireDecoder`（`encoding_type_url` 开时 `QueryUnescape` 出口解码，失败 warn 一次到 `listLogger`，保留原值 best-effort）、`encodingTypeURL()`/`SetLoggers()`（debug=list-page req/resp/err，list=warn 信号，两者 nil 安全）。NextMarker 与 Contents key 回退两个 next 源都出口解码。`listPageOnce` 三个 Debug 点：req（marker/delim/maxKeys）、err（req_id + 完整 err）、resp（next/truncated/nContents/nCP）。测试替身在各自 _test.go：`FakeS3`（fakes3_test.go，S3API 级）、`fakeCore`（s3client_v1_test.go，awsS3API 级）、`scriptedS3`（lister_test.go） |
 | `lister.go` | `Lister`（无 `s3` 字段；`Run`/`processPrefix` 接 `s3` 参数；`Run` 的 `act *workerPool` 非空时在该 worker 取出目录时 `begin`、目录做完时 `end`，供进度行数活跃的 lister，见不变量 28；`Run` 里 `newSlowMode` 给该 worker 建慢速模式——取目录之前 `slow.wait()`、`processPrefix` 的错误喂 `slow.failed`（404 先经 `slowModeErr` 滤掉），`SetNodeStatus` 注入共享节点表，见不变量 10）、无界队列 BFS、`inflight` atomic 计数、`recordListFailure`（记录未完成页的游标，见不变量 20）、`listedPages`（`-resume-list` 轮的小表，键是「前缀、页起始 marker、页结束 marker」：两头都对得上的页重列时子目录不入队，见不变量 20）；目录被 worker 取走时经 `Queue.Pop` 的回调（`onStart`）登记进进度表；`checkShortResponse` 包级函数（IsTruncated 且 entries<max_keys 告警，见不变量 23） |
 | `journal.go` | journal 的写入半边：`JournalTracker` 进度表（只放「已取出、没做完」的目录：`StartPrefix` 取出时登记、`RegisterPage` 整页登记对象数和这一页自己的起始 marker、`Terminal`/`MarkPaginationDone` 完成即删、`Snapshot` 复制）、行格式（`parseJournalLine`/`formatJournalEvent`：`discovered`/`cursor`/`listed`，旧 `done` 行报错）、`writeJournalSnapshot`（锁队列 → 复制进度表 → `FlushAndSync` → 写 `list_checkpoint.txt.tmp` → fsync → 改名覆盖，每次整体覆盖）、`StartJournalCheckpoints`/`JournalRunner.Stop`（第一份同步写，之后按间隔，`Stop` 时写最后一份），见不变量 20 |
-| `journal_resume.go` | journal 的读取半边：`seedFromJournal` 逐行读快照，目录行（`discovered`/`cursor`）入队，`listed` 行进 `Lister.listedPages`，不建全量表；任何读错误（打不开、残行、坏行、没有目录行）都报错——什么都不扫、不写快照，见不变量 20 |
+| `journal_resume.go` | journal 的读取半边：`seedFromJournal` 逐行读快照，目录行（`discovered`/`cursor`）入队，`listed` 行进 `Lister.listedPages`，不建全量表；任何读错误（打不开、残行、坏行、没有目录行）都报错——什么都不扫、不写快照，见不变量 20。读文件的循环是 `forEachJournalRow`（逐行读、检查最后一行完整、把每一行交给回调），`seedFromJournal` 用它来排队，`batch.go` 的 `checkpointUsable` 用同一个函数只读不排队 |
 | `resume_list.go` | `-list-file` 模式：`parseResumeListLine` 解析 `\x1f` 分隔行（`splitEscaped2` 在第一个 `\x1f` 切分，每段 `QueryUnescape`）、`readResumeList` 逐行解析+违约分流（whitespace-only 行/无效 %XX → parse_failed；正常 → entries）。**空行 `""` 是合法条目**（根 prefix 第一页失败，prefix=="", marker==""），不丢——否则用户没配 `-prefix` 时第一页 LIST 失败的 run 无法 resume |
 | `checker.go` | `Checker`（不持 ctx；探测用 `context.Background()`，读请求没有自己的超时，只受 `response_header_timeout` 约束，见不变量 12）；`Handle` 每条路径带 `nodeVerdict` 和错误返回（见不变量 10：请求出错且不是 404 → `nodeFailed` 带该错误；404、干净、损坏 → `nodeAnswered`；空对象、没有 offsets 的多段对象这类**不发请求**就落定的路径 → `nodeUntested`——`-check-file` 的行先 HEAD，HEAD 应答后的所有路径都算 `nodeAnswered`），`runWorker` 按 verdict 喂 slow mode、`isNormalETag`（严格 32 位小写 hex）、`chunkSigRe`/`trailerRe`/`chunkSizeLineRe`（三条判定规则，也是代码里那一组正则的三个字段名；配置可用 `chunk_sig_regex`/`trailer_regex`/`chunk_size_line_regex` 替换，`LoadConfig` 编译一份留在 `Config` 里、`cfg.patterns()` 取用，见不变量 16）、`runProbes`/`buildProbesStatic`（探测矩阵）；`extractHTTPStatusCode`/`extractS3Code`/`extractRequestID` 三个错误字段提取器（`errors.As` 到 `*awshttp.ResponseError`，nil 安全） |
 | `backup.go` | `BackupChecker`：HEAD → ETag 门（HEAD 的 ETag 必须等于行里的）→ 中转 → ETag 终验（**不探测**，见不变量 18）；`Handle` 每条路径带 `nodeVerdict` 和错误返回（见不变量 10：HEAD/中转的请求失败且不是 404 → `nodeFailed`；404、mismatch、ETag 终验失败、备份成功 → `nodeAnswered`；备份任务总先发 HEAD，没有 `nodeUntested` 路径），`runWorker` 按 verdict 喂 slow mode；relayRegular/relayMultipart 流式中转 |
@@ -82,7 +82,7 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
 | `stats.go` | atomic.Int64 计数器 + `StatsSnapshot` + `PrintSummary`（按 `RunMode` 分模式输出指标集；写入 stdout，被 `mwOut` tee 进 run.log）；`listLatency`/`getLatency` 两个 `*LatencyTracker`（LIST 和 GET 请求在当前周期内的耗时；`SetLatencyWindow(cfg.LatencyWindowSec)` 同时设置两者的周期长度，`AddListCall`/`AddGetCall` 各往里记一个样本），快照字段 `ListLatencyAvgMs`/`ListLatencyMaxMs`、`GetLatencyAvgMs`/`GetLatencyMaxMs`（进度行的 `list_avg_ms`/`list_max_ms`、`get_avg_ms`/`get_max_ms` 用它们）。耗时不保存从运行开始累计的值；汇总里也没有请求耗时，只有请求次数（`list_calls`/`get_calls`）和第一行的 `total_sec`（整轮运行的秒数）；`snapshotValues(snap, mode)` 把快照的数字写成一行 `名字=值`，`total_sec` 在最后，每个数字都和同一模式的汇总里的一样，供扫描运行的 `run.log` 用；数字只属于产生这份快照的那一次运行，不跨运行累加 |
 | `progress.go` | 进度行与 worker 活动表。`ProgressPrinter.Print`（按 `RunMode` 输出统计字段 + `(rate=N/s)` + 每个 worker 池的 `<name>_active=忙/总` + `nodes_ok=<正常>/<总数>` + 行尾 `q=pfx:N obj:N`（`QueueSnapshot`：等列举的目录数、等检查的对象数，来自 `SetQueueSnapshotProvider` 的回调；文件输入模式只有 `obj`；回调为 nil 时不打）；`ProgressPrinter` 自身不带锁——只有 ticker 这一个 goroutine 调 `Print`；有 worker 的请求在途达到点名阈值时紧跟一行 `  inflight: <name>-<i> (<时长>)`；整个输出一次 `Write`）、`workerSlot`/`workerPool`（每 worker 一行两个 `atomic.Int64`：`busy` = 1 手上有活、0 在等；`req` = 在途请求的发出时刻，0 表示没有；只有 worker 自己写、ticker 读）、`clockOrigin`/`monoNow`/`monoSince`（请求计时用的单调时钟 = `time.Since` 进程启动时刻）、`runProgressTicks`/`StartProgress`/`ProgressRunner.Stop`（独立的 ticker goroutine，每间隔打一行；`Stop` 等它退出才返回）、`QueueSnapshot`/`SetQueueSnapshotProvider`（行尾的 `q=pfx:N obj:N`；回调每个间隔调一次，不得阻塞——`Queue.Len` 不拿队列锁，journal 快照锁着队列写文件的那几秒进度行照打）、`SetNodeStatusProvider`（`nodes_ok=<正常>/<总数>`：没有被隔离的节点数/节点总数，来自共享节点表 `nodeStatus.Counts`，快照类型 `NodeStatus` 声明在 `slowmode.go`；四种模式都打，只给个数、绝不写节点地址——地址在 run.log 的隔离/恢复两行里；没配 provider 不打）、`perSecond`（上一行到这一行的进度速率）、`SetInflightAfter`（点名阈值，存在 `ProgressPrinter.inflightAfter`：默认 `defaultInflightThresholdSec` 秒，`run()`/`runBackup` 按 `inflight_threshold_sec` 设）。耗时字段都是**当前周期内**的，按请求类型命名：LIST 是 `list_avg_ms`/`list_max_ms`（两种扫描模式的进度行），GET 是 `get_avg_ms`/`get_max_ms`（扫描模式和 `-check-file` 的进度行；`-backup-file` 的进度行只有 `get_avg_ms`，这个模式不发 GET，恒为 0）。从运行开始累计的平均值不再打印（2026-12-02 起，见不变量 14）。详见不变量 28 |
 | `latency.go` | `LatencyTracker`：按固定长度的周期计量耗时，每个周期到期后重置，`Record(d)`/`Snapshot()`/`SetWindow(d)`，零值可用（1 分钟默认周期首用锁定）；LIST 和 GET 各一个，给进度行提供周期内的平均耗时和最长耗时（`list_avg_ms`/`list_max_ms`、`get_avg_ms`/`get_max_ms`） |
-| `batch.go` | 扫描运行（多个桶，不变量 31）：`runScanBatch`（按配置的顺序逐个桶处理，写运行目录的 `run.log`：`=== accounts ===`、`bucket=X start`、每个桶的结果行、按账户分组的汇总、`buckets=N ok=A not_ok=B`；有桶不是 `ok` 时返回写明补完命令的错误）、`scanBucketInRun`（新的运行：删掉桶目录里旧的结果后从头扫；存储拒绝访问记 `not_scanned`）、`finishBucketInRun`（`-resume-dir` 对一个桶的处理）、`scanBucketDone`（做完的三个条件）、`recheckInProgress`、`startRecheckRound`（用 `putRunList` 写新一轮重查的 `check_list.txt`）、`checkpointEmpty`/`checkpointUsable`（用 `seedFromJournal` 对一个临时 `Lister` 试读）、`clearBucketResults`、`isScanRunDir`、`writeScanPrefix`/`readScanPrefix`（`prefix.txt`）、`scanWithBucketLog`/`recheckWithBucketLog`（处理期间 `log` 包的输出写进桶自己的 `run.log`）、`bucketResult`（状态和 `scan`/`recheck` 两类数字行） |
+| `batch.go` | 扫描运行（多个桶，不变量 31）：`runScanBatch`（按配置的顺序逐个桶处理，写运行目录的 `run.log`：`=== accounts ===`、`bucket=X start`、每个桶的结果行、按账户分组的汇总、`buckets=N ok=A not_ok=B`；有桶不是 `ok` 时返回写明补完命令的错误）、`scanBucketInRun`（新的运行：删掉桶目录里旧的结果后从头扫；存储拒绝访问记 `not_scanned`）、`finishBucketInRun`（`-resume-dir` 对一个桶的处理）、`scanBucketDone`（做完的三个条件）、`recheckInProgress`、`startRecheckRound`（用 `putRunList` 写新一轮重查的 `check_list.txt`）、`checkpointEmpty`、`checkpointUsable`（`list_checkpoint.txt` 能否用来接着扫，不能时带原因；只读文件、不排队，和 `seedFromJournal` 共用读文件的 `forEachJournalRow`）、`clearBucketResults`、`isScanRunDir`、`writeScanPrefix`/`readScanPrefix`（`prefix.txt`）、`scanWithBucketLog`/`recheckWithBucketLog`（处理期间 `log` 包的输出写进桶自己的 `run.log`）、`bucketResult`（状态和 `scan`/`recheck` 两类数字行） |
 ## 4. 关键不变量（改动前必须守住）
 
 1. **多段判定严格**：仅 `^[0-9a-f]{32}$`（32 位小写 MD5 hex）算普通对象。大写、长度不对、`<hex>-N`、`<hex>-N-<offsets>`、空值一律按多段处理。**绝不把多段误判为普通对象**。`isNormalETag` 用逐字节循环实现（非正则），不要改成宽松匹配。offset-etag 的 md5 前缀校验复用同款严格性（大写 → 解析失败 → 回落 list_parse_failed.txt，不静默接受）。
@@ -142,7 +142,7 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
 19. **失败文件即断点，不拦截信号**（断点续传的总体设计；设计文档 `docs/superpowers/specs/2026-11-27-remove-signal-handling-design.md`）：
   - **架构原则**：不做 per-object done-set（十亿级对象的逐对象记账是写放大灾难；probe 幂等；LIST 天然带 marker；append-only 文件 + 每轮新时间戳目录构成检查点。例外是三个 checkpoint：`list_checkpoint.txt`，每个未完成的目录一行，见不变量 20；check-file 模式和备份模式各一个行号，见不变量 30、29）。**每个失败文件有且仅有一个补跑入口**：`list_failed.txt` → `-list-file`；`check_failed.txt`/`mp_check_failed.txt`/`mismatch.txt` → `-check-file`（循环喂回至收敛）；`list_parse_failed.txt` → 人工补 offsets（行里有 key 和服务端返回的原始 ETag，没有 offsets；不补就直接喂 `-check-file` 会进 `parse_failed.txt`）；`backup_failed.txt` → `-backup-file` 自喂；`parse_failed.txt` → 人工；`mp.txt` → 人工补 offsets（同上：不补 offsets，行读不回来）。跨轮逻辑结果 = 各 run 目录并集（`sort -u` 去重），收敛判据 = 最新一轮失败文件为空。check-file 和备份的续跑是例外：续跑不会重试 checkpoint 之前的失败行，所以被杀过几次，就有几个目录的 `check_failed.txt`、`mp_check_failed.txt` 或 `backup_failed.txt` 要各自重试（不变量 30、29）。
   - **进程不拦截任何信号**：没有 `signal.Notify`，Ctrl-C / kill / kill -9 效果相同——立即终止，不执行任何收尾代码（不刷输出缓冲、不写 journal 的最终检查点、不打印汇总）。没有“优雅停机”这一档；续跑能力只来自三样 checkpoint：扫描的 `list_checkpoint.txt`（`-resume-list`，不变量 20）、check-file 模式的 `check_checkpoint.txt`（`-resume-check`，不变量 30）和备份模式的 `backup_checkpoint.txt`（`-resume-backup`，不变量 29）。
-  - **被杀之后怎么续跑**：S3 扫描由 journal 兜底（不变量 20）——损失 ≤ 一个 checkpoint 间隔（`list_checkpoint_interval_sec`，默认 1800 秒，即 30 分钟的工作量），恢复入口 `-resume-list`；check-file 模式和备份模式由各自的行号 checkpoint 兜底（`-resume-check`，不变量 30；`-resume-backup`，不变量 29），最多各重做一个间隔（`check_checkpoint_interval_sec`、`backup_checkpoint_interval_sec`，默认都是 60 秒）里处理的行。已写管线的尾部丢失由 writer 周期 Flush 兜底（`outputFlushInterval`=3s，见 §6）：被杀时每文件最多丢最后 ≤3s 的行，末行可能是半行（含失败文件即补跑输入本身）。结果文件平时不 fsync（周期 flush 只防进程被杀）；每次 journal 快照时由 `Output.FlushAndSync` 把结果文件刷盘并 fsync，快照文件自己也是 fsync 之后才改名。这是整机断电之后续跑不漏检的保证（不变量 20）。
+  - **被杀之后怎么续跑**：S3 扫描由 journal 兜底（不变量 20）——损失 ≤ 一个 checkpoint 间隔（`list_checkpoint_interval_sec`，默认 1800 秒，即 30 分钟的工作量），恢复入口：一次扫描运行用 `-resume-dir <运行目录>`（对每个没做完的桶自动决定接着扫、重试还是从头扫，见不变量 31），只接着扫一个桶时用 `-bkt <桶名> -resume-list <桶目录>`；check-file 模式和备份模式由各自的行号 checkpoint 兜底（`-resume-check`，不变量 30；`-resume-backup`，不变量 29），最多各重做一个间隔（`check_checkpoint_interval_sec`、`backup_checkpoint_interval_sec`，默认都是 60 秒）里处理的行。已写管线的尾部丢失由 writer 周期 Flush 兜底（`outputFlushInterval`=3s，见 §6）：被杀时每文件最多丢最后 ≤3s 的行，末行可能是半行（含失败文件即补跑输入本身）。结果文件平时不 fsync（周期 flush 只防进程被杀）；每次 journal 快照时由 `Output.FlushAndSync` 把结果文件刷盘并 fsync，快照文件自己也是 fsync 之后才改名。这是整机断电之后续跑不漏检的保证（不变量 20）。
 
 20. **journal：kill -9 / 整机断电后的断点续跑**（`journal.go` 写、`journal_resume.go` 读，spec `docs/superpowers/specs/2026-11-28-overwrite-journal-snapshot-design.md`；思路讲解见 §8）：
   - **启用条件**：扫描类的运行——全新扫描、`-list-file` 轮、`-resume-list` 轮都记账（`-check-file`、`-backup-file` 的运行不写快照）（`-list-file` 轮同样长跑、同样会被 kill）。`list_checkpoint.txt` 落输出目录根，每次快照**整体覆盖**上一份，不再追加；恢复后写新时间戳目录的新 journal（`output_dir_timestamp=false` 时续跑轮的 journal 路径和被杀轮是同一个文件，所以快照循环要等种子读完才启动，见下面顺序不变量 ⑤）。
@@ -223,15 +223,15 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
   - **检查桶时的两种结果**：存储给了应答但拒绝（错误里带 HTTP 状态码，例如 403、404、5xx）→ 这个桶记 `not_scanned err=…`，继续下一个桶；存储没有应答 → 整次运行停下并报错。区分的办法是 `extractHTTPStatusCode(err) != 0`，判断写在外层（`scanStopped`）。
   - **一个桶做完的条件**（`scanBucketDone`，只看它目录里已有的文件，不新增用来判断的文件）：① `list_checkpoint.txt` 是空文件——没有没做完的目录，也就是列举做完、列出来的对象都检查过，并且结果已经在磁盘上（快照在结果写到磁盘之后才写；扫描进行中的快照不会是空的）；② `check_failed.txt` 和 `mp_check_failed.txt` 是空的或者不存在（`mp_check_failed.txt` 默认配置下不会创建）；③ 没有做到一半的重查（`recheckInProgress`：没有 `check_list.txt`，或者 `check_checkpoint.txt` 的行号不小于 `check_list.txt` 的行数；数不出行数时算作在进行）。
   - **补完 `-resume-dir <运行目录>`**（`finishBucketInRun`）：重复执行到退出码为 0。**命令自己不循环，每次执行每个桶每一类最多做一轮，这一轮里新出现的失败留给下一次执行**（用户 2026-12-19 定；有的失败重试多少次都还在，例如对象已被删）。对一个没做完的桶依次做：
-    1. 列举：`list_checkpoint.txt` 是空文件 → 不再列举；不是空的并且能读出来（`checkpointUsable`）→ 从它接着扫，之前先删掉 `list_failed.txt`（里面的目录都会被重新列到，留着会让下一轮把旧的失败再重试一遍）；不存在或读不出来（例如最后一行不完整）→ 删掉旧的结果，从头扫描，范围取 `prefix.txt` 里的前缀。从头扫描之后这次执行不再重查。
+    1. 列举：`list_checkpoint.txt` 是空文件 → 不再列举；不是空的并且能读出来（`checkpointUsable`，只读文件、不排队）→ 从它接着扫，之前先删掉 `list_failed.txt`（里面的目录都会被重新列到，留着会让下一轮把旧的失败再重试一遍）；不存在或读不出来（例如最后一行不完整）→ 删掉旧的结果，从头扫描，范围取 `prefix.txt` 里的前缀；读不出来时在桶自己的 `run.log` 里记一行原因（几小时的进度被丢掉时要能查到）。从头扫描之后这次执行不再重查。
     2. 重查的准备：没有做到一半的重查、而两个失败文件不为空时，用 `putRunList` 把它们的行写成新一轮的 `check_list.txt`，再删除这两个文件。**必须用 `putRunList`**：它会删掉上一轮的 `check_checkpoint.txt`；留着它，新一轮的清单比它短时会报「checkpoint 超过了清单的行数」而且每次都报，比它长时会跳过前面几行，而这些对象的失败记录已经删掉，桶会被错判成做完。复制时文件最后一行没有换行符的（被杀时写了一半）丢掉，并在桶的 `run.log` 里记一行。
     3. 第 1 步决定的列举。
     4. 做到一半的重查（包括第 2 步开始的）：`checkFileBucket` 以桶目录为续跑的目录。续跑的重查照不变量 30 的做法把清单改成剩下的行、行号从剩下的行里数。
     顺序固定为「准备重查」在「列举」之前：接着扫时新列出来的对象里检查失败的会写进新的 `check_failed.txt`，不在这次执行里重查。
-  - **运行记录**：`run.log` 每行以时间开头。`=== accounts ===` 后每个账户一行（`account=<序号> ak=<AK> sk=*** buckets=[…]`）；每个桶处理完时写它的结果行，最后 `=== batch summary ===` 按账户分组再写一遍，末行 `buckets=N ok=A not_ok=B`（`skipped` 算在 `ok` 里）。结果行：`bucket=X scan <ok|failed> <数字>`（扫描的汇总数字，`snapshotValues`）、`bucket=X recheck <ok|failed> <数字>`（重查的汇总数字；同一次执行里既列举又重查的桶两行都有）、`bucket=X skipped`、`bucket=X not_scanned err=…`。**数字只属于这一次执行，不把几次执行相加**（用户 2026-12-19 定：和 delete_marker_list_tool 相同）。进度行只写到终端和桶自己的 `run.log`。
+  - **运行记录**：`run.log` 每行以时间开头。这次运行在某个桶上中途停下时（存储没有应答、结果文件建不了等），写一行 `bucket=X stopped err=…`。`=== accounts ===` 后每个账户一行（`account=<序号> ak=<AK> sk=*** buckets=[…]`）；每个桶处理完时写它的结果行，最后 `=== batch summary ===` 按账户分组再写一遍，末行 `buckets=N ok=A not_ok=B`（`skipped` 算在 `ok` 里）。结果行：`bucket=X scan <ok|failed> <数字>`（扫描的汇总数字，`snapshotValues`）、`bucket=X recheck <ok|failed> <数字>`（重查的汇总数字；同一次执行里既列举又重查的桶两行都有）、`bucket=X skipped`、`bucket=X not_scanned err=…`。**数字只属于这一次执行，不把几次执行相加**（用户 2026-12-19 定：和 delete_marker_list_tool 相同）。进度行只写到终端和桶自己的 `run.log`。
   - **退出码**：所有桶是 `ok` 或 `skipped` 时 0；否则 1，错误形如 `2 of 4 buckets are not ok; to finish them run again with -resume-dir <目录>`。`-resume-dir` 给的目录的 `run.log` 里没有 `=== accounts ===` 时报错、什么都不动（`isScanRunDir`；桶自己的目录也有 `run.log`，但没有账户列表）。`-resume-dir` 不能和 `-prefix` 一起用。
   - **六个单桶参数**（`-list-file`、`-check-file`、`-backup-file`、`-resume-list`、`-resume-check`、`-resume-backup`）必须和 `-bkt` 一起用，只处理这一个桶，结果直接写在 `output_dir`（备份是 `backup_output_dir`）下，不多一层桶目录（用户 2026-12-19：先保持）。它们可以从某个桶的子目录里读文件。
-  - **回归钉**：配置 `TestLoadConfig_Accounts`、`TestLoadConfig_AccountsRequired`、`TestConfig_BucketsInConfigOrder`；数字 `TestScanBucketReturnsItsSummaryNumbers`、`TestScanBucketReturnsNoNumbersWhenItCannotStart`、`TestCheckFileBucketReturnsItsSummaryNumbers`、`TestSnapshotValuesMatchTheSummary`（`scan_bucket_test.go`）；扫描运行 `TestScanBatch*`（`batch_test.go`）；补完 `TestResume*`（同上）；命令行 `TestCommandLineNeedsBktForTheSingleBucketFlags`、`TestCommandLineRefusesABucketNotInAccounts`、`TestCommandLineRefusesResumeDirWithPrefix`（`command_line_test.go`）；真实进程 `TestBatchScanRunSurvivesKillAndResumesToEnd`（`batch_kill_test.go`，见 §7.7）。
+  - **回归钉**：配置 `TestLoadConfig_Accounts`、`TestLoadConfig_AccountsRequired`、`TestConfig_BucketsInConfigOrder`；数字 `TestScanBucketReturnsItsSummaryNumbers`、`TestScanBucketReturnsNoNumbersWhenItCannotStart`、`TestCheckFileBucketReturnsItsSummaryNumbers`、`TestSnapshotValuesMatchTheSummary`（`scan_bucket_test.go`）；扫描运行 `TestScanBatch*`（`batch_test.go`）；补完 `TestResume*`（同上）；命令行 `TestCommandLineNeedsBktForTheSingleBucketFlags`、`TestCommandLineRefusesABucketNotInAccounts`、`TestCommandLineRefusesResumeDirWithPrefix`（`command_line_test.go`）；审查后补的 `TestResumeSaysWhyTheProgressFileIsNotUsed`、`TestScanBatchWritesWhyItStopped`、`TestCheckpointUsableReadsWithoutQueuing`、`TestResumeStopsWhenTheStorageDoesNotAnswer`、`TestResumeKeepsTheCheckpointOfABucketTheStorageRefuses`、`TestResumeOnlyBucket`、`TestScanPrefixRoundTrips`、`TestStartRecheckRoundTakesTheRowsOfBothFailuresFiles`、`TestResumeFinishesARecheckWhoseFailuresWereNotYetRemoved`；真实进程 `TestBatchScanRunSurvivesKillAndResumesToEnd`（`batch_kill_test.go`，见 §7.7）。
 
 ## 5. CLI 与配置
 
@@ -408,8 +408,10 @@ cat > /tmp/chunked-e2e/cfg.yaml <<'EOF'
 endpoints:
   - 127.0.0.1:9100
 scheme: http
-ak: minioadmin
-sk: minioadmin123
+accounts:
+  - ak: minioadmin
+    sk: minioadmin123
+    buckets: [testbucket]
 list_concurrency: 2
 check_concurrency: 4
 output_dir: /tmp/chunked-e2e/out
@@ -429,12 +431,13 @@ go build -o /tmp/chunked_check_tool .
 
 | 输出 | 内容 |
 |---|---|
-| `out/run.log`（=== summary === 段） | `list_all: 8 (list_obj: 6 list_mp: 2)` `ok_obj: 5 corrupt_obj: 1 ok_mp: 0 corrupt_mp: 0 list_failed: 0 list_parse_failed: 0 check_failed: 0 mp_check_failed: 0` |
-| `out/<ownerID>/corrupted_objects.txt` | `testbucket\x1fcorrupted/corrupted.bin\x1f<ETAG corrupted/corrupted.bin>` |
-| `out/<ownerID>/ok_objects.txt` | 5 行 `testbucket\x1fdata/2026/01/file_0N.bin\x1f<ETAG data/2026/01/file_0N.bin>` |
-| `out/<ownerID>/mp.txt` | 2 行：`testbucket\x1fmp/clean.bin\x1f<ETAG mp/clean.bin>`、`testbucket\x1fmp/corrupt.bin\x1f<ETAG mp/corrupt.bin>` |
-| `out/{list_failed,check_failed,mp_check_failed}.txt` | 空 |
-| `out/run.log` | 含配置快照（ak/sk `***`）+ 进度行 + summary |
+| `out/testbucket/run.log`（=== summary === 段） | `list_all: 8 (list_obj: 6 list_mp: 2)` `ok_obj: 5 corrupt_obj: 1 ok_mp: 0 corrupt_mp: 0 list_failed: 0 list_parse_failed: 0 check_failed: 0 mp_check_failed: 0` |
+| `out/testbucket/<ownerID>/corrupted_objects.txt` | `testbucket\x1fcorrupted/corrupted.bin\x1f<ETAG corrupted/corrupted.bin>` |
+| `out/testbucket/<ownerID>/ok_objects.txt` | 5 行 `testbucket\x1fdata/2026/01/file_0N.bin\x1f<ETAG data/2026/01/file_0N.bin>` |
+| `out/testbucket/<ownerID>/mp.txt` | 2 行：`testbucket\x1fmp/clean.bin\x1f<ETAG mp/clean.bin>`、`testbucket\x1fmp/corrupt.bin\x1f<ETAG mp/corrupt.bin>` |
+| `out/testbucket/{list_failed,check_failed,mp_check_failed}.txt` | 空 |
+| `out/testbucket/run.log` | 含配置快照（ak 明文、sk `***`）+ 进度行 + summary |
+| `out/run.log` | 这次运行的记录：`=== accounts ===`、`bucket=testbucket start`、`bucket=testbucket scan ok …`（带这个桶汇总里的数字）、按账户分组的汇总、`buckets=1 ok=1 not_ok=0`（不变量 31） |
 
 ```bash
 # 7. 多段对象的逐 part 检查：-check-file 喂入两个多段对象的 part 边界（\x1f 分隔）
@@ -450,7 +453,7 @@ printf 'testbucket\x1fmp/clean.bin\x1f2\x1f0\x1f5242880\ntestbucket\x1fmp/corrup
 | `out/_unknown/corrupted_mp.txt` | `testbucket\x1fmp/corrupt.bin\x1f2\x1f0\x1f5242880` |
 | `out/_unknown/ok_mp.txt` | `testbucket\x1fmp/clean.bin\x1f2\x1f0\x1f5242880` |
 
-**multipart_check_mode=1 负向验证**（本地 minio 不识别 `internal-list-mp-offset`，正好验证回落路径）：cfg 改 `multipart_check_mode: 1` 重跑主扫描——minio 返回普通 `<md5>-<N>` ETag → 解析失败 → 两个多段对象都落 `out/list_parse_failed.txt`（根目录），summary `list_parse_failed: 2`；不创建 `mp.txt`、`corrupted_mp.txt`、`ok_mp.txt`。header 实际已发出（`TestMpOffsetHeaderListOnly` 单测覆盖）。**正向路径**（offset 检查全链路）需服务端实现该 header 后在真实集群验证：corrupted_mp.txt 行 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1f...` 可直喂 `-backup-file`。
+**multipart_check_mode=1 负向验证**（本地 minio 不识别 `internal-list-mp-offset`，正好验证回落路径）：cfg 改 `multipart_check_mode: 1` 重跑主扫描——minio 返回普通 `<md5>-<N>` ETag → 解析失败 → 两个多段对象都落 `out/testbucket/list_parse_failed.txt`（根目录），summary `list_parse_failed: 2`；不创建 `mp.txt`、`corrupted_mp.txt`、`ok_mp.txt`。header 实际已发出（`TestMpOffsetHeaderListOnly` 单测覆盖）。**正向路径**（offset 检查全链路）需服务端实现该 header 后在真实集群验证：corrupted_mp.txt 行 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff0\x1f...` 可直喂 `-backup-file`。
 
 **断点续跑**：`output_dir` 是 append 模式，重跑会累加。想干净跑就换 `output_dir`（`sed 's#out#out2#'`）。
 
@@ -560,8 +563,8 @@ wait $PID; echo "exit=$?"
 
 期望：
 
-- summary 里 `list_failed` 非 0；`list_failed.txt` 每行 `prefix\x1f<marker>`，marker 是失败那一页的 marker，即上一页的 `NextMarker`（第一页失败的 prefix 为单字段）
-- **闭环验证**：`/tmp/chunked_check_tool -c cfg -bkt testbucket -list-file <该轮目录>/list_failed.txt` 跑完 `list_failed: 0`，且两轮 `list_all` 之和 == `mc ls --recursive local/testbucket | wc -l`（无丢失无重复的完备性证明）
+- summary 里 `list_failed` 非 0；第一轮的 `out_<时间戳>/testbucket/list_failed.txt`（`-bkt testbucket` 的扫描是一次扫描运行，桶的结果在以桶名命名的子目录里）每行 `prefix\x1f<marker>`，marker 是失败那一页的 marker，即上一页的 `NextMarker`（第一页失败的 prefix 为单字段）
+- **闭环验证**：`/tmp/chunked_check_tool -c cfg -bkt testbucket -list-file <该轮目录>/testbucket/list_failed.txt` 跑完 `list_failed: 0`，且两轮 `list_all` 之和 == `mc ls --recursive local/testbucket | wc -l`（无丢失无重复的完备性证明）
 
 ### 7.3 -check-file / -backup-file 冒烟（复用 7.1 环境）
 
@@ -637,7 +640,7 @@ S3_ENDPOINT=127.0.0.1:9100 S3_AK=minioadmin S3_SK=minioadmin123 \
 
 `TestLongChunkHeaderRealS3`（`real_s3_test.go`，2026-12-10 加）在真实端点上核对超过 128 字节的分块头能被认出来（见不变量 16）。桶里有 6 个普通对象和 3 个多段对象。普通对象：开头是 .NET 写出的 SigV4a 分块头（168 字节）的大小各为 4096、1024、1025 字节，分别走开头加尾部探测、一次读全、刚超过阈值三条路径；开头是大写长度的 HMAC 分块头；结尾是 trailer 标记；一个干净对象。多段对象：第二段开头是 SigV4a 分块头（第二段 1 MiB，以及只有 200 字节的最后一段），加一个干净的多段对象，用 `-check-file` 带分段偏移检查。它不在默认的 `go test ./...` 里，没有设 `S3_ENDPOINT` 时跳过；桶名默认 `rows-long-header`，可以用 `S3_LONG_HEADER_BUCKET` 换。把实现改坏两处（开头探测改回 128 字节、签名改回固定 64 位），在本地 minio 上它都失败。
 
-### 7.4 kill -9 + -resume-list 冒烟（复用 7.1/7.2 环境）
+### 7.4 kill -9 + -resume-dir 冒烟（复用 7.1/7.2 环境）
 
 验证扫描被 SIGKILL 后从 journal 快照断点续跑的闭环（进程不拦截信号，Ctrl-C / kill / kill -9 效果相同：都不执行收尾代码；`list_checkpoint.txt` 是唯一的续跑依据）。步骤已按覆盖式快照改写，断言是从设计和代码推出来的；**在本地 minio 上的重跑待做**，用假 S3 的等价端到端实跑记录附在本节末尾。
 
@@ -656,25 +659,25 @@ PID=$!; sleep 3; kill -9 $PID; wait $PID; echo "exit=$?"    # 期望 137
 
 KILL_DIR=<被 kill 那轮的输出目录>       # 时间戳最新的 out_*
 US=$(printf '\037')                  # 字段分隔符 \x1f（macOS 自带的 awk 不认 -F'\x1f'，必须这样传变量）
-awk -F "$US" '{print $1}' $KILL_DIR/list_checkpoint.txt | sort | uniq -c
+awk -F "$US" '{print $1}' $KILL_DIR/testbucket/list_checkpoint.txt | sort | uniq -c
 #   只有三种行：discovered（队列里不带游标的目录；在途、从开头列、还没有任何一页完成的目录；
 #   还有一种少见的情况：在途、页都检查完了但还没记下「翻页结束」的目录，它下一页的 marker 是空的，所以也写成 discovered）
 #   + cursor（队列里带游标的目录；在途且已有页完成的目录，或带着游标取出、还没有页完成的目录）+ listed（已列未完的页）
 #   没有 done。哪几种出现、各几行取决于 kill 的时机；大前缀（000multi/、data/2026/02/）分页中途被杀时才有 listed
 #   （list_checkpoint.txt 字段分隔符是 \x1f，不是 |——见不变量 20）
-grep 'journal: snapshot' $KILL_DIR/run.log | tail -3
+grep 'journal: snapshot' $KILL_DIR/testbucket/run.log | tail -3
 #   每份快照一行：queued=N in_flight=M bytes=B took=T；正常情况下最后一行对应盘上的 list_checkpoint.txt，
 #   queued+in_flight = 目录行（discovered+cursor）的条数
-ls $KILL_DIR/list_checkpoint.txt.tmp 2>/dev/null
+ls $KILL_DIR/testbucket/list_checkpoint.txt.tmp 2>/dev/null
 #   多半不存在；kill 恰好落在写快照的那几毫秒里会留下半个，无害——续跑只读 list_checkpoint.txt，下一轮快照会覆盖它
 
 # 从 journal 续跑（-prefix 必须为空，journal 即扫描范围）
-/tmp/chunked_check_tool -c cfg-kill.yaml -bkt testbucket -resume-list $KILL_DIR
+/tmp/chunked_check_tool -c cfg-kill.yaml -resume-dir $KILL_DIR
 #   期望退出码 0，summary 里 list_failed: 0
 
-RESUME_DIR=<续跑轮的输出目录>            # 时间戳最新的 out_*
-wc -c $RESUME_DIR/list_checkpoint.txt         # 期望 0：续跑轮没有 LIST 失败（上面的 list_failed: 0），扫完后它自己的 list_checkpoint.txt 是空文件
-ls $RESUME_DIR/list_checkpoint.txt.tmp        # 期望不存在
+RESUME_DIR=$KILL_DIR                            # -resume-dir 把结果写回原来的运行目录，不新建目录
+wc -c $RESUME_DIR/testbucket/list_checkpoint.txt         # 期望 0：续跑轮没有 LIST 失败（上面的 list_failed: 0），扫完后它自己的 list_checkpoint.txt 是空文件
+ls $RESUME_DIR/testbucket/list_checkpoint.txt.tmp        # 期望不存在
 
 # 完备性并集。结果文件末行没有换行符 = 被 kill 时写了一半，去掉这一行；文件不存在则不输出
 # （某一轮没有这种结果文件时不能报错，也不能重复读上一轮的——所以不用 /tmp 里的中间文件）。
@@ -682,8 +685,8 @@ ls $RESUME_DIR/list_checkpoint.txt.tmp        # 期望不存在
 # <ownerID> 见 7.1（LIST 响应里的 Owner.ID，为空时是 _unknown）。结果行的第 2 个字段是转义后的 key（`escapeServerField`），
 # mc ls 给的是原始 key，所以 cut 出第 2 列之后要把转义还原
 drop_torn() { { if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then sed '$d' "$1"; else cat "$1"; fi; } 2>/dev/null; }
-for f in $KILL_DIR/<ownerID>/ok_objects.txt $KILL_DIR/<ownerID>/corrupted_objects.txt \
-         $RESUME_DIR/<ownerID>/ok_objects.txt $RESUME_DIR/<ownerID>/corrupted_objects.txt; do
+for f in $KILL_DIR/testbucket/<ownerID>/ok_objects.txt $KILL_DIR/testbucket/<ownerID>/corrupted_objects.txt \
+         $RESUME_DIR/testbucket/<ownerID>/ok_objects.txt $RESUME_DIR/testbucket/<ownerID>/corrupted_objects.txt; do
   drop_torn "$f" | cut -d "$US" -f2 | python3 -c 'import sys, urllib.parse
 for line in sys.stdin: sys.stdout.write(urllib.parse.unquote_plus(line))'
 done | sort -u > union.txt
@@ -695,10 +698,10 @@ diff union.txt mckeys.txt      # 期望空（有 mp.txt 的配置把它也并进
 
 - kill -9 退出码 137；`list_checkpoint.txt` 非空，只有 `discovered`/`cursor`/`listed` 三种行，没有 `done`。被杀前只来得及写种子那一份时，文件里只有种子行——续跑等于整轮重扫，损失 ≤ 一个间隔，设计内。
 - 续跑轮退出码 0、summary `list_failed: 0`、`journal_snapshot_failed: 0`；**完备性判据 = 两轮对象结果行（撕裂尾行丢弃后）去重并集 == `mc ls` 键集**（diff 空）。**不要用"两轮 `list_all` 求和 == mc 数"**：续跑轮会重列被杀时「已列未完」的页，页上的对象计两次——这是按页记账固有的；被重列那一页上的子目录不会再列两遍（见 §8.6）。
-- 续跑轮 run.log 的 config 快照含 `resume_list:` 行；续跑轮没有 LIST 失败，扫完后它自己的 `list_checkpoint.txt` 是空文件（0 字节），没有 `list_checkpoint.txt.tmp`。
+- 补完的那次执行记在 `$KILL_DIR/run.log` 里：先是 `bucket=testbucket skipped` 或 `bucket=testbucket scan ok …` 的结果行，然后是汇总；被杀那一轮在这里只有 `bucket=testbucket start` 一行，没有结果行；续跑轮没有 LIST 失败，扫完后它自己的 `list_checkpoint.txt` 是空文件（0 字节），没有 `list_checkpoint.txt.tmp`。
 - 不在被杀轮 `list_checkpoint.txt` 里的目录（被杀前已经做完的）不会被续跑轮碰：例如 `corrupted/corrupted.bin` 属于被杀前就做完的目录时，续跑轮的输出里没有它。
 - 恢复轮可再次被 kill / 再次恢复（用同样的命令指向新目录的 list_checkpoint.txt）。
-- 负向检查（可选）：拿一个扫完的轮次留下的空 `list_checkpoint.txt`，放进一个空目录后用 `-resume-list` 指向那个目录，期望报错 `has no pending directories`、退出码 1、不发任何 LIST、文件不动；复制被杀轮的 `list_checkpoint.txt` 到一个空目录，在副本末尾追加一行 `done\x1fx`，再用 `-resume-list` 指向那个目录，期望报错 `unknown journal verb "done"` 并带上行号、退出码 1、文件不动。
+- 负向检查（可选）：拿一个扫完的轮次留下的空 `list_checkpoint.txt`，放进一个空目录后用 `-bkt testbucket -resume-list` 指向那个目录，期望报错 `has no pending directories`、退出码 1、不发任何 LIST、文件不动；复制被杀轮的 `list_checkpoint.txt` 到一个空目录，在副本末尾追加一行 `done\x1fx`，再用 `-bkt testbucket -resume-list` 指向那个目录，期望报错 `unknown journal verb "done"` 并带上行号、退出码 1、文件不动。
 
 **实跑记录（2026-11-28，真实二进制 + 假 S3，`kill -9` 两次、续跑两次，71 项断言全部通过）**
 
@@ -880,7 +883,7 @@ listed\x1fc/\x1fT2\x1fT3
 
 ### 8.5 续跑时会重做什么
 
-入口是 `-resume-list <被杀那一轮的目录>`，它读其中的 `list_checkpoint.txt`，不能和 `-prefix` 一起用（细节见不变量 20）。
+入口：一次扫描运行用 `-resume-dir <运行目录>`，它对每个没做完的桶按不变量 31 的做法读桶目录里的 `list_checkpoint.txt` 接着扫；只接着扫一个桶时用 `-bkt <桶名> -resume-list <桶目录>`。两者都不能和 `-prefix` 一起用（细节见不变量 20）。
 
 一句话：**上次快照之后发生的事，`list_checkpoint.txt` 不知道，续跑时会重做。**
 

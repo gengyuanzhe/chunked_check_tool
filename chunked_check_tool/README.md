@@ -387,7 +387,7 @@ out_20261219_103000/
 2. 决定列举怎么做。`list_checkpoint.txt` 是空文件，就不再列举。它能读出来，就从它接着扫。它不存在，或者读不出来（例如最后一行不完整），就删掉这个桶目录里旧的结果，从头扫描。从头扫描用 `prefix.txt` 里记的前缀。
 3. 重查之前检查失败的对象。没有做到一半的重查时，把 `check_failed.txt` 和 `mp_check_failed.txt` 里的行写成这一轮重查的清单 `check_list.txt`，再删掉这两个文件。如果文件最后一行没有换行符，说明它是进程被杀时写了一半的，这一行不重查。
 4. 做第 2 步决定的列举。接着扫之前先删掉 `list_failed.txt`：它里面的目录都会被重新列到，留着会让下一轮把旧的失败再重试一遍。
-5. 做做到一半的重查，包括第 3 步开始的那一轮：从 `check_checkpoint.txt` 记的行号的下一行开始。
+5. 继续那一轮做到一半的重查，包括第 3 步开始的那一轮：从 `check_checkpoint.txt` 记的行号的下一行开始。
 6. 按上面的条件判断这个桶现在是不是做完了。
 
 第 3 步在第 4 步之前。接着扫时新列出来的对象里可能有检查失败的，它们写进新的 `check_failed.txt`，留给下一次执行。
@@ -399,6 +399,14 @@ out_20261219_103000/
 - 处理某个桶时出错，例如结果文件创建不了：整次运行停下，退出码 1。再次执行 `-resume-dir` 时接着做这个桶。
 - 结果写不到磁盘，例如磁盘满了：`list_checkpoint.txt` 只在结果写到磁盘之后才写，所以这样的桶不会变成 `ok`。原因看这个桶自己的 `run.log` 和汇总里的 `journal_snapshot_failed`。
 - `-resume-dir` 给的目录不是一次扫描运行的目录：报错退出，目录里的文件不动。
+
+**使用时注意**。
+
+- 补完之前确认上一次执行已经退出。`-resume-dir` 的目录是固定的，两次执行同时进行会写同名的临时文件（`check_list.txt.tmp`、`list_checkpoint.txt.tmp` 等），清单和进度文件都可能写坏。
+- 整机断电之后，如果 `check_checkpoint.txt` 的内容不是行号（例如成了空文件），每次 `-resume-dir` 都会报错停下。删掉这个文件再补完，这一轮重查会从第一行重做，不会漏。
+- 两次执行之间改了配置（例如 `is_check`、`multipart_check_mode`），已经做完的桶仍然跳过，不会按新的配置重做。要按新的配置重新扫描，请开始一次新的运行。
+- `ok` 不看 `mp.txt` 和 `list_parse_failed.txt`。没有被校验的多段对象不影响一个桶是否做完，它们的数量在每个桶结果行的 `list_mp` 和 `list_parse_failed` 里。
+- 运行中途停下时，`run.log` 里有一行 `bucket=<桶名> stopped err=<原因>`。某个桶的 `list_checkpoint.txt` 读不出来、因此从头扫描时，这个桶自己的 `run.log` 里有一行说明原因。
 
 **只处理一个桶的六个参数**。`-list-file`、`-check-file`、`-backup-file`、`-resume-list`、`-resume-check`、`-resume-backup` 必须和 `-bkt` 一起用，行为和以前相同：结果直接写在 `output_dir`（备份是 `backup_output_dir`）下，不多一层桶目录。它们可以从某个桶的子目录里读文件，例如 `-check-file out_<时间戳>/ab/check_failed.txt`；`-resume-list` 可以指向某个桶的子目录，只接着扫这一个桶。
 
