@@ -67,7 +67,7 @@ func TestCommandLineNamesTheRetryAndResumeFlags(t *testing.T) {
 	if code := both.state.ExitCode(); code != 2 {
 		t.Errorf("-check-file with -resume-check: exit code %d, want 2 (they are mutually exclusive). Output:\n%s", code, both.output())
 	}
-	if out := both.output(); !strings.Contains(out, "-list-file / -check-file / -backup-file / -resume-list / -resume-check / -resume-backup are mutually exclusive") || strings.Contains(out, "=== config ===") {
+	if out := both.output(); !strings.Contains(out, "-list-file / -check-file / -backup-file / -resume-list / -resume-dir / -resume-check / -resume-backup are mutually exclusive") || strings.Contains(out, "=== config ===") {
 		t.Errorf("-check-file with -resume-check: want the mutual-exclusion usage and no config snapshot\nfull:\n%s", out)
 	}
 }
@@ -87,14 +87,51 @@ func TestCommandLineUsageListsTheModesInOrder(t *testing.T) {
 	// Each entry must come after the one before it.
 	last := -1
 	for _, want := range []string{
-		"-c config.yaml -bkt <bucket> [-prefix p]",
+		"-c config.yaml [-bkt <bucket>] [-prefix p]",
 		"-list-file <path>", "-check-file <path>", "-backup-file <path>",
-		"-resume-list <dir>", "-resume-check <dir>", "-resume-backup <dir>",
+		"-resume-list <dir>", "-resume-dir <dir>", "-resume-check <dir>", "-resume-backup <dir>",
 	} {
 		i := strings.Index(out[last+1:], want)
 		if i < 0 {
 			t.Fatalf("the usage has no %s after the entry before it:\n%s", want, out)
 		}
 		last += 1 + i
+	}
+}
+
+// TestCommandLineNeedsBktForTheSingleBucketFlags — each of the six flags
+// that take a file or the directory of one bucket's run processes one
+// bucket, so -bkt has to name it. Without it the run does not start.
+func TestCommandLineNeedsBktForTheSingleBucketFlags(t *testing.T) {
+	work := t.TempDir()
+	cfgPath := filepath.Join(work, "cfg.yaml")
+	writeKillConfig(t, cfgPath, "127.0.0.1:1", filepath.Join(work, "out"), 1000)
+	for _, flag := range []string{"-list-file", "-check-file", "-backup-file", "-resume-list", "-resume-check", "-resume-backup"} {
+		r := startKillRound(t, work, flag, "-c", cfgPath, flag, filepath.Join(work, "input"))
+		waitExit(t, r)
+		out := r.output()
+		if code := r.state.ExitCode(); code != 2 {
+			t.Errorf("%s without -bkt: exit code %d, want 2. Output:\n%s", flag, code, out)
+		}
+		if !strings.Contains(out, "need -bkt") || strings.Contains(out, "=== config ===") {
+			t.Errorf("%s without -bkt: want the usage that asks for -bkt, and no config snapshot. Output:\n%s", flag, out)
+		}
+	}
+}
+
+// TestCommandLineRefusesABucketNotInAccounts — -bkt has to name a bucket
+// of the config: its keys come from the account it is listed in.
+func TestCommandLineRefusesABucketNotInAccounts(t *testing.T) {
+	work := t.TempDir()
+	cfgPath := filepath.Join(work, "cfg.yaml")
+	writeKillConfig(t, cfgPath, "127.0.0.1:1", filepath.Join(work, "out"), 1000)
+	r := startKillRound(t, work, "bucket", "-c", cfgPath, "-bkt", "elsewhere", "-list-file", filepath.Join(work, "input"))
+	waitExit(t, r)
+	out := r.output()
+	if code := r.state.ExitCode(); code != 2 {
+		t.Errorf("-bkt elsewhere: exit code %d, want 2. Output:\n%s", code, out)
+	}
+	if !strings.Contains(out, `bucket "elsewhere" is not listed in accounts`) || strings.Contains(out, "=== config ===") {
+		t.Errorf("-bkt elsewhere: want the error naming the bucket, and no config snapshot. Output:\n%s", out)
 	}
 }

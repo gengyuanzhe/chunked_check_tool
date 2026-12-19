@@ -855,7 +855,10 @@ func TestJournalScanSurvivesKillAndResumesToEnd(t *testing.T) {
 
 	work := t.TempDir()
 	outDir := filepath.Join(work, "out")
-	journalPath, runLog := filepath.Join(outDir, "list_checkpoint.txt"), filepath.Join(outDir, "run.log")
+	// A scan with -bkt is a scan run over one bucket: the bucket's results
+	// are in the directory named after it, under the run's directory.
+	bucketDir := filepath.Join(outDir, "bkt")
+	journalPath, runLog := filepath.Join(bucketDir, "list_checkpoint.txt"), filepath.Join(bucketDir, "run.log")
 
 	const maxKeys = 7
 	b := newKillBucket(500, maxKeys)
@@ -863,7 +866,9 @@ func TestJournalScanSurvivesKillAndResumesToEnd(t *testing.T) {
 	cfgPath := filepath.Join(work, "cfg.yaml")
 	writeKillConfig(t, cfgPath, f.host(), outDir, maxKeys)
 	fresh := []string{"-c", cfgPath, "-bkt", "bkt"}
-	resume := []string{"-c", cfgPath, "-bkt", "bkt", "-resume-list", outDir}
+	// The run is finished with -resume-dir, which continues the bucket from
+	// the checkpoint in its directory.
+	resume := []string{"-c", cfgPath, "-bkt", "bkt", "-resume-dir", outDir}
 
 	// 1. A fresh scan, killed once the root listing has got to 40 % of the
 	// bucket.
@@ -890,5 +895,5 @@ func TestJournalScanSurvivesKillAndResumesToEnd(t *testing.T) {
 	checkFinalRound(t, b, round3, f.endRound(), journalPath, runLog, rootCursorPage(t, b, second.snap))
 
 	// The three rounds together are the bucket.
-	checkWholeBucket(t, b, outDir)
+	checkWholeBucket(t, b, bucketDir)
 }

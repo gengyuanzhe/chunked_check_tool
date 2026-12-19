@@ -19,50 +19,54 @@ import (
 
 func main() {
 	cfgPath := flag.String("c", "", "config yaml path")
-	bucket := flag.String("bkt", "", "bucket name")
-	prefix := flag.String("prefix", "", "list prefix")
-	listFile := flag.String("list-file", "", "list file path: lines of prefix<US>marker (or prefix; US=\x1f, fields URL-escaped) from a prior run's list_failed.txt; re-enumerates from each failed page's cursor. Mutually exclusive with the other file flags")
-	checkFile := flag.String("check-file", "", "check file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); re-checks the failure files of a prior run (check_failed.txt / mp_check_failed.txt / mismatch.txt); requires is_check=true")
-	backupFile := flag.String("backup-file", "", "backup list file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); heads each object, validates the type against the HEAD ETag, and relays it into backup_bucket without probing")
-	resumeList := flag.String("resume-list", "", "resume a scan: the result directory (output_dir) of a scan run that was killed; the run goes on from the list_checkpoint.txt in it, seeding every directory that run had not finished (in-flight ones from their cursor). Mutually exclusive with the other file flags; -prefix must be empty (the snapshot defines the scope)")
-	resumeCheck := flag.String("resume-check", "", "resume a check-file run: the result directory (output_dir) of a -check-file or -resume-check run that was killed; checks the rows of its list after its checkpoint. Mutually exclusive with the other file flags; requires is_check=true")
-	resumeBackup := flag.String("resume-backup", "", "resume a backup run: the result directory (backup_output_dir) of a -backup-file or -resume-backup run that was killed; backs up the rows of its list after its checkpoint. Mutually exclusive with the other file flags")
+	bucket := flag.String("bkt", "", "bucket name; optional: scan only this bucket, it must be listed in accounts (default: every bucket of accounts). The other flags below each need it")
+	prefix := flag.String("prefix", "", "list prefix, of every bucket scanned")
+	listFile := flag.String("list-file", "", "list file path: lines of prefix<US>marker (or prefix; US=\x1f, fields URL-escaped) from a prior run's list_failed.txt; re-enumerates from each failed page's cursor. Mutually exclusive with the other file flags; needs -bkt")
+	checkFile := flag.String("check-file", "", "check file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); re-checks the failure files of a prior run (check_failed.txt / mp_check_failed.txt / mismatch.txt); requires is_check=true; needs -bkt")
+	backupFile := flag.String("backup-file", "", "backup list file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); heads each object, validates the type against the HEAD ETag, and relays it into backup_bucket without probing; needs -bkt")
+	resumeList := flag.String("resume-list", "", "resume a scan: the result directory (output_dir) of a scan run that was killed; the run goes on from the list_checkpoint.txt in it, seeding every directory that run had not finished (in-flight ones from their cursor). Mutually exclusive with the other file flags; -prefix must be empty (the snapshot defines the scope); needs -bkt")
+	resumeDir := flag.String("resume-dir", "", "finish a scan run: the output directory of a scan run (started without the flags below, or finished with this flag before). Each bucket of it that is not finished is continued from its checkpoint, has its failed pages listed again and its failed objects checked again, or is scanned from the beginning. Mutually exclusive with the other file flags and with -prefix")
+	resumeCheck := flag.String("resume-check", "", "resume a check-file run: the result directory (output_dir) of a -check-file or -resume-check run that was killed; checks the rows of its list after its checkpoint. Mutually exclusive with the other file flags; requires is_check=true; needs -bkt")
+	resumeBackup := flag.String("resume-backup", "", "resume a backup run: the result directory (backup_output_dir) of a -backup-file or -resume-backup run that was killed; backs up the rows of its list after its checkpoint. Mutually exclusive with the other file flags; needs -bkt")
 	flag.Parse()
 
-	if *cfgPath == "" || *bucket == "" {
-		fmt.Fprintln(os.Stderr, "usage: -c config.yaml -bkt <bucket> [-prefix p]")
-		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -list-file <path>    (re-lists the failed pages in list_failed.txt)")
-		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -check-file <path>   (re-check failed objects from a prior run)")
-		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -backup-file <path>  (requires backup_bucket in config)")
-		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -resume-list <dir>    (goes on from a killed scan's result directory)")
-		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -resume-check <dir>  (goes on from a killed check-file run's result directory)")
-		fmt.Fprintln(os.Stderr, "       -c config.yaml -bkt <bucket> -resume-backup <dir>  (goes on from a killed backup run's result directory)")
+	if *cfgPath == "" {
+		printUsage(os.Stderr)
 		os.Exit(2)
 	}
-
 	cfg, err := LoadConfig(*cfgPath)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
-	// The keys are those of the account the bucket is listed in.
+	// -bkt, when given, has to be a bucket of the config. The keys used
+	// are then those of the account it is listed in.
+	if _, err := cfg.buckets(*bucket); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(2)
+	}
 	cfg = cfg.forBucket(*bucket)
 
-	// The six file flags are mutually exclusive input sources. They are
-	// listed in the order the usage gives them, as are the checks below.
+	// The flags that name an input or a directory, in the order the usage
+	// gives them, are mutually exclusive.
 	fileFlags := 0
-	for _, s := range []string{*listFile, *checkFile, *backupFile, *resumeList, *resumeCheck, *resumeBackup} {
+	for _, s := range []string{*listFile, *checkFile, *backupFile, *resumeList, *resumeDir, *resumeCheck, *resumeBackup} {
 		if s != "" {
 			fileFlags++
 		}
 	}
 	if fileFlags > 1 {
-		fmt.Fprintln(os.Stderr, "usage: -list-file / -check-file / -backup-file / -resume-list / -resume-check / -resume-backup are mutually exclusive")
+		fmt.Fprintln(os.Stderr, "usage: -list-file / -check-file / -backup-file / -resume-list / -resume-dir / -resume-check / -resume-backup are mutually exclusive")
 		os.Exit(2)
 	}
-	// -resume-list defines its own scan scope (the journal's prefix set);
-	// a -prefix on the same command line would silently disagree with it.
-	if *resumeList != "" && *prefix != "" {
-		fmt.Fprintln(os.Stderr, "usage: -resume-list cannot be combined with -prefix (the journal defines the scan scope)")
+	// -resume-dir finishes a run whose prefix is in its directory; a
+	// -prefix on the same command line would silently disagree with it.
+	if *resumeDir != "" && *prefix != "" {
+		fmt.Fprintln(os.Stderr, "usage: -resume-dir cannot be combined with -prefix (the run's directory records the prefix)")
+		os.Exit(2)
+	}
+	// Each of these processes one bucket, which -bkt names.
+	if *bucket == "" && (*listFile != "" || *checkFile != "" || *backupFile != "" || *resumeList != "" || *resumeCheck != "" || *resumeBackup != "") {
+		fmt.Fprintln(os.Stderr, "usage: -list-file / -check-file / -backup-file / -resume-list / -resume-check / -resume-backup need -bkt: each of them processes one bucket")
 		os.Exit(2)
 	}
 	if (*checkFile != "" || *resumeCheck != "") && !cfg.IsCheck {
@@ -78,6 +82,16 @@ func main() {
 	if backupRun && cfg.BackupOutputDir == "" {
 		fmt.Fprintln(os.Stderr, "usage: -backup-file / -resume-backup require -c config with backup_output_dir=<path>")
 		os.Exit(2)
+	}
+
+	// Without one of those flags, and with -resume-dir, the work is a scan
+	// run: the configured buckets one after the other, or the one named.
+	if fileFlags == 0 || *resumeDir != "" {
+		if err := runScanBatch(cfg, *bucket, *prefix, *resumeDir, *cfgPath, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	// Open run.log at the active output dir root and tee stdout+stderr into
@@ -113,6 +127,8 @@ func main() {
 	case *resumeBackup != "":
 		err = runBackup(cfg, *bucket, "", *resumeBackup, mwOut)
 	default:
+		// -list-file, -check-file, -backup-file, or -resume-list (of this one
+		// bucket's directory); run hands the two file modes on.
 		err = run(cfg, *bucket, *prefix, *listFile, *checkFile, *backupFile, *resumeList, mwOut)
 	}
 	if err != nil {
@@ -128,6 +144,18 @@ const logTimeFormat = "2006/01/02 15:04:05"
 
 // logTime is the time now, in that form.
 func logTime() string { return time.Now().Format(logTimeFormat) }
+
+// printUsage lists what the tool does, in the order of the work.
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage: -c config.yaml [-bkt <bucket>] [-prefix p]              (scans every bucket of accounts, or only -bkt)")
+	fmt.Fprintln(w, "       -c config.yaml -bkt <bucket> -list-file <path>    (re-lists the failed pages in list_failed.txt)")
+	fmt.Fprintln(w, "       -c config.yaml -bkt <bucket> -check-file <path>   (re-check failed objects from a prior run)")
+	fmt.Fprintln(w, "       -c config.yaml -bkt <bucket> -backup-file <path>  (requires backup_bucket in config)")
+	fmt.Fprintln(w, "       -c config.yaml -bkt <bucket> -resume-list <dir>    (goes on from a killed scan's result directory)")
+	fmt.Fprintln(w, "       -c config.yaml [-bkt <bucket>] -resume-dir <dir>  (finishes a scan run: continues, retries or scans each bucket that is not finished)")
+	fmt.Fprintln(w, "       -c config.yaml -bkt <bucket> -resume-check <dir>  (goes on from a killed check-file run's result directory)")
+	fmt.Fprintln(w, "       -c config.yaml -bkt <bucket> -resume-backup <dir>  (goes on from a killed backup run's result directory)")
+}
 
 // printConfig writes a config snapshot to w at startup. sk is masked so the
 // run.log (which persists) doesn't leak the secret; ak is shown in clear.
