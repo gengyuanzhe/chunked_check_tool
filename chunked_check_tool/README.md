@@ -337,16 +337,17 @@ accounts:
 - 同一个桶名不能出现在两个账户里。
 - 桶名不能是 `.`、`..`，也不能含有 `/`、`\`。桶名会被当作目录名。
 
-另外，扫描运行开始时会拒绝名为 `run.log` 或 `prefix.txt` 的桶，因为它们的结果目录会和运行目录里的这两个文件重名。这样的桶仍然可以用带 `-bkt` 的那六个参数处理。
+另外，扫描运行开始时会拒绝名为 `run.log`、`prefix.txt` 或 `ownerIds.txt` 的桶，因为它们的结果目录会和运行目录里的这三个文件重名。这样的桶仍然可以用带 `-bkt` 的那六个参数处理。
 
 原来写在最外层的 `ak`、`sk` 已经去掉，旧配置启动时报错。
 
-**目录**。每次扫描运行一个目录，目录名是 `output_dir` 加时间戳。里面是这次运行的 `run.log`、记着这次运行所用前缀的 `prefix.txt`，以及每个桶的子目录：
+**目录**。每次扫描运行一个目录，目录名是 `output_dir` 加时间戳。里面是这次运行的 `run.log`、记着这次运行所用前缀的 `prefix.txt`、列出 owner 的 `ownerIds.txt`，以及每个桶的子目录：
 
 ```
 out_20261219_103000/
 ├── run.log                  # 这次运行的记录
 ├── prefix.txt               # 这次运行用的前缀，没有给 -prefix 时是空文件；新的运行最先写出它
+├── ownerIds.txt             # 这次执行处理的桶下面出现过的全部 owner，一行一个；每次执行走到最后都重写它
 ├── ab/                      # 桶 ab 的结果，里面的文件见「输出」
 │   ├── run.log              # 扫描 ab 时的配置、进度行和汇总
 │   ├── list_checkpoint.txt
@@ -355,12 +356,13 @@ out_20261219_103000/
 └── cd/
 ```
 
-**这次运行的 `run.log`**。以 `=== accounts ===` 开头，列出每个账户（`sk` 不写），然后是一行 `run=new dir=… prefix=…` 或 `run=resume dir=… prefix=…`，说明这次执行是新的运行还是补完，以及扫描用的前缀。每个桶处理完时写一行，全部做完后按账户分组再写一遍，最后一行是 `buckets=N ok=A not_ok=B`。每个桶的行带着它自己的汇总里的数字，写成 `名字=值`，和它子目录里 `run.log` 的 `=== summary ===` 相同，所以不用再进每个目录去看：
+**这次运行的 `run.log`**。以 `=== accounts ===` 开头，列出每个账户（`sk` 不写），然后是一行 `run=new dir=… prefix=…` 或 `run=resume dir=… prefix=…`，说明这次执行是新的运行还是补完，以及扫描用的前缀。每个桶处理完时写一行，所有桶处理完之后写一行 `ownerIds.txt: N owners`（N 是 `ownerIds.txt` 里的个数），然后按账户分组再写一遍，最后一行是 `buckets=N ok=A not_ok=B`。每个桶的行带着它自己的汇总里的数字，写成 `名字=值`，和它子目录里 `run.log` 的 `=== summary ===` 相同，所以不用再进每个目录去看：
 
 ```
 2026/12/19 10:41:09 account=0 ak=<账户1的AK> sk=*** buckets=[ab, cd, ef]
 2026/12/19 10:41:09 bucket=ab scan ok list_all=124134 list_obj=124120 list_mp=14 list_calls=1300 get_calls=124134 ok_obj=124119 corrupt_obj=12 ok_mp=11 corrupt_mp=3 list_failed=0 list_parse_failed=0 check_failed=0 mp_check_failed=0 journal_snapshot_failed=0 total_sec=200.00
 2026/12/19 10:41:09 bucket=cd scan failed list_all=3012 list_obj=3010 list_mp=2 list_calls=12 get_calls=3012 ok_obj=3004 corrupt_obj=0 ok_mp=1 corrupt_mp=1 list_failed=3 list_parse_failed=0 check_failed=5 mp_check_failed=0 journal_snapshot_failed=0 total_sec=405.00
+2026/12/19 10:41:09 ownerIds.txt: 37 owners
 2026/12/19 10:41:09 buckets=2 ok=1 not_ok=1
 ```
 
@@ -369,7 +371,15 @@ out_20261219_103000/
 - 已经做完的桶记为 `skipped`，存储拒绝访问的桶记为 `not_scanned err=<原因>`，这两种不带数字。
 - 进度行只写到终端和桶自己的 `run.log`，不写进这次运行的 `run.log`。
 
-**退出码**。所有桶都是 `ok` 或 `skipped` 时是 0；否则是 1，并提示用 `-resume-dir` 补完。
+**`ownerIds.txt`**。所有桶处理完之后写出，一行一个 ownerId，内容是这次执行处理的每个桶的子目录下面出现过的全部目录名：
+
+- 去重，按字符串顺序排列，所以 `_unknown` 排在小写字母开头的 ownerId 前面。
+- 每个子目录都算，不管里面有没有结果文件。`_unknown` 也在其中，它放的是 Owner.ID 为空的对象。
+- 默认配置（`is_success_log: false`）不记录正常的对象，所以对象全部正常的 owner 没有目录，也不在这个文件里。
+- 每次执行走到最后都重写这个文件。带 `-bkt` 时只列这一个桶的；用 `-resume-dir` 补完所有桶之后，列的是这次运行里所有桶的目录。
+- 运行中途停下时不写，文件保持原样。
+
+**退出码**。所有桶都是 `ok` 或 `skipped` 时是 0；否则是 1，并提示用 `-resume-dir` 补完。`ownerIds.txt` 读不出来或写不出来时也是 1，`run.log` 里有一行 `ownerIds.txt: not written err=<原因>`；再执行一次 `-resume-dir` 会重写这个文件。
 
 **一个桶做完的条件**。下面三条都满足就是做完了：
 
