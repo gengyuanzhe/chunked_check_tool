@@ -818,14 +818,25 @@ func TestResumeStopsWhenTheStorageDoesNotAnswer(t *testing.T) {
 	f := newBatchS3(t, map[string]map[string]string{"ab": {"k1": "one", "k2": "two"}, "cd": {}, "ef": {}})
 	dir := t.TempDir()
 	startRun(t, dir, "")
+	// The owner list an execution before wrote. The execution that stops
+	// here does not get to rewriting it.
+	const list = "_unknown\nalice\n"
+	put(t, filepath.Join(dir, "ownerIds.txt"), list)
 	ab := filepath.Join(dir, "ab")
 	put(t, filepath.Join(ab, listCheckpointName), "discovered\x1f\n")
 	put(t, filepath.Join(ab, checkFailedName), row("ab", "k1", "one"))
+	// The buckets after it have their directories: an execution before
+	// finished them.
+	put(t, filepath.Join(dir, "cd", listCheckpointName), "")
+	put(t, filepath.Join(dir, "ef", listCheckpointName), "")
 	cfg := batchConfig(f, dir)
 	down := batchConfig(f, dir)
 	down.Endpoints = []string{"127.0.0.1:1"}
 	if err := resumeBatch(t, down, dir); err == nil || !strings.Contains(err.Error(), "preflight") {
 		t.Fatalf("resumeBatch with the storage down: error = %v, want the startup check's", err)
+	}
+	if got := readFile(t, filepath.Join(dir, "ownerIds.txt")); got != list {
+		t.Errorf("ownerIds.txt = %q after the execution that stopped, want %q: the list is written only by an execution that reaches its end", got, list)
 	}
 	if !hasRows(t, filepath.Join(ab, listCheckpointName)) {
 		t.Error("the bucket's checkpoint is gone after the stopped execution; the listing could not be continued")
@@ -1154,6 +1165,9 @@ func TestScanBatchStopsWhenTheOwnerListCannotBeWritten(t *testing.T) {
 		t.Errorf("the buckets were not all scanned before the run stopped:\n%s", log)
 	}
 	after(t, log, "bucket=ef scan ok", "ownerIds.txt: not written err=")
+	if line := logLine(t, dir, " ownerIds.txt: not written err="); !strings.Contains(line, "cannot be written") {
+		t.Errorf("the line about the list that was not written does not say why:\n%s", line)
+	}
 	if strings.Contains(log, "=== batch summary ===") {
 		t.Errorf("the run wrote a summary although it stopped at the owner list:\n%s", log)
 	}
