@@ -281,7 +281,8 @@ func scanBucketInRun(cfg *Config, bucket, prefix, dir string, resume bool, cfgPa
 	if err := clearBucketResults(bucketDir); err != nil {
 		return res, err
 	}
-	snap, err := scanWithBucketLog(bcfg, bucket, prefix, "", "", bucketDir, cfgPath, stdout, stderr)
+	note("bucket=%s listing: from the beginning", bucket)
+	snap, err := scanWithBucketLog(bcfg, bucket, prefix, "", "", bucketDir, cfgPath, true, stdout, stderr)
 	if err != nil {
 		return scanStopped(res, err)
 	}
@@ -367,19 +368,22 @@ func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, 
 		if !fromTheBeginning {
 			resumeList = bucketDir
 		}
-		snap, err := scanWithBucketLog(bcfg, bucket, prefix, "", resumeList, bucketDir, cfgPath, stdout, stderr)
+		snap, err := scanWithBucketLog(bcfg, bucket, prefix, "", resumeList, bucketDir, cfgPath, !rechecking, stdout, stderr)
 		if err != nil {
 			return scanStopped(res, err)
 		}
 		res = withScanNumbers(bcfg, res, snap, bucketDir)
 	}
+	// A recheck after a listing shares the listing's config, and the two
+	// have one summary.
+	both := !listed && rechecking
 	if rechecking {
 		if newRound {
 			note("bucket=%s checking: new round from check_failed.txt and mp_check_failed.txt", bucket)
 		} else {
 			note("bucket=%s checking: go on with the round in progress", bucket)
 		}
-		snap, err := recheckWithBucketLog(bcfg, bucket, bucketDir, cfgPath, stdout, stderr)
+		snap, err := recheckWithBucketLog(bcfg, bucket, bucketDir, cfgPath, listed, stdout, stderr)
 		if err != nil {
 			return scanStopped(res, err)
 		}
@@ -387,6 +391,14 @@ func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, 
 		// The recheck handled every row of its list (an error above would
 		// have ended the execution), so none is in progress now.
 		rechecking = false
+	}
+	if both {
+		err := printBucketSummary(bucketDir, stdout,
+			summaryPart{name: "listing and checking", snap: *res.Scan, mode: res.ScanMode},
+			summaryPart{name: "recheck", snap: *res.Recheck, mode: ModeCheckFile})
+		if err != nil {
+			return res, err
+		}
 	}
 	res.Status = statusFailed
 	if bucketDone(bucketDir, rechecking) {
@@ -521,8 +533,10 @@ func noteInBucketLog(bucketDir, format string, args ...any) {
 // scanWithBucketLog scans one bucket with its own run.log open: the
 // scan's output (config, progress, summary) and the log package's lines
 // (snapshots, nodes isolated) go to the terminal and to that file while
-// the scan runs. The log package's output is put back afterwards.
-func scanWithBucketLog(bcfg *Config, bucket, prefix, listFile, resumeList, bucketDir, cfgPath string, stdout, stderr io.Writer) (StatsSnapshot, error) {
+// the scan runs. The log package's output is put back afterwards. alone
+// says the scan is the bucket's only step of the execution, and then it
+// prints its own summary.
+func scanWithBucketLog(bcfg *Config, bucket, prefix, listFile, resumeList, bucketDir, cfgPath string, alone bool, stdout, stderr io.Writer) (StatsSnapshot, error) {
 	runLogPath := filepath.Join(bucketDir, "run.log")
 	runLog, err := os.OpenFile(runLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
@@ -533,13 +547,17 @@ func scanWithBucketLog(bcfg *Config, bucket, prefix, listFile, resumeList, bucke
 	log.SetOutput(io.MultiWriter(stderr, runLog))
 	defer log.SetOutput(os.Stderr)
 	printConfig(bucketOut, cfgPath, bcfg, bucket, prefix, listFile, "", "", resumeList, "", "", runLogPath)
-	return scanBucket(bcfg, bucket, prefix, listFile, resumeList, bucketOut)
+	return scanBucket(bcfg, bucket, prefix, listFile, resumeList, bucketOut, alone)
 }
 
 // recheckWithBucketLog is scanWithBucketLog for the recheck of the objects
 // whose check failed: the recheck of the bucket's directory goes on from
-// its own checkpoint, or starts at its first row when it has none.
-func recheckWithBucketLog(bcfg *Config, bucket, bucketDir, cfgPath string, stdout, stderr io.Writer) (StatsSnapshot, error) {
+// its own checkpoint, or starts at its first row when it has none. alone
+// says the recheck is the bucket's only step of the execution: then it
+// prints the config and its own summary. After a listing of the same
+// execution it prints neither, as the listing printed the config and
+// printBucketSummary writes one summary for the two.
+func recheckWithBucketLog(bcfg *Config, bucket, bucketDir, cfgPath string, alone bool, stdout, stderr io.Writer) (StatsSnapshot, error) {
 	runLogPath := filepath.Join(bucketDir, "run.log")
 	runLog, err := os.OpenFile(runLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
@@ -549,8 +567,23 @@ func recheckWithBucketLog(bcfg *Config, bucket, bucketDir, cfgPath string, stdou
 	bucketOut := io.MultiWriter(stdout, runLog)
 	log.SetOutput(io.MultiWriter(stderr, runLog))
 	defer log.SetOutput(os.Stderr)
-	printConfig(bucketOut, cfgPath, bcfg, bucket, "", "", "", "", "", bucketDir, "", runLogPath)
-	return checkFileBucket(bcfg, bucket, "", bucketDir, FileInputRecheck, bucketOut)
+	if alone {
+		printConfig(bucketOut, cfgPath, bcfg, bucket, "", "", "", "", "", bucketDir, "", runLogPath)
+	}
+	return checkFileBucket(bcfg, bucket, "", bucketDir, FileInputRecheck, bucketOut, alone)
+}
+
+// printBucketSummary writes one summary for an execution's two steps on a
+// bucket into the bucket's run.log and the terminal.
+func printBucketSummary(bucketDir string, stdout io.Writer, parts ...summaryPart) error {
+	path := filepath.Join(bucketDir, "run.log")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+	printSummary(io.MultiWriter(stdout, f), parts...)
+	return nil
 }
 
 // scanBucketDone reports whether the bucket in bucketDir is finished:

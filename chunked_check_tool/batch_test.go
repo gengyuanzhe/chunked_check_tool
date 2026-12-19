@@ -212,7 +212,8 @@ func TestScanBatchScansEveryBucketWithItsOwnKeys(t *testing.T) {
 	log := readFile(t, filepath.Join(dir, "run.log"))
 	after(t, log, "=== accounts ===", "account=0 ak=A1 sk=*** buckets=[ab, cd]")
 	after(t, log, "account=0 ak=A1 sk=*** buckets=[ab, cd]", "account=1 ak=A2 sk=*** buckets=[ef]")
-	after(t, log, "bucket=ab start", "bucket=cd start")
+	after(t, log, "bucket=ab start", " bucket=ab listing: from the beginning\n")
+	after(t, log, " bucket=ab listing: from the beginning\n", "bucket=ab scan ok")
 	after(t, log, "bucket=cd start", "bucket=ef start")
 	for _, want := range []string{
 		" bucket=ab scan ok list_all=1 list_obj=1 list_mp=0 list_calls=1 get_calls=1 ok_obj=1 corrupt_obj=0 ok_mp=0 corrupt_mp=0 list_failed=0 list_parse_failed=0 check_failed=0 mp_check_failed=0 journal_snapshot_failed=0 total_sec=",
@@ -615,6 +616,41 @@ func TestResumeSaysWhatItDoesBeforeItDoesIt(t *testing.T) {
 	}
 }
 
+// TestScanBatchWritesOneConfigAndOneSummaryForABucket — an execution that
+// lists a bucket and then rechecks its failed objects writes the bucket's
+// config once and one summary, with a part for each of the two. A bucket
+// with one step has a summary without parts, as before.
+func TestScanBatchWritesOneConfigAndOneSummaryForABucket(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{"ab": {"a/k": "a body", "b/k": "b body"}, "cd": {}, "ef": {}})
+	dir := t.TempDir()
+	startRun(t, dir, "")
+	ab := filepath.Join(dir, "ab")
+	put(t, filepath.Join(ab, listCheckpointName), "discovered\x1fa/\n")
+	put(t, filepath.Join(ab, checkFailedName), row("ab", "b/k", "b body"))
+	var out bytes.Buffer
+	if err := runScanBatch(batchConfig(f, dir), "", "", dir, "", &out, io.Discard); err != nil {
+		t.Fatalf("runScanBatch: %v", err)
+	}
+	for _, w := range []struct{ name, text string }{
+		{"the bucket's run.log", readFile(t, filepath.Join(ab, "run.log"))},
+		{"the terminal", strings.SplitN(out.String(), "bucket=cd start", 2)[0]},
+	} {
+		if got := strings.Count(w.text, "=== config ==="); got != 1 {
+			t.Errorf("%s has %d config blocks for bucket ab, want 1", w.name, got)
+		}
+		if got := strings.Count(w.text, "=== summary ==="); got != 1 {
+			t.Errorf("%s has %d summaries for bucket ab, want 1", w.name, got)
+		}
+		after(t, w.text, "listing and checking:", "list_all: 1 ")
+		after(t, w.text, "recheck:", "read: 1 ")
+	}
+	// A bucket that is only listed keeps one config and one plain summary.
+	cdLog := readFile(t, filepath.Join(dir, "cd", "run.log"))
+	if strings.Count(cdLog, "=== config ===") != 1 || strings.Count(cdLog, "=== summary ===") != 1 || strings.Contains(cdLog, "listing and checking:") {
+		t.Errorf("the run.log of cd, which is only listed, is not one config and one plain summary:\n%s", cdLog)
+	}
+}
+
 // TestResumeFinishesAnInterruptedRecheckAndStartsNoOther — a recheck that
 // was killed goes on from its checkpoint, and this execution starts no
 // other recheck for the same bucket: the objects that failed before the
@@ -682,6 +718,10 @@ func TestResumeChecksTheFailedObjectsAgainOnTheNextExecution(t *testing.T) {
 	// starts, and says nothing about listing.
 	if log := readFile(t, filepath.Join(dir, "run.log")); !strings.Contains(log, " bucket=ab checking: new round from check_failed.txt and mp_check_failed.txt\n") || strings.Contains(log, " bucket=ab listing: ") {
 		t.Errorf("the run's log does not say that a new recheck round starts:\n%s", log)
+	}
+	// The recheck is the bucket's only step: one config and one summary.
+	if log := readFile(t, filepath.Join(ab, "run.log")); strings.Count(log, "=== config ===") != 1 || strings.Count(log, "=== summary ===") != 1 {
+		t.Errorf("the run.log of a bucket that is only rechecked does not have one config and one summary:\n%s", log)
 	}
 	// Second execution: k2 is back; it is checked again, from row 1.
 	delete(f.missing, "ab/k2")

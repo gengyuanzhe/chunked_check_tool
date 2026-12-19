@@ -20,7 +20,7 @@ func TestScanBucketReturnsItsSummaryNumbers(t *testing.T) {
 	f.pages["a/|"] = pageXML(map[string]string{"a/x": "x body"})
 	f.objs["top"], f.objs["a/x"] = "top body", "x body"
 	var buf bytes.Buffer
-	snap, err := scanBucket(listingConfig(f, t.TempDir()), "srcbucket", "", "", "", &buf)
+	snap, err := scanBucket(listingConfig(f, t.TempDir()), "srcbucket", "", "", "", &buf, true)
 	if err != nil {
 		t.Fatalf("scanBucket: %v", err)
 	}
@@ -47,7 +47,7 @@ func TestScanBucketReturnsNoNumbersWhenItCannotStart(t *testing.T) {
 		IsCheck: true, MultipartCheckMode: MultipartCheckModeOff,
 	}
 	var buf bytes.Buffer
-	snap, err := scanBucket(cfg, "srcbucket", "", "", "", &buf)
+	snap, err := scanBucket(cfg, "srcbucket", "", "", "", &buf, true)
 	if err == nil {
 		t.Fatal("scanBucket returned no error although nothing listens on the endpoint")
 	}
@@ -75,7 +75,7 @@ func TestCheckFileBucketReturnsItsSummaryNumbers(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	snap, err := checkFileBucket(cfg, "srcbucket", checkPath, "", FileInputCheckFile, &buf)
+	snap, err := checkFileBucket(cfg, "srcbucket", checkPath, "", FileInputCheckFile, &buf, true)
 	if err != nil {
 		t.Fatalf("checkFileBucket: %v", err)
 	}

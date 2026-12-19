@@ -188,10 +188,33 @@ func (s *Stats) Snapshot() StatsSnapshot {
 // summary carries a latency: latency is kept for the current period only,
 // and that is on the progress lines.
 func (s *Stats) PrintSummary(w io.Writer, mode RunMode) {
-	snap := s.Snapshot()
+	printSummary(w, summaryPart{snap: s.Snapshot(), mode: mode})
+}
+
+// summaryPart is the numbers of one step of a run, for the run's summary.
+type summaryPart struct {
+	name string // names the step when the summary has more than one
+	snap StatsSnapshot
+	mode RunMode
+}
+
+// printSummary writes the === summary === block of a run with the numbers
+// of each of its steps; a run of more than one step names them.
+func printSummary(w io.Writer, parts ...summaryPart) {
 	// The time says which run the summary belongs to: run.log is appended
 	// to across runs. The lines after it are the same moment.
 	fmt.Fprintf(w, "%s === summary ===\n", logTime())
+	for _, p := range parts {
+		if len(parts) > 1 {
+			fmt.Fprintf(w, "%s:\n", p.name)
+		}
+		writeSummary(w, p.snap, p.mode)
+	}
+}
+
+// writeSummary writes a step's numbers, the lines that follow the
+// === summary === line of a summary.
+func writeSummary(w io.Writer, snap StatsSnapshot, mode RunMode) {
 	switch mode {
 	case ModeCheckFile, ModeBackup:
 		fmt.Fprintf(w, "read: %d total_sec: %.2f\n", snap.ReadLines, snap.TotalSec)

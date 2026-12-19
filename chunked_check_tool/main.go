@@ -269,7 +269,7 @@ func run(cfg *Config, bucket, prefix, listFile, checkFile, backupFile, resumeLis
 	if backupFile != "" {
 		return runBackup(cfg, bucket, backupFile, "", stdout)
 	}
-	_, err := scanBucket(cfg, bucket, prefix, listFile, resumeList, stdout)
+	_, err := scanBucket(cfg, bucket, prefix, listFile, resumeList, stdout, true)
 	return err
 }
 
@@ -294,8 +294,10 @@ func run(cfg *Config, bucket, prefix, listFile, checkFile, backupFile, resumeLis
 // scanBucket is the scan of one bucket: the listing and the checking of
 // what it lists. It returns the numbers of the scan, the ones its summary
 // prints, for the log of a run over several buckets; a scan that stops
-// before it produces any returns none.
-func scanBucket(cfg *Config, bucket, prefix, listFile, resumeList string, stdout io.Writer) (StatsSnapshot, error) {
+// before it produces any returns none. withSummary says whether the scan
+// prints its summary; a run over several buckets prints one summary for the
+// bucket's steps together.
+func scanBucket(cfg *Config, bucket, prefix, listFile, resumeList string, stdout io.Writer, withSummary bool) (StatsSnapshot, error) {
 
 	// Preflight: verify every endpoint and the bucket before starting. Catches
 	// wrong AK/SK (403), wrong endpoint (connection refused / 5xx), and
@@ -521,7 +523,9 @@ func scanBucket(cfg *Config, bucket, prefix, listFile, resumeList string, stdout
 		log.Printf("output close: %v", err)
 	}
 	stats.SetTotalDuration(time.Since(start))
-	stats.PrintSummary(stdout, mode)
+	if withSummary {
+		stats.PrintSummary(stdout, mode)
+	}
 	return stats.Snapshot(), seedErr
 }
 
@@ -697,7 +701,7 @@ func objChCapacity(cfg *Config) int {
 // and returns only its error. The numbers of the recheck come from
 // checkFileBucket, which it calls.
 func runCheckFile(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.Writer) error {
-	_, err := checkFileBucket(cfg, bucket, checkFile, resumeCheck, FileInputCheckFile, stdout)
+	_, err := checkFileBucket(cfg, bucket, checkFile, resumeCheck, FileInputCheckFile, stdout, true)
 	return err
 }
 
@@ -705,7 +709,8 @@ func runCheckFile(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.
 // returns the numbers of the recheck, the ones its summary prints. A
 // recheck that stops before it produces any returns none. fileInput is
 // FileInputCheckFile, or FileInputRecheck for the recheck of a scan run.
-func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, fileInput FileInputMode, stdout io.Writer) (StatsSnapshot, error) {
+// withSummary is scanBucket's.
+func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, fileInput FileInputMode, stdout io.Writer, withSummary bool) (StatsSnapshot, error) {
 	if err := preflightCheck(cfg, bucket); err != nil {
 		return StatsSnapshot{}, err
 	}
@@ -805,7 +810,9 @@ func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, fileInp
 		log.Printf("output close: %v", err)
 	}
 	stats.SetTotalDuration(time.Since(start))
-	stats.PrintSummary(stdout, ModeCheckFile)
+	if withSummary {
+		stats.PrintSummary(stdout, ModeCheckFile)
+	}
 	return stats.Snapshot(), srcErr
 }
 
