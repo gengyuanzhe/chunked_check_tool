@@ -893,8 +893,26 @@ func TestScanPrefixRoundTrips(t *testing.T) {
 			t.Errorf("readScanPrefix after writing %q: %q, %v", prefix, got, err)
 		}
 	}
-	if _, err := readScanPrefix(t.TempDir()); err != nil {
-		t.Errorf("readScanPrefix on a directory without the file: %v, want no error", err)
+}
+
+// TestScanPrefixIsReadBackOrRefused — the prefix of a run is read back as
+// it was written, whatever characters it holds. A run directory whose
+// prefix.txt is missing, cannot be read, or does not hold an escaped
+// prefix is refused: finishing the run without knowing its prefix could
+// scan whole buckets where the run scanned one prefix.
+func TestScanPrefixIsReadBackOrRefused(t *testing.T) {
+	if _, err := readScanPrefix(t.TempDir()); err == nil || !strings.Contains(err.Error(), "prefix.txt is missing") {
+		t.Errorf("readScanPrefix without the file: error = %v, want one that says the file is missing", err)
+	}
+	broken := t.TempDir()
+	put(t, filepath.Join(broken, prefixName), "p%ZZ/")
+	if _, err := readScanPrefix(broken); err == nil || !strings.Contains(err.Error(), "prefix.txt") {
+		t.Errorf("readScanPrefix on a file that is not an escaped prefix: error = %v, want one naming the file", err)
+	}
+	aDir := t.TempDir()
+	put(t, filepath.Join(aDir, prefixName, "x"), "")
+	if _, err := readScanPrefix(aDir); err == nil {
+		t.Error("readScanPrefix on a directory in place of the file: no error, want one")
 	}
 }
 
@@ -909,8 +927,8 @@ func TestStartRecheckRoundTakesTheRowsOfBothFailuresFiles(t *testing.T) {
 	put(t, filepath.Join(dir, checkFailedName), regular)
 	put(t, filepath.Join(dir, mpCheckFailedName), multipart)
 	put(t, filepath.Join(dir, checkCheckpointName), "7\n")
-	if err := startRecheckRound(dir); err != nil {
-		t.Fatalf("startRecheckRound: %v", err)
+	if started, err := startRecheckRound(dir); err != nil || !started {
+		t.Fatalf("startRecheckRound: started %v, %v; want a round started and no error", started, err)
 	}
 	if got, want := readFile(t, filepath.Join(dir, checkListName)), regular+multipart; got != want {
 		t.Errorf("check_list.txt = %q, want the rows of both files: %q", got, want)
@@ -922,8 +940,8 @@ func TestStartRecheckRoundTakesTheRowsOfBothFailuresFiles(t *testing.T) {
 	}
 	// Nothing to check again: nothing is written.
 	empty := t.TempDir()
-	if err := startRecheckRound(empty); err != nil {
-		t.Fatalf("startRecheckRound with no failures: %v", err)
+	if started, err := startRecheckRound(empty); err != nil || started {
+		t.Fatalf("startRecheckRound with no failures: started %v, %v; want no round and no error", started, err)
 	}
 	if _, err := os.Stat(filepath.Join(empty, checkListName)); !os.IsNotExist(err) {
 		t.Errorf("startRecheckRound with no failures wrote a list (err=%v)", err)
@@ -959,5 +977,105 @@ func TestResumeFinishesARecheckWhoseFailuresWereNotYetRemoved(t *testing.T) {
 	}
 	if hasRows(t, filepath.Join(ab, checkFailedName)) {
 		t.Errorf("check_failed.txt still has rows after the second execution:\n%s", readFile(t, filepath.Join(ab, checkFailedName)))
+	}
+}
+
+// TestScanBatchSaysWhetherItIsANewRunOrAResume — every execution writes
+// into the run's log whether it starts the run or finishes it, and which
+// prefix it scans with. The executions' records follow each other in one
+// file; this line tells them apart.
+func TestScanBatchSaysWhetherItIsANewRunOrAResume(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	cfg := batchConfig(f, dir)
+	runBatch(t, cfg, "", "", "")
+	if line := logLine(t, dir, " run=new "); !strings.Contains(line, " dir="+dir+" ") || !strings.HasSuffix(line, " prefix=") {
+		t.Errorf("a new run's line does not name the directory and the (empty) prefix:\n%s", line)
+	}
+	put(t, filepath.Join(dir, "cd", checkFailedName), row("cd", "k1", "cd body"))
+	f.missing["cd/k1"] = true
+	if err := runScanBatch(cfg, "", "", dir, "", io.Discard, io.Discard); err == nil {
+		t.Fatal("the resume returned no error although an object is still failed")
+	}
+	if line := logLine(t, dir, " run=resume "); !strings.Contains(line, " dir="+dir+" ") || !strings.HasSuffix(line, " prefix=") {
+		t.Errorf("the resume's line does not name the directory and the (empty) prefix:\n%s", line)
+	}
+	// The prefix is in the line as the run scans with it.
+	withPrefix := batchConfig(f, t.TempDir())
+	runBatch(t, withPrefix, "", "p/q/", "")
+	if line := logLine(t, withPrefix.OutputDir, " run=new "); !strings.HasSuffix(line, " prefix=p/q/") {
+		t.Errorf("a run started with -prefix p/q/ does not say so:\n%s", line)
+	}
+}
+
+// TestScanBatchRefusesABucketNamedLikeTheRunsOwnFiles — a bucket's results
+// go into a directory named after the bucket, under the run's directory.
+// A bucket named run.log or prefix.txt would need a directory where the
+// run keeps one of its own files. Such a bucket is refused before any
+// bucket is scanned, with a reason; it can still be processed one bucket
+// at a time with the flags that take -bkt.
+func TestScanBatchRefusesABucketNamedLikeTheRunsOwnFiles(t *testing.T) {
+	for _, name := range []string{"run.log", "prefix.txt"} {
+		f := newBatchS3(t, map[string]map[string]string{name: {"k1": "one"}})
+		dir := t.TempDir()
+		cfg := batchConfig(f, dir)
+		cfg.Accounts = []Account{{AK: "A1", SK: "S1", Buckets: []string{name}}}
+		err := runScanBatch(cfg, "", "", "", "", io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("bucket %q", name)) || !strings.Contains(err.Error(), "the run's own") {
+			t.Errorf("bucket %q: runScanBatch error = %v, want one that names the bucket and the run's own file", name, err)
+		}
+		if keys := f.keysOf(name); len(keys) != 0 {
+			t.Errorf("bucket %q: %d requests were sent before the run was refused", name, len(keys))
+		}
+		startRun(t, dir, "")
+		if err := runScanBatch(cfg, "", "", dir, "", io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("bucket %q", name)) {
+			t.Errorf("bucket %q on resume: runScanBatch error = %v, want the same refusal", name, err)
+		}
+	}
+}
+
+// TestResumeRefusesARunDirectoryWithoutItsPrefix — a run's directory is
+// finished with the prefix the run was started with, which prefix.txt
+// holds. Without that file the run is not finished: going on with an
+// empty prefix could scan whole buckets where the run scanned one prefix.
+func TestResumeRefusesARunDirectoryWithoutItsPrefix(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	put(t, filepath.Join(dir, "run.log"), "2026/12/19 10:30:00 === accounts ===\n")
+	err := runScanBatch(batchConfig(f, dir), "", "", dir, "", io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "prefix.txt is missing") {
+		t.Fatalf("runScanBatch error = %v, want one that says prefix.txt is missing", err)
+	}
+	if keys := f.keysOf("ab"); len(keys) != 0 {
+		t.Errorf("%d requests were sent although the run's prefix is unknown", len(keys))
+	}
+	// A file that does not hold an escaped prefix is refused the same way.
+	put(t, filepath.Join(dir, prefixName), "p%ZZ/")
+	err = runScanBatch(batchConfig(f, dir), "", "", dir, "", io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "prefix.txt") {
+		t.Fatalf("runScanBatch error = %v, want one that names prefix.txt", err)
+	}
+}
+
+// TestScanBatchWritesThePrefixBeforeTheRunIsKnown — the prefix file is
+// the first thing a new run writes into its directory, before the run's
+// log opens. A process stopped in between leaves a directory that is not
+// one of a run (its log does not say so yet), which -resume-dir refuses,
+// instead of a run whose prefix is unknown and that would be finished by
+// scanning whole buckets.
+func TestScanBatchWritesThePrefixBeforeTheRunIsKnown(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	// A directory stands where the run's log would be opened: the run
+	// stops right before that step.
+	put(t, filepath.Join(dir, "run.log", "in-the-way"), "")
+	if err := runScanBatch(batchConfig(f, dir), "", "p/", "", "", io.Discard, io.Discard); err == nil {
+		t.Fatal("runScanBatch did not fail although its log cannot be opened")
+	}
+	if got := readFile(t, filepath.Join(dir, prefixName)); got != "p/" {
+		t.Errorf("prefix.txt = %q, want p/: the run's prefix is written before the run's log is opened", got)
+	}
+	if isScanRunDir(dir) {
+		t.Error("a directory with the prefix but without the run's log counts as the directory of a scan run")
 	}
 }

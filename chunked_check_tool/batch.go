@@ -28,6 +28,9 @@ const (
 // scanned with the same prefix as the run's first execution.
 const prefixName = "prefix.txt"
 
+// runLogName is the log of a run, in the run's directory.
+const runLogName = "run.log"
+
 // The names of the files of a bucket's directory that the code of a run
 // reads or removes. output.go opens the files under the same names.
 const (
@@ -117,17 +120,36 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 			return fmt.Errorf("-resume-dir %s: not the output directory of a scan run (its run.log has no account list)", resumeDir)
 		}
 		dir = resumeDir
+		// The run goes on with the prefix it was started with. Without the
+		// file that holds it the run is not finished: an empty prefix would
+		// scan whole buckets where the run scanned one prefix.
 		if prefix, err = readScanPrefix(dir); err != nil {
-			return err
+			return fmt.Errorf("-resume-dir %s: %w", resumeDir, err)
+		}
+	}
+	// Every bucket's results go into <dir>/<bucket>. A bucket named like one
+	// of the run's own files could not have a directory there, so it is
+	// refused before anything is written, with the reason.
+	for _, bkt := range buckets {
+		if bkt == runLogName || bkt == prefixName {
+			return fmt.Errorf("bucket %q cannot be scanned in a scan run: %s in %s is the run's own file, and the bucket's results would need a directory of that name", bkt, bkt, dir)
 		}
 	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("mkdir output: %w", err)
 	}
+	if !resume {
+		// First thing, before the run's log opens: a directory that holds the
+		// prefix but no log yet is not the directory of a run, and -resume-dir
+		// refuses it, instead of finishing a run whose prefix is unknown.
+		if err := writeScanPrefix(dir, prefix); err != nil {
+			return fmt.Errorf("write %s: %w", filepath.Join(dir, prefixName), err)
+		}
+	}
 	// The run's log opens before any bucket's files do.
-	runLog, err := os.OpenFile(filepath.Join(dir, "run.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	runLog, err := os.OpenFile(filepath.Join(dir, runLogName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
-		return fmt.Errorf("open run.log: %w", err)
+		return fmt.Errorf("open %s: %w", filepath.Join(dir, runLogName), err)
 	}
 	defer runLog.Close()
 	blog := io.MultiWriter(stdout, runLog)
@@ -135,12 +157,14 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 	for i, a := range cfg.Accounts {
 		logBatchf(blog, "%s", accountLine(i, a))
 	}
-	if !resume {
-		if err := writeScanPrefix(dir, prefix); err != nil {
-			logBatchf(blog, "stopped err=%s", errorOnOneLine(err))
-			return err
-		}
+	// The records of all the run's executions follow each other in one
+	// file. This line says whether this execution started the run or
+	// finishes it, and which prefix the run scans with.
+	kind := "new"
+	if resume {
+		kind = "resume"
 	}
+	logBatchf(blog, "run=%s dir=%s prefix=%s", kind, dir, escapeServerField(prefix))
 
 	var results []bucketResult
 	for _, bkt := range buckets {
@@ -257,7 +281,11 @@ func scanBucketInRun(cfg *Config, bucket, prefix, dir string, resume bool, cfgPa
 // taken, so it is not checked again in this execution.
 func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, stdout, stderr io.Writer) (bucketResult, error) {
 	res := bucketResult{Bucket: bucket}
-	if scanBucketDone(bucketDir) {
+	// Whether a recheck is in progress means counting the rows of its list,
+	// a file that can hold millions of rows. It is found out once here and
+	// carried through the execution; the list changes only where this says so.
+	rechecking := recheckInProgress(bucketDir)
+	if bucketDone(bucketDir, rechecking) {
 		res.Status = statusSkipped
 		return res, nil
 	}
@@ -277,10 +305,12 @@ func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, 
 		if err := os.Remove(filepath.Join(bucketDir, listFailedName)); err != nil && !os.IsNotExist(err) {
 			return res, err
 		}
-		if !recheckInProgress(bucketDir) {
-			if err := startRecheckRound(bucketDir); err != nil {
+		if !rechecking {
+			started, err := startRecheckRound(bucketDir)
+			if err != nil {
 				return res, err
 			}
+			rechecking = started
 		}
 	}
 	if !listed {
@@ -288,9 +318,12 @@ func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, 
 			if err := os.MkdirAll(bucketDir, 0755); err != nil {
 				return res, fmt.Errorf("mkdir output: %w", err)
 			}
+			// The results of the earlier attempt go, and with them its
+			// recheck's list: nothing is left to continue.
 			if err := clearBucketResults(bucketDir); err != nil {
 				return res, err
 			}
+			rechecking = false
 		}
 		resumeList := ""
 		if !fromTheBeginning {
@@ -302,15 +335,18 @@ func finishBucketInRun(bcfg *Config, bucket, prefix, bucketDir, cfgPath string, 
 		}
 		res = withScanNumbers(bcfg, res, snap, bucketDir)
 	}
-	if !fromTheBeginning && recheckInProgress(bucketDir) {
+	if rechecking {
 		snap, err := recheckWithBucketLog(bcfg, bucket, bucketDir, cfgPath, stdout, stderr)
 		if err != nil {
 			return scanStopped(res, err)
 		}
 		res.Recheck = &snap
+		// The recheck handled every row of its list (an error above would
+		// have ended the execution), so none is in progress now.
+		rechecking = false
 	}
 	res.Status = statusFailed
-	if scanBucketDone(bucketDir) {
+	if bucketDone(bucketDir, rechecking) {
 		res.Status = statusOK
 	}
 	return res, nil
@@ -365,14 +401,15 @@ func checkpointUsable(bucketDir string) error {
 	return err
 }
 
-// startRecheckRound begins a recheck of the objects whose check failed:
-// the rows of check_failed.txt and mp_check_failed.txt become the recheck's
-// list, and the two files are removed, so that what fails from now on is
-// told apart from what failed before. putRunList writes the list: it also
-// removes the checkpoint of the recheck before, which names a row of that
-// recheck's list and would send this one past its own first rows. Nothing
-// happens when neither file holds a row.
-func startRecheckRound(bucketDir string) error {
+// startRecheckRound begins a recheck of the objects whose check failed and
+// reports whether it did: the rows of check_failed.txt and
+// mp_check_failed.txt become the recheck's list, and the two files are
+// removed, so that what fails from now on is told apart from what failed
+// before. putRunList writes the list: it also removes the checkpoint of
+// the recheck before, which names a row of that recheck's list and would
+// send this one past its own first rows. Nothing happens, and started is
+// false, when neither file holds a row.
+func startRecheckRound(bucketDir string) (started bool, err error) {
 	var failures []string
 	for _, name := range []string{checkFailedName, mpCheckFailedName} {
 		if fi, err := os.Stat(filepath.Join(bucketDir, name)); err == nil && fi.Size() > 0 {
@@ -380,9 +417,9 @@ func startRecheckRound(bucketDir string) error {
 		}
 	}
 	if len(failures) == 0 {
-		return nil
+		return false, nil
 	}
-	err := putRunList(bucketDir, checkRunFiles, func(w *bufio.Writer) error {
+	err = putRunList(bucketDir, checkRunFiles, func(w *bufio.Writer) error {
 		for _, name := range failures {
 			if err := copyWholeRows(w, filepath.Join(bucketDir, name), bucketDir); err != nil {
 				return err
@@ -391,14 +428,14 @@ func startRecheckRound(bucketDir string) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, name := range failures {
 		if err := os.Remove(filepath.Join(bucketDir, name)); err != nil && !os.IsNotExist(err) {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // copyWholeRows writes the lines of the file at path to w. A last line
@@ -487,7 +524,14 @@ func recheckWithBucketLog(bcfg *Config, bucket, bucketDir, cfgPath string, stdou
 //     these files), so the files say whether any check failed.
 //   - No recheck is in progress (see recheckInProgress).
 func scanBucketDone(bucketDir string) bool {
-	if fi, err := os.Stat(filepath.Join(bucketDir, listCheckpointName)); err != nil || fi.Size() != 0 {
+	return bucketDone(bucketDir, recheckInProgress(bucketDir))
+}
+
+// bucketDone is scanBucketDone for a caller that already knows whether a
+// recheck is in progress (rechecking), so that the rows of a long recheck
+// list are not counted again.
+func bucketDone(bucketDir string, rechecking bool) bool {
+	if !checkpointEmpty(bucketDir) || rechecking {
 		return false
 	}
 	for _, name := range []string{checkFailedName, mpCheckFailedName} {
@@ -495,7 +539,7 @@ func scanBucketDone(bucketDir string) bool {
 			return false
 		}
 	}
-	return !recheckInProgress(bucketDir)
+	return true
 }
 
 // recheckInProgress reports whether the bucket's directory holds a recheck
@@ -605,17 +649,24 @@ func writeScanPrefix(dir, prefix string) error {
 	return nil
 }
 
-// readScanPrefix returns the prefix the run in dir scans; a directory
-// without the file scans whole buckets.
+// readScanPrefix returns the prefix the run in dir scans. An error says
+// that prefix.txt is missing, cannot be read, or does not hold a prefix
+// in the escaped form writeScanPrefix writes: the run cannot be finished
+// without the prefix it was started with.
 func readScanPrefix(dir string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(dir, prefixName))
+	path := filepath.Join(dir, prefixName)
+	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return "", nil
+		return "", fmt.Errorf("%s is missing (it is written when the run starts and holds the prefix the run scans with)", path)
 	}
 	if err != nil {
 		return "", err
 	}
-	return url.QueryUnescape(string(data))
+	prefix, err := url.QueryUnescape(string(data))
+	if err != nil {
+		return "", fmt.Errorf("%s holds %q, which is not a prefix in the escaped form the tool writes: %w", path, data, err)
+	}
+	return prefix, nil
 }
 
 // accountLine is the log's description of one account: its number, its
