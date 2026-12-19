@@ -360,7 +360,7 @@ out_20261219_103000/
 └── cd/
 ```
 
-**这次运行的 `run.log`**。以 `=== accounts ===` 开头，列出每个账户（`sk` 不写），然后是一行 `run=new dir=… prefix=…` 或 `run=resume dir=… prefix=…`，说明这次执行是新的运行还是补完，以及扫描用的前缀。每个桶处理完时写一行。补完时，一个桶开始列举之前有一行 `bucket=X listing: …`，说明是从 `list_checkpoint.txt` 接着列还是从头扫；开始重查之前有一行 `bucket=X checking: …`，说明是开始新一轮重查还是接着做到一半的那一轮。所有桶处理完之后写一行 `ownerIds.txt: N owners`（N 是 `ownerIds.txt` 里的个数），然后按账户分组再写一遍，最后一行是 `buckets=N ok=A not_ok=B`。每个桶的行带着它自己的汇总里的数字，写成 `名字=值`，和它子目录里 `run.log` 的 `=== summary ===` 相同，所以不用再进每个目录去看：
+**这次运行的 `run.log`**。以 `=== accounts ===` 开头，列出每个账户（`sk` 不写），然后是一行 `run=new dir=… prefix=…` 或 `run=resume dir=… prefix=…`，说明这次执行是新的运行还是补完，以及扫描用的前缀。每个桶处理完时写一行。一个桶开始列举之前有一行 `bucket=X listing: …`，说明是从 `list_checkpoint.txt` 接着列还是从头扫；补完时开始重查之前有一行 `bucket=X checking: …`，说明是开始新一轮重查还是接着做到一半的那一轮。每个桶在自己的 `run.log` 和终端上，一次执行只有一个配置和一个汇总；列举和重查都做时，汇总里先列列举和检查的数字，再列重查的数字。所有桶处理完之后写一行 `ownerIds.txt: N owners`（N 是 `ownerIds.txt` 里的个数），然后按账户分组再写一遍，最后一行是 `buckets=N ok=A not_ok=B`。每个桶的行带着它自己的汇总里的数字，写成 `名字=值`，和它子目录里 `run.log` 的 `=== summary ===` 相同，所以不用再进每个目录去看：
 
 ```
 2026/12/19 10:41:09 account=0 ak=<账户1的AK> sk=*** buckets=[ab, cd, ef]
