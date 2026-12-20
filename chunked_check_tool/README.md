@@ -453,7 +453,8 @@ S3 扫描的汇总最后一行是 `journal_snapshot_failed: N`，即这一轮写
 # 2 补完：没做完的桶接着扫、失败的重试，重复执行到退出码为 0
 ./chunked_check_tool -c config.yaml -resume-dir out_<t1>
 # 3 重查仍然失败的对象（可选：对象被删这类失败重试多少次都还在，由使用者查看后决定）
-cat out_<t1>/B/*/check_failed.txt out_<t1>/B/*/mp_check_failed.txt | sort -u > retry.txt
+#   两个失败文件在桶自己的目录里，不在 owner 目录里；一次只重查一个桶
+cat out_<t1>/B/check_failed.txt out_<t1>/B/mp_check_failed.txt | sort -u > retry.txt
 ./chunked_check_tool -c config.yaml -bkt B -check-file retry.txt
 # 4 备份
 cat out_<t1>/*/*/corrupted_objects.txt out_<t1>/*/*/corrupted_mp.txt | sort -u > backup_in.txt
