@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -115,7 +116,12 @@ type Config struct {
 	InflightThresholdSec float64 `yaml:"inflight_threshold_sec"`
 	ObjChCapacity        int     `yaml:"obj_ch_capacity"`
 	OutputChCapacity     int     `yaml:"output_ch_capacity"`
-	BackupBucket         string  `yaml:"backup_bucket"`
+	// BackupBuckets maps each source bucket to the backup bucket its
+	// corrupted objects are relayed into. BackupBucket is not read from the
+	// file: forBucket fills it in with the entry of the bucket being
+	// processed.
+	BackupBuckets map[string]string `yaml:"backup_buckets"`
+	BackupBucket  string            `yaml:"-"`
 	// MaxKeys is the LIST page size AND the threshold for the
 	// short-response quirk detection (IsTruncated but fewer entries than
 	// requested — a server pagination quirk signal). Defaults to 1000 when
@@ -400,10 +406,11 @@ func validateAccounts(accounts []Account) error {
 }
 
 // forBucket returns the Config to process bucket with: a copy whose AK and
-// SK are those of the account bucket is listed in. Everything else is as
-// in cfg.
+// SK are those of the account bucket is listed in and whose BackupBucket is
+// its entry of backup_buckets. Everything else is as in cfg.
 func (cfg *Config) forBucket(bucket string) *Config {
 	bcfg := *cfg
+	bcfg.BackupBucket = cfg.BackupBuckets[bucket]
 	for _, a := range cfg.Accounts {
 		for _, b := range a.Buckets {
 			if b == bucket {
@@ -412,6 +419,42 @@ func (cfg *Config) forBucket(bucket string) *Config {
 		}
 	}
 	return &bcfg
+}
+
+// checkBackupBuckets checks backup_buckets for the buckets of accounts: two
+// of them must not share a backup bucket, and a backup bucket must not be
+// one of the accounts' buckets — relayed under their own names, the objects
+// would overwrite each other or the source. An entry with an empty value or
+// with a source outside accounts is skipped: nothing is ever relayed from it.
+func (cfg *Config) checkBackupBuckets() error {
+	accountBuckets := make(map[string]bool)
+	for _, a := range cfg.Accounts {
+		for _, b := range a.Buckets {
+			accountBuckets[b] = true
+		}
+	}
+	sources := make([]string, 0, len(cfg.BackupBuckets))
+	for src := range cfg.BackupBuckets {
+		sources = append(sources, src)
+	}
+	sort.Strings(sources)
+	// seen holds each backup bucket met so far, with the source bucket
+	// mapped to it.
+	seen := make(map[string]string, len(sources))
+	for _, src := range sources {
+		dst := cfg.BackupBuckets[src]
+		if dst == "" || !accountBuckets[src] {
+			continue
+		}
+		if accountBuckets[dst] {
+			return fmt.Errorf("backup_buckets: bucket %q backs up into %q, which is one of the buckets of accounts", src, dst)
+		}
+		if first, ok := seen[dst]; ok {
+			return fmt.Errorf("backup_buckets: buckets %q and %q both back up into %q", first, src, dst)
+		}
+		seen[dst] = src
+	}
+	return nil
 }
 
 // buckets lists the buckets to process, in the order of the config; a

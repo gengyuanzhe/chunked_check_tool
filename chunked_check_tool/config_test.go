@@ -218,47 +218,145 @@ func TestLoadConfig_MultipartCheckModeInvalid(t *testing.T) {
 	}
 }
 
-func TestLoadConfig_BackupBucket(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte(`
-endpoints:
-  - 10.0.0.1:9000
-accounts:
-  - ak: x
-    sk: y
-    buckets: [bkt]
-max_keys: 1000
-backup_bucket: backup-target
-`)
-	if err := os.WriteFile(path, content, 0644); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := LoadConfig(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.BackupBucket != "backup-target" {
-		t.Errorf("backup_bucket = %q, want %q", cfg.BackupBucket, "backup-target")
+// TestLoadConfig_BackupBuckets — backup_buckets maps each source bucket to
+// its own backup bucket. BackupBucket is not read from the file: forBucket
+// fills it with the bucket's entry, as it fills in the keys. A file without
+// the key gives an empty map, and the old backup_bucket key gives nothing.
+func TestLoadConfig_BackupBuckets(t *testing.T) {
+	for _, tc := range []struct {
+		name, yaml string
+		want       map[string]string
+	}{
+		{"mapped", "backup_buckets:\n  ab: ab_backup\n  cd: cd_backup\n", map[string]string{"ab": "ab_backup", "cd": "cd_backup"}},
+		{"absent", "", nil},
+		{"old key", "backup_bucket: backup-target\n", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cfg.yaml")
+			content := "endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [ab, cd, ef]\nmax_keys: 1000\n" + tc.yaml
+			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.BackupBuckets) != len(tc.want) {
+				t.Fatalf("BackupBuckets = %v, want %v", cfg.BackupBuckets, tc.want)
+			}
+			for src, want := range tc.want {
+				if cfg.BackupBuckets[src] != want {
+					t.Errorf("BackupBuckets[%q] = %q, want %q", src, cfg.BackupBuckets[src], want)
+				}
+			}
+			if cfg.BackupBucket != "" {
+				t.Errorf("BackupBucket = %q, want empty: it is not read from the file", cfg.BackupBucket)
+			}
+			for bucket, want := range map[string]string{"ab": tc.want["ab"], "cd": tc.want["cd"], "ef": ""} {
+				if got := cfg.forBucket(bucket).BackupBucket; got != want {
+					t.Errorf("forBucket(%q).BackupBucket = %q, want %q", bucket, got, want)
+				}
+			}
+		})
 	}
 }
 
-// TestLoadConfig_BackupBucketDefaultEmpty — no "reasonable" default for the
-// backup target; it must be explicit. Backup mode validates non-empty at
-// startup (LoadConfig is mode-agnostic because the mode comes from flags).
-func TestLoadConfig_BackupBucketDefaultEmpty(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "cfg.yaml")
-	content := []byte("endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [bkt]\nmax_keys: 1000\n")
-	if err := os.WriteFile(path, content, 0644); err != nil {
-		t.Fatal(err)
+// TestCheckBackupBucketsRefusesATargetUsedTwice — objects are relayed under
+// their own names, so two source buckets sharing one backup bucket would
+// overwrite each other's objects and both be recorded as backed up. The
+// error names the two source buckets in the order of their names.
+func TestCheckBackupBucketsRefusesATargetUsedTwice(t *testing.T) {
+	cfg := &Config{
+		Accounts:      []Account{{AK: "a", SK: "s", Buckets: []string{"ab", "cd"}}},
+		BackupBuckets: map[string]string{"cd": "same", "ab": "same"},
 	}
-	cfg, err := LoadConfig(path)
-	if err != nil {
-		t.Fatal(err)
+	err := cfg.checkBackupBuckets()
+	if err == nil {
+		t.Fatal("ab and cd both back up into \"same\": checkBackupBuckets returned nil")
 	}
-	if cfg.BackupBucket != "" {
-		t.Errorf("backup_bucket default = %q, want empty (unset)", cfg.BackupBucket)
+	msg := err.Error()
+	for _, want := range []string{`"ab"`, `"cd"`, `"same"`} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error %q does not name %s", msg, want)
+		}
+	}
+	if strings.Index(msg, `"ab"`) > strings.Index(msg, `"cd"`) {
+		t.Errorf("error %q names cd before ab: the check goes through the source buckets in the order of their names", msg)
+	}
+}
+
+// TestCheckBackupBucketsRefusesATargetThatIsASourceBucket — a backup bucket
+// that is one of the accounts' buckets would have the relay overwrite the
+// source object of the same name, be it another bucket's or the bucket's own.
+func TestCheckBackupBucketsRefusesATargetThatIsASourceBucket(t *testing.T) {
+	for _, tc := range []struct{ name, target string }{
+		{"another bucket of accounts", "cd"},
+		{"the bucket itself", "ab"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{
+				Accounts:      []Account{{AK: "a", SK: "s", Buckets: []string{"ab", "cd"}}},
+				BackupBuckets: map[string]string{"ab": tc.target},
+			}
+			err := cfg.checkBackupBuckets()
+			if err == nil || !strings.Contains(err.Error(), `"`+tc.target+`"`) {
+				t.Errorf("ab backs up into %q: err = %v, want one naming the backup bucket", tc.target, err)
+			}
+		})
+	}
+}
+
+// TestCheckBackupBucketsAcceptsWhatItShould — three source buckets with a
+// backup bucket each. A source bucket without an entry and an entry whose
+// value is empty have no backup bucket, which this check does not mind.
+func TestCheckBackupBucketsAcceptsWhatItShould(t *testing.T) {
+	cfg := &Config{
+		Accounts: []Account{
+			{AK: "a", SK: "s", Buckets: []string{"ab", "cd", "gh"}},
+			{AK: "a2", SK: "s2", Buckets: []string{"ef", "ij"}},
+		},
+		BackupBuckets: map[string]string{"ab": "ab_backup", "cd": "cd_backup", "ef": "ef_backup", "gh": ""},
+	}
+	if err := cfg.checkBackupBuckets(); err != nil {
+		t.Errorf("checkBackupBuckets = %v, want nil", err)
+	}
+}
+
+// TestCheckBackupBucketsIgnoresASourceOutsideAccounts — nothing is ever
+// relayed from a source bucket outside accounts (aa here), so its entry is
+// not checked: it may share a backup bucket with a real source or name one
+// of the accounts' buckets. The entries of the accounts' buckets are still
+// checked after it, and the error names none but them.
+func TestCheckBackupBucketsIgnoresASourceOutsideAccounts(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mapping map[string]string
+		wantErr string // a fragment of the error; "" when nil is wanted
+	}{
+		{"shares a backup bucket with a source of accounts", map[string]string{"aa": "same", "ab": "same"}, ""},
+		{"backs up into a bucket of accounts", map[string]string{"aa": "cd"}, ""},
+		{"before two sources of accounts that share a backup bucket", map[string]string{"aa": "same", "ab": "same", "cd": "same"}, `"ab" and "cd" both back up into "same"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{
+				Accounts:      []Account{{AK: "a", SK: "s", Buckets: []string{"ab", "cd"}}},
+				BackupBuckets: tc.mapping,
+			}
+			err := cfg.checkBackupBuckets()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("checkBackupBuckets = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("checkBackupBuckets = %v, want an error containing %s", err, tc.wantErr)
+				return
+			}
+			if strings.Contains(err.Error(), `"aa"`) {
+				t.Errorf("error %q names aa, a bucket outside accounts", err)
+			}
+		})
 	}
 }
 

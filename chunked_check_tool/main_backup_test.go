@@ -320,7 +320,7 @@ func TestRunBackupFileEndToEnd(t *testing.T) {
 		"scheme: http\naccounts:\n  - ak: test\n    sk: test\n    buckets: [srcbucket]\n" +
 		"list_concurrency: 2\ncheck_concurrency: 2\n" +
 		"output_dir: " + dir + "\nbackup_output_dir: " + dir + "\n" +
-		"backup_bucket: dstbucket\nmax_keys: 1000\n"
+		"backup_buckets: {srcbucket: dstbucket}\nmax_keys: 1000\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
 		t.Fatal(err)
 	}

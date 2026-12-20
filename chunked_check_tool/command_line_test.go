@@ -8,6 +8,8 @@ package main
 // tool the way journal_kill_test.go does.
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -151,5 +153,39 @@ func TestCommandLineRefusesResumeDirWithPrefix(t *testing.T) {
 	}
 	if !strings.Contains(out, "-resume-dir cannot be combined with -prefix") || strings.Contains(out, "=== config ===") {
 		t.Errorf("-resume-dir with -prefix: want the usage that refuses the two together, and no config snapshot. Output:\n%s", out)
+	}
+}
+
+// TestCommandLineChecksTheMappingForASingleBucketBackup — -backup-file and
+// -resume-backup check the whole backup_buckets before anything is written:
+// here ab's backup bucket is cd, one of the accounts' buckets, so the run
+// does not start.
+func TestCommandLineChecksTheMappingForASingleBucketBackup(t *testing.T) {
+	work := t.TempDir()
+	cfgPath := filepath.Join(work, "cfg.yaml")
+	cfg := fmt.Sprintf(`endpoints:
+  - 127.0.0.1:1
+scheme: http
+accounts:
+  - ak: t
+    sk: t
+    buckets: [ab, cd]
+backup_buckets:
+  ab: cd
+backup_output_dir: %s
+`, filepath.Join(work, "out"))
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"-backup-file", "-resume-backup"} {
+		r := startKillRound(t, work, flag, "-c", cfgPath, "-bkt", "ab", flag, filepath.Join(work, "input"))
+		waitExit(t, r)
+		out := r.output()
+		if code := r.state.ExitCode(); code != 2 {
+			t.Errorf("%s: exit code %d, want 2 (a backup bucket that is a bucket of accounts). Output:\n%s", flag, code, out)
+		}
+		if !strings.Contains(out, `"cd"`) || !strings.Contains(out, "backup_buckets") || strings.Contains(out, "=== config ===") {
+			t.Errorf("%s: want a usage error naming cd and backup_buckets, and no config snapshot. Output:\n%s", flag, out)
+		}
 	}
 }

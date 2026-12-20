@@ -225,7 +225,7 @@ check_concurrency: 2
 output_dir: %s
 output_dir_timestamp: false
 backup_output_dir: %s
-backup_bucket: dstbucket
+backup_buckets: {srcbucket: dstbucket}
 backup_checkpoint_interval_sec: 1
 progress_interval_sec: 1000000
 `, endpoint, outDir, outDir)
