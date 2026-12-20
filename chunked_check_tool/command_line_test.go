@@ -15,6 +15,10 @@ import (
 	"testing"
 )
 
+// exclusiveUsage is the usage error for two flags that each name an input or
+// a directory.
+const exclusiveUsage = "-list-file / -check-file / -backup-file / -backup-dir / -resume-list / -resume-dir / -resume-check / -resume-backup are mutually exclusive"
+
 // TestCommandLineNamesTheRetryAndResumeFlags — the flags come in two shapes.
 // The ones that retry a stage's failed work are named after the file each
 // takes: -list-file, -check-file and -backup-file. The ones that go on from
@@ -69,7 +73,7 @@ func TestCommandLineNamesTheRetryAndResumeFlags(t *testing.T) {
 	if code := both.state.ExitCode(); code != 2 {
 		t.Errorf("-check-file with -resume-check: exit code %d, want 2 (they are mutually exclusive). Output:\n%s", code, both.output())
 	}
-	if out := both.output(); !strings.Contains(out, "-list-file / -check-file / -backup-file / -resume-list / -resume-dir / -resume-check / -resume-backup are mutually exclusive") || strings.Contains(out, "=== config ===") {
+	if out := both.output(); !strings.Contains(out, exclusiveUsage) || strings.Contains(out, "=== config ===") {
 		t.Errorf("-check-file with -resume-check: want the mutual-exclusion usage and no config snapshot\nfull:\n%s", out)
 	}
 }
@@ -77,7 +81,8 @@ func TestCommandLineNamesTheRetryAndResumeFlags(t *testing.T) {
 // TestCommandLineUsageListsTheModesInOrder — when the arguments are wrong the
 // usage lists the modes in the order of the work (the user's order of
 // 2026-12-04): the three that retry a stage's failed work — list, check,
-// backup — then the three that go on from a killed run, in the same order.
+// backup — then the backup run that starts from a scan run's directory, then
+// the three that go on from a killed run, in the same order.
 func TestCommandLineUsageListsTheModesInOrder(t *testing.T) {
 	work := t.TempDir()
 	r := startKillRound(t, work, "usage")
@@ -91,6 +96,7 @@ func TestCommandLineUsageListsTheModesInOrder(t *testing.T) {
 	for _, want := range []string{
 		"-c config.yaml [-bkt <bucket>] [-prefix p]",
 		"-list-file <path>", "-check-file <path>", "-backup-file <path>",
+		"-backup-dir <dir>",
 		"-resume-list <dir>", "-resume-dir <dir>", "-resume-check <dir>", "-resume-backup <dir>",
 	} {
 		i := strings.Index(out[last+1:], want)
@@ -186,6 +192,217 @@ backup_output_dir: %s
 		}
 		if !strings.Contains(out, `"cd"`) || !strings.Contains(out, "backup_buckets") || strings.Contains(out, "=== config ===") {
 			t.Errorf("%s: want a usage error naming cd and backup_buckets, and no config snapshot. Output:\n%s", flag, out)
+		}
+	}
+}
+
+// writeBackupDirConfig writes a config with the buckets ab and cd in one
+// account, each with its backup bucket in backup_buckets. The directory of a
+// backup run is outDir, which is left out of the file when withOutputDir is
+// false.
+func writeBackupDirConfig(t *testing.T, path, endpoint, outDir string, withOutputDir bool) {
+	t.Helper()
+	backupOutputDir := ""
+	if withOutputDir {
+		backupOutputDir = "backup_output_dir: " + outDir + "\n"
+	}
+	cfg := fmt.Sprintf(`endpoints:
+  - %s
+scheme: http
+accounts:
+  - ak: t
+    sk: t
+    buckets: [ab, cd]
+backup_buckets:
+  ab: ab_backup
+  cd: cd_backup
+output_dir: %s
+output_dir_timestamp: false
+%s`, endpoint, filepath.Join(filepath.Dir(path), "scan_out"), backupOutputDir)
+	if err := os.WriteFile(path, []byte(cfg), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// scannedBackupDir makes the directory of a scan run under work whose
+// buckets hold one corrupted object each, and returns it.
+func scannedBackupDir(t *testing.T, work string, buckets ...string) string {
+	t.Helper()
+	scanDir := filepath.Join(work, "scan")
+	startRun(t, scanDir, "")
+	for _, bkt := range buckets {
+		scanRows(t, scanDir, bkt, "_unknown", row(bkt, "k1", "one"))
+		scanDone(t, scanDir, bkt)
+	}
+	return scanDir
+}
+
+// TestCommandLineAcceptsBackupDirWithoutBkt — -backup-dir starts a backup run
+// over every bucket of the config from the directory of a scan run; -bkt is
+// not needed. The run starts, saying so on the terminal, and stops at the
+// check of its first bucket: nothing listens on the endpoint.
+func TestCommandLineAcceptsBackupDirWithoutBkt(t *testing.T) {
+	work := t.TempDir()
+	cfgPath := filepath.Join(work, "cfg.yaml")
+	backupDir := filepath.Join(work, "backup")
+	writeBackupDirConfig(t, cfgPath, "127.0.0.1:1", backupDir, true)
+	scanDir := scannedBackupDir(t, work, "ab")
+
+	r := startKillRound(t, work, "backup-dir", "-c", cfgPath, "-backup-dir", scanDir)
+	waitExit(t, r)
+	out := r.output()
+	if code := r.state.ExitCode(); code != 1 {
+		t.Errorf("-backup-dir: exit code %d, want 1 (the run starts and stops at the check of the first bucket). Output:\n%s", code, out)
+	}
+	for _, want := range []string{"=== backup accounts ===", "run=new dir=" + backupDir + " ", "preflight: endpoint "} {
+		if !strings.Contains(out, want) {
+			t.Errorf("-backup-dir: output missing %q\nfull:\n%s", want, out)
+		}
+	}
+}
+
+// TestCommandLineBacksUpOnlyBktWithBackupDir — with -bkt, -backup-dir backs
+// up that bucket only: the run starts with it, not with the first bucket of
+// the config.
+func TestCommandLineBacksUpOnlyBktWithBackupDir(t *testing.T) {
+	work := t.TempDir()
+	cfgPath := filepath.Join(work, "cfg.yaml")
+	writeBackupDirConfig(t, cfgPath, "127.0.0.1:1", filepath.Join(work, "backup"), true)
+	scanDir := scannedBackupDir(t, work, "ab", "cd")
+
+	r := startKillRound(t, work, "bkt-backup-dir", "-c", cfgPath, "-bkt", "cd", "-backup-dir", scanDir)
+	waitExit(t, r)
+	out := r.output()
+	if code := r.state.ExitCode(); code != 1 {
+		t.Errorf("-bkt cd -backup-dir: exit code %d, want 1 (the run starts and stops at the check of cd). Output:\n%s", code, out)
+	}
+	if !strings.Contains(out, "run=new dir=") || !strings.Contains(out, "bucket=cd start") || strings.Contains(out, "bucket=ab start") {
+		t.Errorf("-bkt cd -backup-dir: want a run that starts with cd and never with ab. Output:\n%s", out)
+	}
+}
+
+// TestCommandLineRefusesBackupDirNextToAnotherInput — -backup-dir names a
+// directory of its own, like the other file flags: next to another of them,
+// or next to -prefix, the run does not start.
+func TestCommandLineRefusesBackupDirNextToAnotherInput(t *testing.T) {
+	work := t.TempDir()
+	cfgPath := filepath.Join(work, "cfg.yaml")
+	writeBackupDirConfig(t, cfgPath, "127.0.0.1:1", filepath.Join(work, "backup"), true)
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"backup-file", []string{"-backup-dir", "X", "-backup-file", "Y"}, exclusiveUsage},
+		{"resume-dir", []string{"-backup-dir", "X", "-resume-dir", "Y"}, exclusiveUsage},
+		{"prefix", []string{"-backup-dir", "X", "-prefix", "p"}, "-backup-dir cannot be combined with -prefix"},
+	} {
+		r := startKillRound(t, work, tc.name, append([]string{"-c", cfgPath}, tc.args...)...)
+		waitExit(t, r)
+		out := r.output()
+		if code := r.state.ExitCode(); code != 2 {
+			t.Errorf("%v: exit code %d, want 2. Output:\n%s", tc.args, code, out)
+		}
+		if !strings.Contains(out, tc.want) || strings.Contains(out, "=== backup accounts ===") {
+			t.Errorf("%v: want the usage error %q and no backup run. Output:\n%s", tc.args, tc.want, out)
+		}
+	}
+}
+
+// TestCommandLineNeedsBackupOutputDirForBackupDir — a backup run has to have
+// somewhere to write, like a backup of one bucket on its own: without
+// backup_output_dir in the config the run does not start.
+func TestCommandLineNeedsBackupOutputDirForBackupDir(t *testing.T) {
+	work := t.TempDir()
+	cfgPath := filepath.Join(work, "cfg.yaml")
+	writeBackupDirConfig(t, cfgPath, "127.0.0.1:1", filepath.Join(work, "backup"), false)
+	scanDir := scannedBackupDir(t, work, "ab")
+
+	r := startKillRound(t, work, "backup-dir", "-c", cfgPath, "-backup-dir", scanDir)
+	waitExit(t, r)
+	out := r.output()
+	if code := r.state.ExitCode(); code != 2 {
+		t.Errorf("-backup-dir without backup_output_dir: exit code %d, want 2. Output:\n%s", code, out)
+	}
+	if !strings.Contains(out, "usage: -backup-file / -backup-dir / -resume-backup require -c config with backup_output_dir=<path>") || strings.Contains(out, "=== backup accounts ===") {
+		t.Errorf("-backup-dir without backup_output_dir: want the usage error naming backup_output_dir and no backup run. Output:\n%s", out)
+	}
+}
+
+// TestCommandLineNamesTheBucketWithoutABackupBucket — a backup of one bucket
+// on its own needs a backup bucket for -bkt's bucket in backup_buckets. Here
+// ef has none: the run does not start, and the usage error names the bucket.
+func TestCommandLineNamesTheBucketWithoutABackupBucket(t *testing.T) {
+	work := t.TempDir()
+	cfgPath := filepath.Join(work, "cfg.yaml")
+	cfg := fmt.Sprintf(`endpoints:
+  - 127.0.0.1:1
+scheme: http
+accounts:
+  - ak: t
+    sk: t
+    buckets: [ab, cd, ef]
+backup_buckets:
+  ab: ab_backup
+  cd: cd_backup
+backup_output_dir: %s
+output_dir_timestamp: false
+`, filepath.Join(work, "out"))
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0644); err != nil {
+		t.Fatal(err)
+	}
+	r := startKillRound(t, work, "no-backup-bucket", "-c", cfgPath, "-bkt", "ef", "-backup-file", filepath.Join(work, "input"))
+	waitExit(t, r)
+	out := r.output()
+	if code := r.state.ExitCode(); code != 2 {
+		t.Errorf("-bkt ef -backup-file: exit code %d, want 2 (ef has no backup bucket). Output:\n%s", code, out)
+	}
+	if !strings.Contains(out, `bucket "ef"`) || !strings.Contains(out, "backup_buckets") || strings.Contains(out, "=== config ===") {
+		t.Errorf("-bkt ef -backup-file: want a usage error naming ef and backup_buckets, and no config snapshot. Output:\n%s", out)
+	}
+}
+
+// TestCommandLineResumeDirFinishesABackupRun — -resume-dir given the
+// directory of a backup run finishes that run, not a scan run's. The
+// execution skips ab and cd, whose lists are empty, and goes on with ef,
+// whose list has a row; it stops at the check of ef: nothing listens on the
+// endpoint.
+func TestCommandLineResumeDirFinishesABackupRun(t *testing.T) {
+	work := t.TempDir()
+	cfgPath := filepath.Join(work, "cfg.yaml")
+	cfg := fmt.Sprintf(`endpoints:
+  - 127.0.0.1:1
+scheme: http
+accounts:
+  - ak: t
+    sk: t
+    buckets: [ab, cd, ef]
+backup_buckets:
+  ab: ab_backup
+  cd: cd_backup
+  ef: ef_backup
+`)
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(work, "backup")
+	startBackupRun(t, dir, filepath.Join(work, "scan"))
+	backupDone(t, dir, "ab", "")
+	backupDone(t, dir, "cd", "")
+	put(t, filepath.Join(dir, "ef", backupListName), row("ef", "k1", "one"))
+
+	r := startKillRound(t, work, "resume-dir-backup", "-c", cfgPath, "-resume-dir", dir)
+	waitExit(t, r)
+	out := r.output()
+	if code := r.state.ExitCode(); code != 1 {
+		t.Errorf("-resume-dir on a backup run: exit code %d, want 1 (the run starts and stops at the check of ef). Output:\n%s", code, out)
+	}
+	for _, want := range []string{
+		"=== backup accounts ===", "run=resume dir=" + dir + " ",
+		"bucket=ab skipped", "bucket=ef backup: go on from row 1", "preflight: endpoint ",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("-resume-dir on a backup run: output missing %q\nfull:\n%s", want, out)
 		}
 	}
 }

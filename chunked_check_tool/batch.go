@@ -59,9 +59,10 @@ var clearedAtRoot = []string{
 //
 // A bucket that was scanned carries the numbers of that scan, the ones its
 // own summary prints; one that was checked again carries the numbers of
-// that recheck. They belong to this execution alone: nothing is added up
-// over the executions that finished the bucket. A bucket that was not
-// scanned carries the reason in Err.
+// that recheck; one that was backed up carries the numbers of that backup.
+// They belong to this execution alone: nothing is added up over the
+// executions that finished the bucket. A bucket that was not scanned, or
+// not backed up, carries the reason in Err.
 type bucketResult struct {
 	Bucket   string
 	Status   string
@@ -69,25 +70,39 @@ type bucketResult struct {
 	Scan     *StatsSnapshot // the listing and checking of this execution, when one ran
 	ScanMode RunMode        // the mode Scan's numbers are printed in
 	Recheck  *StatsSnapshot // the recheck of this execution, when one ran
+	Backup   *StatsSnapshot // the backup of this execution; zeros when the list had no row
+	// ScanUnfinished is why the scan of the bucket was not finished when a
+	// backup run read its rows ("" when it was); ScanDir is the directory
+	// of that scan run.
+	ScanUnfinished string
+	ScanDir        string
 }
 
 // lines are the bucket's lines for the log of the run: the numbers of the
-// scan and of the recheck, each with the bucket's status, or the reason it
-// was not scanned. A skipped bucket has its name and nothing else: it was
-// not processed in this execution.
+// scan, of the recheck and of the backup, each with the bucket's status, or
+// the reason it was not scanned or not backed up. A skipped bucket has its
+// name and nothing else: it was not processed in this execution.
 func (r bucketResult) lines() []string {
+	var lines []string
+	if r.ScanUnfinished != "" {
+		lines = append(lines, scanNotFinishedLine(r.Bucket, r.ScanUnfinished, r.ScanDir))
+	}
 	switch r.Status {
 	case statusNotScanned:
-		return []string{"bucket=" + r.Bucket + " not_scanned err=" + errorOnOneLine(r.Err)}
+		return append(lines, "bucket="+r.Bucket+" not_scanned err="+errorOnOneLine(r.Err))
+	case statusNotBackedUp:
+		return append(lines, "bucket="+r.Bucket+" not_backed_up err="+errorOnOneLine(r.Err))
 	case statusSkipped:
-		return []string{"bucket=" + r.Bucket + " skipped"}
+		return append(lines, "bucket="+r.Bucket+" skipped")
 	}
-	var lines []string
 	if r.Scan != nil {
 		lines = append(lines, fmt.Sprintf("bucket=%s scan %s %s", r.Bucket, r.Status, snapshotValues(*r.Scan, r.ScanMode)))
 	}
 	if r.Recheck != nil {
 		lines = append(lines, fmt.Sprintf("bucket=%s recheck %s %s", r.Bucket, r.Status, snapshotValues(*r.Recheck, ModeCheckFile)))
+	}
+	if r.Backup != nil {
+		lines = append(lines, fmt.Sprintf("bucket=%s backup %s %s", r.Bucket, r.Status, snapshotValues(*r.Backup, ModeBackup)))
 	}
 	return lines
 }
@@ -219,12 +234,23 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 	// The summary is grouped by account: a line for the account, then each
 	// of its buckets, so that every bucket's result can be read without
 	// opening the bucket's directory.
+	_, notOK := logGroupedResults(blog, cfg.Accounts, results)
+	logBatchf(blog, "buckets=%d ok=%d not_ok=%d", len(results), len(results)-notOK, notOK)
+	if notOK > 0 {
+		return fmt.Errorf("%d of %d buckets are not ok; to finish them run again with -resume-dir %s", notOK, len(results), dir)
+	}
+	return nil
+}
+
+// logGroupedResults writes a run's summary to w, grouped by account: a line
+// for the account, then each of its buckets' lines. It returns how many
+// buckets were written and how many of them are not ok.
+func logGroupedResults(w io.Writer, accounts []Account, results []bucketResult) (processed, notOK int) {
 	byBucket := make(map[string]bucketResult, len(results))
 	for _, res := range results {
 		byBucket[res.Bucket] = res
 	}
-	notOK := 0
-	for i, a := range cfg.Accounts {
+	for i, a := range accounts {
 		headingWritten := false
 		for _, bkt := range a.Buckets {
 			res, inRun := byBucket[bkt]
@@ -232,22 +258,19 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 				continue // -bkt did not select this bucket
 			}
 			if !headingWritten {
-				logBatchf(blog, "%s", accountLine(i, a))
+				logBatchf(w, "%s", accountLine(i, a))
 				headingWritten = true
 			}
 			for _, line := range res.lines() {
-				logBatchf(blog, "%s", line)
+				logBatchf(w, "%s", line)
 			}
+			processed++
 			if res.notOK() {
 				notOK++
 			}
 		}
 	}
-	logBatchf(blog, "buckets=%d ok=%d not_ok=%d", len(results), len(results)-notOK, notOK)
-	if notOK > 0 {
-		return fmt.Errorf("%d of %d buckets are not ok; to finish them run again with -resume-dir %s", notOK, len(results), dir)
-	}
-	return nil
+	return processed, notOK
 }
 
 // scanBucketInRun is one execution's work on one bucket of the run in
@@ -422,7 +445,8 @@ func withScanNumbers(bcfg *Config, res bucketResult, snap StatsSnapshot, bucketD
 
 // scanStopped sorts out an error that ended a scan or a recheck before it
 // did anything: a refusal from the storage leaves the bucket not scanned
-// and the run goes on; anything else stops the run.
+// and the run goes on; anything else stops the run. backupStopped is the
+// same for the backup of a bucket.
 func scanStopped(res bucketResult, err error) (bucketResult, error) {
 	if extractHTTPStatusCode(err) != 0 {
 		res.Status, res.Err = statusNotScanned, err
@@ -476,7 +500,7 @@ func startRecheckRound(bucketDir string) (started bool, err error) {
 	}
 	err = putRunList(bucketDir, checkRunFiles, func(w *bufio.Writer) error {
 		for _, name := range failures {
-			if err := copyWholeRows(w, filepath.Join(bucketDir, name), bucketDir); err != nil {
+			if err := copyWholeRows(w, filepath.Join(bucketDir, name), bucketDir, "the recheck"); err != nil {
 				return err
 			}
 		}
@@ -495,8 +519,9 @@ func startRecheckRound(bucketDir string) (started bool, err error) {
 
 // copyWholeRows writes the lines of the file at path to w. A last line
 // without a newline is left out: it was being written when the process
-// stopped, and half a row names no object. The bucket's log says so.
-func copyWholeRows(w *bufio.Writer, path, bucketDir string) error {
+// stopped, and half a row names no object. The log in bucketDir says so,
+// naming round: what the row is left out of.
+func copyWholeRows(w *bufio.Writer, path, bucketDir, round string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -507,7 +532,7 @@ func copyWholeRows(w *bufio.Writer, path, bucketDir string) error {
 		line, err := r.ReadString('\n')
 		if errors.Is(err, io.EOF) {
 			if len(line) > 0 {
-				noteInBucketLog(bucketDir, "%s ends with a torn row (it has no newline; the process stopped while writing it); the row is left out of the recheck", filepath.Base(path))
+				noteInBucketLog(bucketDir, "%s ends with a torn row (it has no newline; the process stopped while writing it); the row is left out of %s", filepath.Base(path), round)
 			}
 			return nil
 		}
@@ -706,8 +731,22 @@ func clearBucketResults(bucketDir string) error {
 // its run.log holds the account list every scan run writes first. The
 // directory of one bucket has a run.log too, without the list.
 func isScanRunDir(dir string) bool {
-	data, err := os.ReadFile(filepath.Join(dir, "run.log"))
-	return err == nil && strings.Contains(string(data), "=== accounts ===")
+	return runLogSays(dir, "=== accounts ===")
+}
+
+// runLogSays reports whether a line of the run.log in dir, without the time
+// in front of it, is exactly marker.
+func runLogSays(dir, marker string) bool {
+	data, err := os.ReadFile(filepath.Join(dir, runLogName))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimLeft(line, "0123456789/: ") == marker {
+			return true
+		}
+	}
+	return false
 }
 
 // writeScanPrefix makes <dir>/prefix.txt hold the run's prefix, whole or

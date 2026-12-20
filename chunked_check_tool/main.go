@@ -19,13 +19,14 @@ import (
 
 func main() {
 	cfgPath := flag.String("c", "", "config yaml path")
-	bucket := flag.String("bkt", "", "bucket name; optional: scan only this bucket, it must be listed in accounts (default: every bucket of accounts). The other flags below each need it")
+	bucket := flag.String("bkt", "", "bucket name; optional: scan only this bucket, it must be listed in accounts (default: every bucket of accounts). Only -list-file, -check-file, -backup-file, -resume-list, -resume-check and -resume-backup need it")
 	prefix := flag.String("prefix", "", "list prefix, of every bucket scanned")
 	listFile := flag.String("list-file", "", "list file path: lines of prefix<US>marker (or prefix; US=\x1f, fields URL-escaped) from a prior run's list_failed.txt; re-enumerates from each failed page's cursor. Mutually exclusive with the other file flags; needs -bkt")
 	checkFile := flag.String("check-file", "", "check file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); re-checks the failure files of a prior run (check_failed.txt / mp_check_failed.txt / mismatch.txt); requires is_check=true; needs -bkt")
 	backupFile := flag.String("backup-file", "", "backup list file path: lines of bkt<US>key<US>etag (regular) or bkt<US>key<US>md5-partcnt<US>offset0<US>... (multipart; US=\x1f, key URL-escaped); heads each object, validates the type against the HEAD ETag, and relays it into its backup bucket (backup_buckets) without probing; needs -bkt")
+	backupDir := flag.String("backup-dir", "", "start a backup run: the output directory of a scan run; the corrupted objects each of its buckets' directories hold are relayed into their backup buckets (backup_buckets), one bucket after the other, or only -bkt's. Mutually exclusive with the other file flags and with -prefix")
 	resumeList := flag.String("resume-list", "", "resume a scan: the result directory (output_dir) of a scan run that was killed; the run goes on from the list_checkpoint.txt in it, seeding every directory that run had not finished (in-flight ones from their cursor). Mutually exclusive with the other file flags; -prefix must be empty (the snapshot defines the scope); needs -bkt")
-	resumeDir := flag.String("resume-dir", "", "finish a scan run: the output directory of a scan run (started without the flags below, or finished with this flag before). Each bucket of it that is not finished is continued from its checkpoint, has its failed pages listed again and its failed objects checked again, or is scanned from the beginning. Mutually exclusive with the other file flags and with -prefix")
+	resumeDir := flag.String("resume-dir", "", "finish a scan run or a backup run: the output directory of a scan run (started without the other flags, or finished with this flag before) or of a backup run (started with -backup-dir, or finished with this flag before); each bucket of it that is not finished is continued from its checkpoint, retried once, or, for a scan run, scanned from the beginning. Mutually exclusive with the other file flags and with -prefix")
 	resumeCheck := flag.String("resume-check", "", "resume a check-file run: the result directory (output_dir) of a -check-file or -resume-check run that was killed; checks the rows of its list after its checkpoint. Mutually exclusive with the other file flags; requires is_check=true; needs -bkt")
 	resumeBackup := flag.String("resume-backup", "", "resume a backup run: the result directory (backup_output_dir) of a -backup-file or -resume-backup run that was killed; backs up the rows of its list after its checkpoint. Mutually exclusive with the other file flags; needs -bkt")
 	flag.Parse()
@@ -49,19 +50,25 @@ func main() {
 	// The flags that name an input or a directory, in the order the usage
 	// gives them, are mutually exclusive.
 	fileFlags := 0
-	for _, s := range []string{*listFile, *checkFile, *backupFile, *resumeList, *resumeDir, *resumeCheck, *resumeBackup} {
+	for _, s := range []string{*listFile, *checkFile, *backupFile, *backupDir, *resumeList, *resumeDir, *resumeCheck, *resumeBackup} {
 		if s != "" {
 			fileFlags++
 		}
 	}
 	if fileFlags > 1 {
-		fmt.Fprintln(os.Stderr, "usage: -list-file / -check-file / -backup-file / -resume-list / -resume-dir / -resume-check / -resume-backup are mutually exclusive")
+		fmt.Fprintln(os.Stderr, "usage: -list-file / -check-file / -backup-file / -backup-dir / -resume-list / -resume-dir / -resume-check / -resume-backup are mutually exclusive")
 		os.Exit(2)
 	}
 	// -resume-dir finishes a run whose prefix is in its directory; a
 	// -prefix on the same command line would silently disagree with it.
-	if *resumeDir != "" && *prefix != "" {
+	// -backup-dir backs up what a scan run found; a -prefix there would be
+	// ignored.
+	switch {
+	case *resumeDir != "" && *prefix != "":
 		fmt.Fprintln(os.Stderr, "usage: -resume-dir cannot be combined with -prefix (the run's directory records the prefix)")
+		os.Exit(2)
+	case *backupDir != "" && *prefix != "":
+		fmt.Fprintln(os.Stderr, "usage: -backup-dir cannot be combined with -prefix (a prefix says what a scan lists; the backup takes the rows the scan run found)")
 		os.Exit(2)
 	}
 	// Each of these processes one bucket, which -bkt names.
@@ -73,9 +80,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: -check-file / -resume-check require -c config with is_check=true")
 		os.Exit(2)
 	}
-	// A backup run, fresh or resumed, needs what a fresh one needs: a backup
-	// bucket for -bkt's bucket, a backup_buckets that holds as a whole, and
-	// somewhere to write.
+	// A backup of one bucket on its own, fresh or resumed, needs what a
+	// fresh one needs: a backup bucket for -bkt's bucket, and a
+	// backup_buckets that holds as a whole.
 	backupRun := *backupFile != "" || *resumeBackup != ""
 	if backupRun && cfg.BackupBucket == "" {
 		fmt.Fprintf(os.Stderr, "usage: -backup-file / -resume-backup need a backup bucket for bucket %q in backup_buckets\n", *bucket)
@@ -87,14 +94,37 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	if backupRun && cfg.BackupOutputDir == "" {
-		fmt.Fprintln(os.Stderr, "usage: -backup-file / -resume-backup require -c config with backup_output_dir=<path>")
+	// Any backup needs somewhere to write: of one bucket, or of the buckets
+	// of a scan run. What else a backup run needs — the scan run's
+	// directory, a backup bucket for each bucket with rows — is checked
+	// inside the run.
+	if (backupRun || *backupDir != "") && cfg.BackupOutputDir == "" {
+		fmt.Fprintln(os.Stderr, "usage: -backup-file / -backup-dir / -resume-backup require -c config with backup_output_dir=<path>")
 		os.Exit(2)
 	}
 
-	// Without one of those flags, and with -resume-dir, the work is a scan
-	// run: the configured buckets one after the other, or the one named.
+	// -backup-dir is a backup run over buckets. A run that is refused there
+	// ends like a scan run that fails, not as a usage error.
+	if *backupDir != "" {
+		if err := startBackupBatch(cfg, *bucket, *backupDir, *cfgPath, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	// -resume-dir finishes the run whose directory it names: a backup run's
+	// (see finishBackupBatch), or a scan run's. Without one of the file flags
+	// the work is a scan run: the configured buckets one after the other, or
+	// the one named.
 	if fileFlags == 0 || *resumeDir != "" {
+		if *resumeDir != "" && isBackupRunDir(*resumeDir) {
+			if err := finishBackupBatch(cfg, *bucket, *resumeDir, *cfgPath, os.Stdout, os.Stderr); err != nil {
+				fmt.Fprintln(os.Stderr, "error:", err)
+				os.Exit(1)
+			}
+			return
+		}
 		if err := runScanBatch(cfg, *bucket, *prefix, *resumeDir, *cfgPath, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
@@ -159,8 +189,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "       -c config.yaml -bkt <bucket> -list-file <path>    (re-lists the failed pages in list_failed.txt)")
 	fmt.Fprintln(w, "       -c config.yaml -bkt <bucket> -check-file <path>   (re-check failed objects from a prior run)")
 	fmt.Fprintln(w, "       -c config.yaml -bkt <bucket> -backup-file <path>  (requires a backup bucket for -bkt in backup_buckets)")
+	fmt.Fprintln(w, "       -c config.yaml [-bkt <bucket>] -backup-dir <dir>   (backs up the corrupted objects a scan run found in each bucket, or only -bkt)")
 	fmt.Fprintln(w, "       -c config.yaml -bkt <bucket> -resume-list <dir>    (goes on from a killed scan's result directory)")
-	fmt.Fprintln(w, "       -c config.yaml [-bkt <bucket>] -resume-dir <dir>  (finishes a scan run: continues, retries or scans each bucket that is not finished)")
+	fmt.Fprintln(w, "       -c config.yaml [-bkt <bucket>] -resume-dir <dir>  (finishes a scan run or a backup run: continues, retries or, for a scan run, scans each bucket that is not finished)")
 	fmt.Fprintln(w, "       -c config.yaml -bkt <bucket> -resume-check <dir>  (goes on from a killed check-file run's result directory)")
 	fmt.Fprintln(w, "       -c config.yaml -bkt <bucket> -resume-backup <dir>  (goes on from a killed backup run's result directory)")
 }
