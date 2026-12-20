@@ -90,12 +90,69 @@ func TestCheckFileBucketReturnsItsSummaryNumbers(t *testing.T) {
 	}
 }
 
+// TestBackupBucketReturnsItsSummaryNumbers — backupBucket hands back the
+// numbers of the backup it ran, the same ones it prints in its summary. A
+// backup run that processes several buckets writes them into the run's
+// own log.
+func TestBackupBucketReturnsItsSummaryNumbers(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	content := []byte("plain regular object body")
+	f.objects["reg1"] = fakeBackupObject{ETag: md5Hex(content), Content: content}
+	backupPath := filepath.Join(t.TempDir(), "list.txt")
+	row := "srcbucket\x1freg1\x1f" + md5Hex(content)
+	if err := os.WriteFile(backupPath, []byte(row+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	snap, err := backupBucket(backupRunConfig(f, t.TempDir()), "srcbucket", backupPath, "", &buf)
+	if err != nil {
+		t.Fatalf("backupBucket: %v", err)
+	}
+	for _, want := range []string{"read: 1 total_sec: ", "backup_ok: 1 backup_failed: 0 backup_mismatch: 0 parse_failed: 0"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("the summary does not say %q:\n%s", want, buf.String())
+		}
+	}
+	if snap.TotalSec <= 0 {
+		t.Errorf("TotalSec = %v, want the time the backup took", snap.TotalSec)
+	}
+	if want := (StatsSnapshot{ReadLines: 1, BackupOk: 1, TotalSec: snap.TotalSec}); snap != want {
+		t.Errorf("the returned numbers are %+v, want read 1, backup_ok 1 and no other", snap)
+	}
+}
+
+// TestBackupBucketReturnsNoNumbersWhenItCannotStart — a backup that stops
+// before it starts (here at the startup check) returns its error and no
+// numbers: nothing of the bucket was backed up.
+func TestBackupBucketReturnsNoNumbersWhenItCannotStart(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{
+		Endpoints: []string{"127.0.0.1:1"}, Scheme: "http", AK: "t", SK: "t",
+		OutputDir: dir, BackupOutputDir: dir, BackupBucket: "dstbucket", ListConcurrency: 1, CheckConcurrency: 1,
+	}
+	backupPath := filepath.Join(dir, "list.txt")
+	if err := os.WriteFile(backupPath, []byte("srcbucket\x1freg1\x1f"+md5Hex([]byte("body"))+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	snap, err := backupBucket(cfg, "srcbucket", backupPath, "", &buf)
+	if err == nil {
+		t.Fatal("backupBucket returned no error although nothing listens on the endpoint")
+	}
+	if !strings.Contains(err.Error(), "preflight") {
+		t.Errorf("the error is %q, want one that names the startup check", err)
+	}
+	if snap != (StatsSnapshot{}) {
+		t.Errorf("the returned numbers are %+v, want none", snap)
+	}
+}
+
 // TestSnapshotValuesMatchTheSummary — snapshotValues writes a snapshot's
 // numbers as name=value on one line, for the log of a run over several
 // buckets. Every number on that line is one the bucket's own summary
 // prints, with the same name and the same value.
 func TestSnapshotValuesMatchTheSummary(t *testing.T) {
-	for _, mode := range []RunMode{ModeListCheck, ModeListOnly, ModeCheckFile} {
+	for _, mode := range []RunMode{ModeListCheck, ModeListOnly, ModeCheckFile, ModeBackup} {
 		stats := NewStats()
 		stats.IncrListedObject()
 		stats.IncrListedObject()
@@ -110,6 +167,10 @@ func TestSnapshotValuesMatchTheSummary(t *testing.T) {
 		stats.IncrListParseFailed()
 		stats.IncrJournalSnapshotFailed()
 		stats.IncrReadLine()
+		stats.IncrBackupOk()
+		stats.IncrBackupFailed()
+		stats.IncrBackupMismatch()
+		stats.IncrParseFailed()
 		stats.AddListCall(time.Millisecond)
 		stats.AddGetCall(time.Millisecond)
 		stats.SetTotalDuration(3 * time.Second)
@@ -126,5 +187,15 @@ func TestSnapshotValuesMatchTheSummary(t *testing.T) {
 				t.Errorf("mode %v: %s is not a number of the summary:\n%s", mode, token, summary.String())
 			}
 		}
+	}
+}
+
+// TestSnapshotValuesPutTheBackupNumbersInOrder — a backup's line in the log
+// of a run over several buckets is read, backup_ok, backup_failed,
+// backup_mismatch, parse_failed and total_sec, in that order.
+func TestSnapshotValuesPutTheBackupNumbersInOrder(t *testing.T) {
+	snap := StatsSnapshot{ReadLines: 9, BackupOk: 4, BackupFailed: 3, BackupMismatch: 2, ParseFailed: 1, TotalSec: 3}
+	if want, got := "read=9 backup_ok=4 backup_failed=3 backup_mismatch=2 parse_failed=1 total_sec=3.00", snapshotValues(snap, ModeBackup); got != want {
+		t.Errorf("snapshotValues gave %q, want %q", got, want)
 	}
 }

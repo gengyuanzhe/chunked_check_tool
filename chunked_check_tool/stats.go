@@ -269,6 +269,9 @@ func snapshotValues(snap StatsSnapshot, mode RunMode) string {
 		fmt.Fprintf(&b, "read=%d list_failed=%d get_calls=%d ok_obj=%d corrupt_obj=%d ok_mp=%d corrupt_mp=%d check_failed=%d mp_check_failed=%d parse_failed=%d",
 			snap.ReadLines, snap.ListFailed, snap.GetCalls, snap.OkObjects, snap.CorruptedObjects,
 			snap.OkMp, snap.CorruptedMp, snap.CheckFailed, snap.MpCheckFailed, snap.ParseFailed)
+	case ModeBackup:
+		fmt.Fprintf(&b, "read=%d backup_ok=%d backup_failed=%d backup_mismatch=%d parse_failed=%d",
+			snap.ReadLines, snap.BackupOk, snap.BackupFailed, snap.BackupMismatch, snap.ParseFailed)
 	}
 	fmt.Fprintf(&b, " total_sec=%.2f", snap.TotalSec)
 	return b.String()

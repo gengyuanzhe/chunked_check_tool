@@ -556,10 +556,20 @@ func newWorker(cfg *Config, workerIdx int, bucket string, stats *Stats, act *wor
 	return w
 }
 
-// runBackup drives the backup pipeline: make the run's list and archive it
+// runBackup is the backup of one bucket, -backup-file or -resume-backup,
+// and returns only its error. The numbers of the backup come from
+// backupBucket, which it calls.
+func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.Writer) error {
+	_, err := backupBucket(cfg, bucket, backupFile, resumeBackup, stdout)
+	return err
+}
+
+// backupBucket drives the backup pipeline: make the run's list and archive it
 // to the backup bucket, then check_concurrency workers consume backupJobs
 // (HEAD → type validation → relay). See BackupChecker for the per-task
-// routing.
+// routing. It returns the numbers of the backup, the ones its summary
+// prints, for the log of a run over several buckets; a backup that stops
+// before it produces any returns none.
 //
 // The run's list is <BackupOutputDir>/backup_list.txt. A -backup-file run
 // copies its input file there. A -resume-backup run names the result
@@ -568,9 +578,9 @@ func newWorker(cfg *Config, workerIdx int, bucket string, stats *Stats, act *wor
 // the work goes on from there. Either way the run keeps a checkpoint of its
 // own, so it can be resumed in turn. Exactly one of backupFile and
 // resumeBackup is set.
-func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.Writer) error {
+func backupBucket(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.Writer) (StatsSnapshot, error) {
 	if err := preflightCheck(cfg, bucket); err != nil {
-		return err
+		return StatsSnapshot{}, err
 	}
 	dir := cfg.BackupOutputDir
 	if resumeBackup != "" {
@@ -578,7 +588,7 @@ func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.W
 		// output_dir_timestamp: false they are the previous run's files, and
 		// a run that cannot resume has to leave them as they are.
 		if _, err := os.Stat(filepath.Join(resumeBackup, backupListName)); err != nil {
-			return fmt.Errorf("resume backup: %s has no %s (it is not the result directory of a backup run, or that run was killed before its list was in place; start again with -backup-file)", resumeBackup, backupListName)
+			return StatsSnapshot{}, fmt.Errorf("resume backup: %s has no %s (it is not the result directory of a backup run, or that run was killed before its list was in place; start again with -backup-file)", resumeBackup, backupListName)
 		}
 	}
 	// The per-node slow-worker table, shared by the backup workers' slow modes
@@ -587,7 +597,7 @@ func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.W
 	nodes := newNodeStatus(cfg.Endpoints)
 	out, err := NewBackupOutput(cfg, bucket)
 	if err != nil {
-		return fmt.Errorf("output: %w", err)
+		return StatsSnapshot{}, fmt.Errorf("output: %w", err)
 	}
 	stats := NewStats()
 	printer := NewProgressPrinter(stdout, ModeBackup)
@@ -604,14 +614,14 @@ func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.W
 		listRows, checkpoint, remaining, err := writeResumeList(resumeBackup, dir, backupRunFiles)
 		if err != nil {
 			out.Close()
-			return fmt.Errorf("resume backup: %w", err)
+			return StatsSnapshot{}, fmt.Errorf("resume backup: %w", err)
 		}
 		log.Printf("backup: resume from %s: %d rows in its list, checkpoint after row %d, %d rows to back up", resumeBackup, listRows, checkpoint, remaining)
 	default:
 		archiveBase = strings.TrimSuffix(filepath.Base(backupFile), ".txt")
 		if err := copyRunList(backupFile, dir, backupRunFiles); err != nil {
 			out.Close()
-			return fmt.Errorf("copy the backup list to %s: %w", listPath, err)
+			return StatsSnapshot{}, fmt.Errorf("copy the backup list to %s: %w", listPath, err)
 		}
 	}
 	// The list archive is the record of what this run intended to back up,
@@ -619,7 +629,7 @@ func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.W
 	// archived. Abort before touching any object if this fails.
 	if err := uploadBackupList(context.Background(), cfg, bucket, listPath, archiveBase); err != nil {
 		out.Close()
-		return err
+		return StatsSnapshot{}, err
 	}
 
 	ch := make(chan backupJob, objChCapacity(cfg))
@@ -678,7 +688,7 @@ func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.W
 	}
 	stats.SetTotalDuration(time.Since(start))
 	stats.PrintSummary(stdout, ModeBackup)
-	return srcErr
+	return stats.Snapshot(), srcErr
 }
 
 // objChCapacity is the capacity of the channel the tasks of a run wait in:
