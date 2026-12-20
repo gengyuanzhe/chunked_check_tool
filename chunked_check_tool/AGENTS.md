@@ -731,7 +731,7 @@ check-file 模式（`-check-file`、`-resume-check`）定期写 checkpoint，被
 - 续跑之前确认上一轮的进程已经退出。`output_dir_timestamp: false` 时，上一轮如果还在运行，会在续跑这一轮换掉清单之后继续写自己的 checkpoint；之后再续跑就会跳过新清单里没处理过的行。
 - 续跑不重试失败的对象。被杀过几次，就有几个目录的 `check_failed.txt`（多段对象在 `mp_check_failed.txt`），每个都要用 `-check-file` 各自重试。
 - `check_checkpoint.txt` 的内容不是行号（例如整机断电之后它成了空文件）：续跑报错退出。删掉这个文件再续跑，会从清单的第 1 行重做，不会漏。
-- **实跑记录（2026-12-04，真实二进制 + 假 S3，`TestCheckFileRunSurvivesKillAndResumesToEnd`）**：清单 60 行；第 29 行的对象在源桶里不存在（HEAD 404）；假 S3 扣住第 31 行的 GET 不回。等 run.log 出现 `row 30` 的 checkpoint 行后 `kill -9`。被杀的那一轮：`ok_objects.txt` 里有第 1 到 30 行（除第 29 行）的结果，`check_failed.txt` 里有第 29 行的结果，清单是完整的 60 行。用 `-resume-check` 续跑到同一个目录：`read: 30`、`ok_obj: 30`；两轮的结果合起来，除第 29 行外每个对象都在 `ok_objects.txt` 里；第 30 行及之前的行没有被重复读取；目录里的清单变成第 31 到 60 行，checkpoint 是 30，没有留下 `.tmp` 文件。故意改坏一处（续跑时照搬上一轮的整份清单、无视 checkpoint），这个测试会失败。被杀那一轮的另一个 worker 会继续处理 checkpoint 之后的行，所以这些行在续跑时会再做一遍（设计内，见不变量 30）。私有存储上没有实跑。
+- **实跑记录（2026-12-04，真实二进制 + 假 S3，`TestCheckFileRunSurvivesKillAndResumesToEnd`）**：清单 60 行；第 29 行的对象在源桶里不存在（HEAD 404）；假 S3 扣住第 31 行的 GET 不回。等 run.log 出现 `row 30` 的 checkpoint 行后 `kill -9`。被杀的那一轮：`ok_objects.txt` 里有第 1 到 30 行（除第 29 行）的结果，`check_failed.txt` 里有第 29 行的结果，清单是完整的 60 行。用 `-resume-check` 续跑到同一个目录：`read: 30`、`ok_obj: 30`；两轮的结果合起来，除第 29 行外每个对象都在 `ok_objects.txt` 里；第 30 行及之前的行没有被重复读取；目录里的清单变成第 31 到 60 行，checkpoint 是 30，没有留下 `.tmp` 文件。清单的每一行都带着 owner（`owner-a`，和 `check_failed.txt` 的行一样）：两轮的结果都写在 `owner-a/` 下，被杀那一轮写出的失败行也带着它，没有 `_unknown/`；读入时把 owner 丢掉，这个测试会失败。故意改坏一处（续跑时照搬上一轮的整份清单、无视 checkpoint），这个测试会失败。被杀那一轮的另一个 worker 会继续处理 checkpoint 之后的行，所以这些行在续跑时会再做一遍（设计内，见不变量 30）。私有存储上没有实跑。
 
 ### 7.6 备份被中断后的续跑（`-resume-backup`）
 

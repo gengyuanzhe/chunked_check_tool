@@ -46,6 +46,8 @@ progress_interval_sec: 1000000
 // one, whose object the source bucket does not have, included. The resumed
 // run checks the 30 rows after the checkpoint and does not touch the rows
 // before it. Together the two runs give every row of the list its verdict.
+// Every row names its owner, and both runs write their results under that
+// owner, as they do for a row of check_failed.txt.
 func TestCheckFileRunSurvivesKillAndResumesToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("it starts and kills a real process; run without -short")
@@ -56,9 +58,11 @@ func TestCheckFileRunSurvivesKillAndResumesToEnd(t *testing.T) {
 	cfgPath := filepath.Join(work, "cfg.yaml")
 	writeCheckKillConfig(t, cfgPath, f.host(), outDir)
 
-	// A check-file row names the object and its ETag; every object of the
-	// fake is clean.
-	row := func(n int) string { return "srcbucket\x1f" + backupKillKey(n) + "\x1f" + f.etag }
+	// A check-file row names the object, its ETag and its owner; every object
+	// of the fake is clean.
+	const owner = "owner-a"
+	result := func(n int) string { return "srcbucket\x1f" + backupKillKey(n) + "\x1f" + f.etag }
+	row := func(n int) string { return result(n) + "\x1f" + owner }
 	var list strings.Builder
 	for n := 1; n <= backupKillRows; n++ {
 		list.WriteString(row(n))
@@ -68,8 +72,8 @@ func TestCheckFileRunSurvivesKillAndResumesToEnd(t *testing.T) {
 	if err := os.WriteFile(input, []byte(list.String()), 0644); err != nil {
 		t.Fatal(err)
 	}
-	okObjects := filepath.Join(outDir, "_unknown", "ok_objects.txt")
-	checked := func(n int) bool { return fileHasLine(t, okObjects, row(n)) }
+	okObjects := filepath.Join(outDir, owner, "ok_objects.txt")
+	checked := func(n int) bool { return fileHasLine(t, okObjects, result(n)) }
 
 	// 1. A fresh check-file run, killed once its checkpoint has passed row 30
 	// while the GET of row 31 is still held.
@@ -103,9 +107,8 @@ func TestCheckFileRunSurvivesKillAndResumesToEnd(t *testing.T) {
 			t.Errorf("ok_objects.txt has no line for row %d, which the checkpoint says is over", n)
 		}
 	}
-	// The failure row is the input row and the owner the input row named:
-	// none here.
-	if !fileHasLine(t, filepath.Join(outDir, "check_failed.txt"), row(backupKillMissingRow)+"\x1f_unknown") {
+	// The failure row is the input row, the owner it named included.
+	if !fileHasLine(t, filepath.Join(outDir, "check_failed.txt"), row(backupKillMissingRow)) {
 		t.Errorf("check_failed.txt has no line for row %d, which the checkpoint says is over", backupKillMissingRow)
 	}
 
@@ -128,6 +131,10 @@ func TestCheckFileRunSurvivesKillAndResumesToEnd(t *testing.T) {
 		if want := n != backupKillMissingRow; checked(n) != want {
 			t.Errorf("row %d is in ok_objects.txt: %v; want %v", n, checked(n), want)
 		}
+	}
+	// Nothing went under _unknown: every row named its owner.
+	if _, err := os.Stat(filepath.Join(outDir, "_unknown")); !os.IsNotExist(err) {
+		t.Errorf("_unknown exists (err=%v); want none, every row named its owner", err)
 	}
 	// The rows up to the checkpoint were each read once, by the killed run,
 	// and not again. Row 31 was asked for by the killed run and once more by
