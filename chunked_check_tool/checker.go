@@ -268,11 +268,11 @@ func (c *Checker) Handle(task VerifyTask) (nodeVerdict, error) {
 				// The row carries the ETag of the input row: the HEAD that
 				// would give the object's current one is what failed. Without
 				// it the row would not be in the shape -check-file reads.
-				c.out.WriteMpCheckFailed(task.Key, task.LineETag, task.Offsets)
+				c.out.WriteMpCheckFailed(task.OwnerID, task.Key, task.LineETag, task.Offsets)
 				c.out.WriteMpCheckFailedLog(task.Key, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 				c.stats.IncrMpCheckFailed()
 			} else {
-				c.out.WriteCheckFailed(task.Key, task.LineETag)
+				c.out.WriteCheckFailed(task.OwnerID, task.Key, task.LineETag)
 				c.out.WriteCheckFailedLog(task.Key, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 				c.stats.IncrCheckFailed()
 			}
@@ -393,11 +393,11 @@ func (c *Checker) verify(task VerifyTask, headAnswered bool) (nodeVerdict, error
 		return nodeAnswered, nil
 	case probeFailed:
 		if task.IsMultipart {
-			c.out.WriteMpCheckFailed(task.Key, task.ETag, task.Offsets)
+			c.out.WriteMpCheckFailed(task.OwnerID, task.Key, task.ETag, task.Offsets)
 			c.out.WriteMpCheckFailedLog(task.Key, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 			c.stats.IncrMpCheckFailed()
 		} else {
-			c.out.WriteCheckFailed(task.Key, task.ETag)
+			c.out.WriteCheckFailed(task.OwnerID, task.Key, task.ETag)
 			c.out.WriteCheckFailedLog(task.Key, extractHTTPStatusCode(err), extractS3Code(err), extractRequestID(err), err)
 			c.stats.IncrCheckFailed()
 		}

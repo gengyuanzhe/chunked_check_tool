@@ -29,6 +29,9 @@ const (
 	offsets2  = "\x1f0\x1f5242880"
 	offsets3  = "\x1f0\x1f5242880\x1f10485760"
 	rowSuffix = "\x1f" + regETag
+	// ownerUnknown is the owner field of a failure row for an object without
+	// an owner.
+	ownerUnknown = "\x1f_unknown"
 )
 
 // TestOutputPerOwnerRouting verifies that writes for two different owners
@@ -140,11 +143,11 @@ func TestOutputOffsetModeMpCheckFailedEnabled(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: true, MultipartCheckMode: MultipartCheckModeOffset}
 	o, _ := NewOutput(cfg, "test-bkt", FileInputNone)
-	o.WriteMpCheckFailed("mp/k1", mp2ETag, []int64{0, 5242880})
+	o.WriteMpCheckFailed("", "mp/k1", mp2ETag, []int64{0, 5242880})
 	o.Close()
 	data, _ := os.ReadFile(filepath.Join(dir, "mp_check_failed.txt"))
-	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fmp/k1\x1f"+mp2ETag+offsets2 {
-		t.Errorf("mp_check_failed.txt = %q, want %q", line, "test-bkt\x1fmp/k1\x1f"+mp2ETag+offsets2)
+	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fmp/k1\x1f"+mp2ETag+ownerUnknown+offsets2 {
+		t.Errorf("mp_check_failed.txt = %q, want %q", line, "test-bkt\x1fmp/k1\x1f"+mp2ETag+ownerUnknown+offsets2)
 	}
 }
 
@@ -212,11 +215,11 @@ func TestOutputCheckFailedAtRoot(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: true}
 	o, _ := NewOutput(cfg, "test-bkt", FileInputNone)
-	o.WriteCheckFailed("obj/c", regETag)
+	o.WriteCheckFailed("", "obj/c", regETag)
 	o.Close()
 	data, _ := os.ReadFile(filepath.Join(dir, "check_failed.txt"))
-	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fobj/c"+rowSuffix {
-		t.Errorf("check_failed.txt = %q, want %q", line, "test-bkt\x1fobj/c"+rowSuffix)
+	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fobj/c"+rowSuffix+ownerUnknown {
+		t.Errorf("check_failed.txt = %q, want %q", line, "test-bkt\x1fobj/c"+rowSuffix+ownerUnknown)
 	}
 	// Per-owner folder should NOT have been created just from a check_failed.
 	if _, err := os.Stat(filepath.Join(dir, "owner-A")); !os.IsNotExist(err) {
@@ -230,11 +233,11 @@ func TestOutputMpCheckFailedAtRoot(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: true, MultipartCheckMode: MultipartCheckModeOffset}
 	o, _ := NewOutput(cfg, "test-bkt", FileInputNone)
-	o.WriteMpCheckFailed("mp/k1", mp2ETag, []int64{0, 5242880})
+	o.WriteMpCheckFailed("", "mp/k1", mp2ETag, []int64{0, 5242880})
 	o.Close()
 	data, _ := os.ReadFile(filepath.Join(dir, "mp_check_failed.txt"))
-	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fmp/k1\x1f"+mp2ETag+offsets2 {
-		t.Errorf("mp_check_failed.txt = %q, want %q", line, "test-bkt\x1fmp/k1\x1f"+mp2ETag+offsets2)
+	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fmp/k1\x1f"+mp2ETag+ownerUnknown+offsets2 {
+		t.Errorf("mp_check_failed.txt = %q, want %q", line, "test-bkt\x1fmp/k1\x1f"+mp2ETag+ownerUnknown+offsets2)
 	}
 }
 
@@ -244,7 +247,7 @@ func TestOutputMpCheckFailedSkippedWhenSwitchOff(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{OutputDir: dir, IsCheck: true, MultipartCheckMode: MultipartCheckModeOff}
 	o, _ := NewOutput(cfg, "test-bkt", FileInputNone)
-	o.WriteMpCheckFailed("mp/k1", mp2ETag, []int64{0, 5242880}) // no-op
+	o.WriteMpCheckFailed("", "mp/k1", mp2ETag, []int64{0, 5242880}) // no-op
 	o.Close()
 	if _, err := os.Stat(filepath.Join(dir, "mp_check_failed.txt")); !os.IsNotExist(err) {
 		t.Errorf("mp_check_failed.txt should not exist when switch off, got %v", err)
@@ -307,10 +310,10 @@ func TestOutputListOnlySkipsPerOwnerFiles(t *testing.T) {
 	// Defensive: even if someone calls these, they should be no-ops.
 	o.WriteCorrupted("owner-A", "k1", regETag)
 	o.WriteMultipartAll("owner-A", "k2", mp2ETag)
-	o.WriteCheckFailed("k3", regETag)
+	o.WriteCheckFailed("", "k3", regETag)
 	o.WriteSuccess("owner-A", "k4", regETag)
 	o.WriteListFailed("prefix/", "")
-	o.WriteMpCheckFailed("k5", mp2ETag, []int64{0, 5242880})
+	o.WriteMpCheckFailed("", "k5", mp2ETag, []int64{0, 5242880})
 	if err := o.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -430,14 +433,14 @@ func TestNewOutputCheckFileModeEnablesMultipartResults(t *testing.T) {
 	}
 	o.WriteCorruptedMultipart("", "mp-bad", mp2ETag, []int64{0, 1024})
 	o.WriteMultipartOk("", "mp-ok", mp2ETag, []int64{0, 1024})
-	o.WriteMpCheckFailed("mp-err", mp2ETag, []int64{0, 1024})
+	o.WriteMpCheckFailed("", "mp-err", mp2ETag, []int64{0, 1024})
 	o.WriteMultipartAll("", "mp-drift", mp2ETag) // type-drift fallback — enabled here
 	if err := o.Close(); err != nil {
 		t.Fatal(err)
 	}
 	assertFileContent(t, dir, filepath.Join("_unknown", "corrupted_mp.txt"), "test-bkt\x1fmp-bad\x1f"+mp2ETag+"\x1f0\x1f1024\n")
 	assertFileContent(t, dir, filepath.Join("_unknown", "ok_mp.txt"), "test-bkt\x1fmp-ok\x1f"+mp2ETag+"\x1f0\x1f1024\n")
-	assertFileContent(t, dir, "mp_check_failed.txt", "test-bkt\x1fmp-err\x1f"+mp2ETag+"\x1f0\x1f1024\n")
+	assertFileContent(t, dir, "mp_check_failed.txt", "test-bkt\x1fmp-err\x1f"+mp2ETag+ownerUnknown+"\x1f0\x1f1024\n")
 	assertFileContent(t, dir, filepath.Join("_unknown", "mp.txt"), "test-bkt\x1fmp-drift\x1f"+mp2ETag+"\n")
 }
 
@@ -479,13 +482,13 @@ func TestOutputPeriodicFlushRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer o.Close()
-	o.WriteCheckFailed("obj/k1", regETag)
+	o.WriteCheckFailed("", "obj/k1", regETag)
 
 	path := filepath.Join(dir, "check_failed.txt")
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		data, err := os.ReadFile(path)
-		if err == nil && strings.TrimSpace(string(data)) == "test-bkt\x1fobj/k1"+rowSuffix {
+		if err == nil && strings.TrimSpace(string(data)) == "test-bkt\x1fobj/k1"+rowSuffix+ownerUnknown {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -548,7 +551,7 @@ func TestOutputFlushAndSyncRoot(t *testing.T) {
 	}
 	defer o.Close()
 	for i := 0; i < 1500; i++ { // more than the 1024 channel capacity
-		o.WriteCheckFailed(fmt.Sprintf("obj/k%04d", i), regETag)
+		o.WriteCheckFailed("", fmt.Sprintf("obj/k%04d", i), regETag)
 	}
 	if err := o.FlushAndSync(); err != nil {
 		t.Fatalf("FlushAndSync: %v", err)
@@ -606,7 +609,7 @@ func TestOutputFlushAndSyncLiveProducer(t *testing.T) {
 	go func() {
 		defer close(done)
 		for i := 0; i < N; i++ {
-			o.WriteCheckFailed(fmt.Sprintf("obj/k%04d", i), regETag)
+			o.WriteCheckFailed("", fmt.Sprintf("obj/k%04d", i), regETag)
 			if i%100 == 0 {
 				if err := o.FlushAndSync(); err != nil { // concurrent flusher vs producer
 					t.Errorf("FlushAndSync (concurrent with the producer): %v", err)
@@ -648,12 +651,12 @@ func TestOutputFlushAndSyncWritesAndSyncsResultFiles(t *testing.T) {
 		synced = append(synced, f.Name())
 		return nil
 	}
-	o.WriteCheckFailed("k1", regETag)
+	o.WriteCheckFailed("", "k1", regETag)
 	o.WriteSuccess("", "k2", regETag)
 	if err := o.FlushAndSync(); err != nil {
 		t.Fatalf("FlushAndSync: %v", err)
 	}
-	assertFileContent(t, dir, "check_failed.txt", "bkt\x1fk1"+rowSuffix+"\n")
+	assertFileContent(t, dir, "check_failed.txt", "bkt\x1fk1"+rowSuffix+ownerUnknown+"\n")
 	assertFileContent(t, dir, filepath.Join("_unknown", "ok_objects.txt"), "bkt\x1fk2"+rowSuffix+"\n")
 	for _, want := range []string{"list_failed.txt", "parse_failed.txt", "check_failed.txt", filepath.Join("_unknown", "ok_objects.txt")} {
 		if !containsString(synced, filepath.Join(dir, want)) {
@@ -677,7 +680,7 @@ func TestOutputFlushAndSyncReturnsSyncError(t *testing.T) {
 		}
 		return nil
 	}
-	o.WriteCheckFailed("k1", regETag)
+	o.WriteCheckFailed("", "k1", regETag)
 	if err := o.FlushAndSync(); err == nil || !strings.Contains(err.Error(), "disk on fire") {
 		t.Errorf("FlushAndSync error = %v, want one containing %q", err, "disk on fire")
 	}
@@ -700,7 +703,7 @@ func TestOutputFlushAndSyncErrorNamesFile(t *testing.T) {
 		}
 		return nil
 	}
-	o.WriteCheckFailed("k1", regETag)
+	o.WriteCheckFailed("", "k1", regETag)
 	err = o.FlushAndSync()
 	if !errors.Is(err, cause) {
 		t.Errorf("FlushAndSync error = %v, want one wrapping the fsync error", err)
@@ -723,23 +726,23 @@ func TestOutputRecordFileSeparatorAndEscape(t *testing.T) {
 	cfg := &Config{OutputDir: dir, IsCheck: true, MultipartCheckMode: MultipartCheckModeOffset}
 	o, _ := NewOutput(cfg, "test-bkt", FileInputNone)
 
-	o.WriteCheckFailed("weird|key\nnext", regETag)
+	o.WriteCheckFailed("", "weird|key\nnext", regETag)
 	o.WriteListFailed("pfx|with|pipe", "tok\x1fbad")
-	o.WriteMpCheckFailed("mp|k", mp2ETag, []int64{0, 100})
+	o.WriteMpCheckFailed("", "mp|k", mp2ETag, []int64{0, 100})
 	o.WriteListParseFailed("k", "a|b\x1fc") // a raw server ETag with separators in it
 	o.Close()
 
 	data, _ := os.ReadFile(filepath.Join(dir, "check_failed.txt"))
-	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fweird%7Ckey%0Anext"+rowSuffix {
-		t.Errorf("check_failed.txt = %q, want %q", line, "test-bkt\x1fweird%7Ckey%0Anext"+rowSuffix)
+	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fweird%7Ckey%0Anext"+rowSuffix+ownerUnknown {
+		t.Errorf("check_failed.txt = %q, want %q", line, "test-bkt\x1fweird%7Ckey%0Anext"+rowSuffix+ownerUnknown)
 	}
 	data, _ = os.ReadFile(filepath.Join(dir, "list_failed.txt"))
 	if line := strings.TrimSpace(string(data)); line != "pfx%7Cwith%7Cpipe\x1ftok%1Fbad" {
 		t.Errorf("list_failed.txt = %q, want %q", line, "pfx%7Cwith%7Cpipe\x1ftok%1Fbad")
 	}
 	data, _ = os.ReadFile(filepath.Join(dir, "mp_check_failed.txt"))
-	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fmp%7Ck\x1f"+mp2ETag+"\x1f0\x1f100" {
-		t.Errorf("mp_check_failed.txt = %q, want %q", line, "test-bkt\x1fmp%7Ck\x1f"+mp2ETag+"\x1f0\x1f100")
+	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fmp%7Ck\x1f"+mp2ETag+ownerUnknown+"\x1f0\x1f100" {
+		t.Errorf("mp_check_failed.txt = %q, want %q", line, "test-bkt\x1fmp%7Ck\x1f"+mp2ETag+ownerUnknown+"\x1f0\x1f100")
 	}
 	data, _ = os.ReadFile(filepath.Join(dir, "list_parse_failed.txt"))
 	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fk\x1fa%7Cb%1Fc" {
@@ -795,5 +798,32 @@ func TestOutputPerOwnerLineEscapesKey(t *testing.T) {
 	data, _ := os.ReadFile(filepath.Join(dir, "abc123", "corrupted_objects.txt"))
 	if line := strings.TrimSpace(string(data)); line != "test-bkt\x1fa%7Cb%0Ac%1F"+rowSuffix {
 		t.Errorf("corrupted_objects.txt = %q, want %q", line, "test-bkt\x1fa%7Cb%0Ac%1F"+rowSuffix)
+	}
+}
+
+// TestOutputFailureRowsNameTheOwner — a failure row names the object's
+// owner after the ETag, _unknown for an object without a usable one.
+func TestOutputFailureRowsNameTheOwner(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{OutputDir: dir, IsCheck: true, MultipartCheckMode: MultipartCheckModeOffset}
+	o, _ := NewOutput(cfg, "test-bkt", FileInputNone)
+	o.WriteCheckFailed("alice", "k1", regETag)
+	o.WriteCheckFailed("", "k2", regETag)
+	o.WriteCheckFailed("a/b", "k3", regETag)
+	o.WriteMpCheckFailed("alice", "mp1", mp1ETag, []int64{0})
+	o.WriteMpCheckFailed("", "mp2", mp2ETag, []int64{0, 5242880})
+	o.Close()
+
+	assertFileContent(t, dir, "check_failed.txt",
+		"test-bkt\x1fk1"+rowSuffix+"\x1falice\n"+
+			"test-bkt\x1fk2"+rowSuffix+ownerUnknown+"\n"+
+			"test-bkt\x1fk3"+rowSuffix+ownerUnknown+"\n")
+	assertFileContent(t, dir, "mp_check_failed.txt",
+		"test-bkt\x1fmp1\x1f"+mp1ETag+"\x1falice\x1f0\n"+
+			"test-bkt\x1fmp2\x1f"+mp2ETag+ownerUnknown+offsets2+"\n")
+	// The rows read back as they were written.
+	task, err := parseMixedLine("test-bkt\x1fmp1\x1f"+mp1ETag+"\x1falice\x1f0", "test-bkt", 1)
+	if err != nil || task.Key != "mp1" || task.OwnerID != "alice" || len(task.Offsets) != 1 || task.Offsets[0] != 0 {
+		t.Errorf("the row of the one-part object reads back as %+v (err %v), want key mp1, owner alice, offsets [0]", task, err)
 	}
 }

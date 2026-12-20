@@ -11,21 +11,23 @@ import (
 
 // TestParseCheckFileLine — the mixed format shared with -backup-file: 2
 // fields → regular task (no offsets, HEAD decides), ≥3 fields → multipart
-// task with the line's offsets. Malformed cases are inherited from
-// parseMixedLine/parseMultipartLine via delegation.
+// task with the line's offsets. A row may name the object's owner after the
+// ETag. Malformed cases are inherited from parseMixedLine/parseMultipartLine
+// via delegation.
 func TestParseCheckFileLine(t *testing.T) {
 	const (
 		bkt = "mybucket"
 		md5 = "0123456789abcdef0123456789abcdef"
 	)
 	cases := []struct {
-		name     string
-		line     string
-		wantKey  string
-		wantETag string
-		wantMp   bool
-		wantOffs []int64
-		wantErr  string
+		name      string
+		line      string
+		wantKey   string
+		wantETag  string
+		wantOwner string
+		wantMp    bool
+		wantOffs  []int64
+		wantErr   string
 	}{
 		{
 			name:     "regular line",
@@ -40,6 +42,47 @@ func TestParseCheckFileLine(t *testing.T) {
 			wantETag: md5 + "-2",
 			wantMp:   true,
 			wantOffs: []int64{0, 5242880},
+		},
+		{
+			name:      "regular line with an owner",
+			line:      "mybucket\x1fk1\x1f" + md5 + "\x1falice",
+			wantKey:   "k1",
+			wantETag:  md5,
+			wantOwner: "alice",
+		},
+		{
+			name:      "multipart line with an owner",
+			line:      "mybucket\x1fmp1\x1f" + md5 + "-2\x1falice\x1f0\x1f5242880",
+			wantKey:   "mp1",
+			wantETag:  md5 + "-2",
+			wantOwner: "alice",
+			wantMp:    true,
+			wantOffs:  []int64{0, 5242880},
+		},
+		{
+			name:      "multipart line of one part with an owner",
+			line:      "mybucket\x1fmp1\x1f" + md5 + "-1\x1falice\x1f0",
+			wantKey:   "mp1",
+			wantETag:  md5 + "-1",
+			wantOwner: "alice",
+			wantMp:    true,
+			wantOffs:  []int64{0},
+		},
+		{
+			name:     "multipart line of one part without an owner",
+			line:     "mybucket\x1fmp1\x1f" + md5 + "-1\x1f0",
+			wantKey:  "mp1",
+			wantETag: md5 + "-1",
+			wantMp:   true,
+			wantOffs: []int64{0},
+		},
+		{
+			// An owner ID is not unescaped.
+			name:      "an owner is not unescaped",
+			line:      "mybucket\x1fk1\x1f" + md5 + "\x1fa+b",
+			wantKey:   "k1",
+			wantETag:  md5,
+			wantOwner: "a+b",
 		},
 		{
 			name:    "bucket mismatch regular",
@@ -79,6 +122,26 @@ func TestParseCheckFileLine(t *testing.T) {
 			wantErr: "offset count != partcnt",
 		},
 		{
+			name:    "one offset too many",
+			line:    "mybucket\x1fk\x1f" + md5 + "-3\x1f0\x1f5\x1f9\x1f12",
+			wantErr: "offset0 must be 0",
+		},
+		{
+			name:    "regular line with an empty owner",
+			line:    "mybucket\x1fk1\x1f" + md5 + "\x1f",
+			wantErr: "empty owner",
+		},
+		{
+			name:    "multipart line with an empty owner",
+			line:    "mybucket\x1fk\x1f" + md5 + "-2\x1f\x1f0\x1f5",
+			wantErr: "empty owner",
+		},
+		{
+			name:    "regular line with more than an owner after the etag",
+			line:    "mybucket\x1fk\x1f" + md5 + "\x1falice\x1f5",
+			wantErr: "a regular object's row",
+		},
+		{
 			name:    "empty line",
 			line:    "",
 			wantErr: "empty line",
@@ -111,6 +174,9 @@ func TestParseCheckFileLine(t *testing.T) {
 			}
 			if task.IsMultipart != c.wantMp {
 				t.Errorf("IsMultipart=%v want %v", task.IsMultipart, c.wantMp)
+			}
+			if task.OwnerID != c.wantOwner {
+				t.Errorf("OwnerID=%q want %q", task.OwnerID, c.wantOwner)
 			}
 			if len(task.Offsets) != len(c.wantOffs) {
 				t.Fatalf("Offsets=%v want %v", task.Offsets, c.wantOffs)

@@ -539,7 +539,7 @@ func TestCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *testing.
 			if err != nil {
 				t.Fatalf("read check_failed.txt: %v", err)
 			}
-			wantLine := "test-bkt\x1fpath/obj\x1f" + tc.task.ETag
+			wantLine := "test-bkt\x1fpath/obj\x1f" + tc.task.ETag + "\x1f_unknown" // the row ends with the owner: none was given
 			if tc.wantFailed {
 				if line := strings.TrimSpace(string(cf)); line != wantLine {
 					t.Errorf("check_failed.txt = %q, want %q", line, wantLine)
@@ -800,7 +800,7 @@ func TestRunCheckWorkerCountsAFailedMultipartObjectOnce(t *testing.T) {
 		t.Errorf("mp_check_failed.txt holds %d lines, want %d; content:\n%s", got, want, data)
 	}
 	for i := 0; i < 4; i++ {
-		want := fmt.Sprintf("test-bkt\x1fmp-%d\x1f0123456789abcdef0123456789abcdef-2\x1f0\x1f5", i)
+		want := fmt.Sprintf("test-bkt\x1fmp-%d\x1f0123456789abcdef0123456789abcdef-2\x1f_unknown\x1f0\x1f5", i)
 		if !strings.Contains(string(data), want) {
 			t.Errorf("mp_check_failed.txt missing %q; content:\n%s", want, data)
 		}
