@@ -7,7 +7,7 @@
 
 现在我需要编写一个go语言的工具，能够并发地列举+检查对象，把结果分类输出到不同文件里。
 
-- 输入: 命令参数 `-c <config.yaml> [-bkt <bucket>] [-prefix <p>]`（并发度从配置文件读，不再是命令行参数）。2026-12-19 起配置里写多个账户（`accounts`，每项 `ak`、`sk`、`buckets`），一次扫描运行按配置的顺序逐个桶处理，每个桶的结果在运行目录下以桶名命名的子目录里；没做完的桶用 `-resume-dir <运行目录>` 补完，见 `docs/superpowers/specs/2026-12-19-batch-accounts-design.md`
+- 输入: 命令参数 `-c <config.yaml> [-bkt <bucket>] [-prefix <p>]`（并发度从配置文件读，不再是命令行参数）。2026-12-19 起配置里写多个账户（`accounts`，每项 `ak`、`sk`、`buckets`），一次扫描运行按配置的顺序逐个桶处理，每个桶的结果在运行目录下以桶名命名的子目录里；没做完的桶用 `-resume-dir <运行目录>` 补完，见 `docs/superpowers/specs/2026-12-19-batch-accounts-design.md`。2026-12-20 起备份也按桶做：`-c config.yaml -backup-dir <扫描运行目录>` 开始一次备份运行，工具把扫描运行查出的损坏对象按桶合并成清单，逐个桶中转到各自的备份桶（配置里的 `backup_buckets`），没做完的用 `-resume-dir <备份运行目录>` 补完，见 `docs/superpowers/specs/2026-12-19-batch-backup-design.md`
 - 输出: 把损坏的普通对象、多段对象、列举失败、校验失败分别写入到不同文件中；可选地记录正常对象；统计信息（计时+计数）随进度行 + `=== summary ===` 写入 `run.log` 末尾
 
 **校验逻辑：**
@@ -52,6 +52,10 @@ accounts:
 list_concurrency: 8     # 列举并发度
 check_concurrency: 16   # 校验并发度
 output_dir: ./out       # 默认当前目录
+backup_output_dir: ./backup_out   # 备份的输出目录（-backup-file、-resume-backup、-backup-dir 必填）
+backup_buckets:                   # 源桶名: 备份桶名，每个源桶配自己的备份桶
+  bucket1: bucket1_backup
+  bucket2: bucket2_backup
 is_success_log: false   # 是否记录正常普通对象
 multipart_check_mode: 0   # 多段检查模式：0=关闭 1=offset 检查
 is_multipart_success_log: false  # 是否记录干净的多段对象

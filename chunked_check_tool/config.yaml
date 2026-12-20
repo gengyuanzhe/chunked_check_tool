@@ -1,9 +1,11 @@
 # chunked_check_tool 配置模板
 # 用法:
 #   ./chunked_check_tool -c config.yaml [-bkt <bucket>] [-prefix <p>]   # 扫描配置里的所有桶，或只扫描 -bkt 指定的一个
-#   ./chunked_check_tool -c config.yaml -resume-dir <运行目录>           # 补完一次扫描运行，重复执行到退出码为 0
 #   ./chunked_check_tool -c config.yaml -bkt <bucket> -check-file <path>   # 重查失败对象（check_failed/mp_check_failed/mismatch）
-#   ./chunked_check_tool -c config.yaml -bkt <bucket> -backup-file <path>  # 损坏对象备份（不校验直接中转；需配 backup_bucket）
+#   ./chunked_check_tool -c config.yaml -bkt <bucket> -backup-file <path>  # 损坏对象备份（不校验直接中转；需配 backup_buckets 里这个桶的备份桶）
+#   ./chunked_check_tool -c config.yaml [-bkt <bucket>] -backup-dir <扫描运行目录>   # 备份运行：把扫描运行查出的损坏对象逐个桶中转到各自的备份桶
+#   ./chunked_check_tool -c config.yaml -resume-dir <运行目录>           # 补完一次扫描运行，重复执行到退出码为 0
+#   ./chunked_check_tool -c config.yaml [-bkt <bucket>] -resume-dir <备份运行目录>   # 补完一次备份运行，重复执行到退出码为 0
 
 # S3 节点 ip:port 列表，至少 1 个；worker 按序号轮流绑定这些节点，整轮不换
 # （连续失败的 worker 进入慢速模式，见 failure_threshold）
@@ -39,9 +41,10 @@ output_dir: ./out
 # （./out_<stamp> 与 ./backup_<stamp>）。
 output_dir_timestamp: true
 
-# backup-file 模式的输出目录（与 output_dir 分离，避免 list/check 结果与 backup
-# 结果混写）。仅 -backup-file 模式使用，其他模式忽略。
-# -backup-file 模式必填，不配启动即报错中止；同样受 output_dir_timestamp 控制。
+# 备份的输出目录（与 output_dir 分离，避免 list/check 结果与 backup 结果混写）。
+# -backup-file、-resume-backup 和备份运行（-backup-dir）使用，其他模式忽略；备份时必填，
+# 不配启动即报错中止；同样受 output_dir_timestamp 控制。
+# 备份运行的目录（backup_out_<时间戳>）里一个桶一个子目录，里面的文件和单桶 -backup-file 的相同。
 backup_output_dir: ./backup_out
 
 # 是否记录正常普通对象到 <ownerID>/ok_objects.txt（-check-file 模式恒记录，不受此项控制）
@@ -135,10 +138,10 @@ list_checkpoint_interval_sec: 1800
 # 行号之后接着检查，最多重做一个间隔里处理的行。负值启动报错。
 check_checkpoint_interval_sec: 60
 
-# 备份模式（-backup-file / -resume-backup）写 checkpoint 的间隔（秒），默认 60。
-# 备份运行每隔这么久，在结果目录里把「清单里这个行号之前的行都已处理完」记一次
-# （backup_checkpoint.txt）；进程被 kill -9 后，-resume-backup 从这个行号之后接着备份，
-# 最多重做一个间隔里处理的行。间隔越短，重做的越少。负值启动报错。
+# 备份模式（-backup-file / -resume-backup，以及备份运行 -backup-dir 里的每个桶）写 checkpoint 的间隔（秒），默认 60。
+# 每个桶的备份每隔这么久，在结果目录里把「清单里这个行号之前的行都已处理完」记一次
+# （backup_checkpoint.txt）；进程被 kill -9 后，接着备份（-resume-backup；备份运行里是 -resume-dir）
+# 从这个行号之后接着做，最多重做一个间隔里处理的行。间隔越短，重做的越少。负值启动报错。
 backup_checkpoint_interval_sec: 60
 
 # lister→checker channel 容量；0 走默认 max(check_concurrency*4, 2000)
@@ -147,8 +150,18 @@ obj_ch_capacity: 0
 # output writer channel 容量（每个结果/处理文件一个 channel）；0 走默认 1024
 output_ch_capacity: 0
 
-# 备份目标桶（-backup-file 模式必填，其他模式忽略）。
-# 备份流程：先上传输入列表文件到 backup_bucket 的 .backup_lists/<原名>_<时间戳>.txt，
+# 备份桶：源桶名到备份桶名的映射，每个源桶配自己的备份桶（对象按原来的对象名写进备份桶，
+# 两个源桶共用一个备份桶时，同名的对象会互相覆盖）。-backup-file、-resume-backup、-backup-dir
+# 和补完备份运行的 -resume-dir 都用它。读源桶和写备份桶用的是源桶所属账户的密钥，
+# 所以备份桶要建在这个账户能写的位置。
+# 备份开始前的检查：
+#   - accounts 里的两个源桶不能映射到同一个备份桶
+#   - 备份桶不能是 accounts 里的桶（否则备份会盖掉那个源桶里同名的对象）
+#   - 清单里有行的桶必须在这里有备份桶：单桶的 -backup-file、-resume-backup 启动时报用法错误；
+#     备份运行里这个桶记 not_backed_up，别的桶照常备份
+#   值为空的条目、源桶不在 accounts 里的条目不检查。
+# 备份流程（每个桶相同）：先把这个桶的清单上传到它的备份桶的 .backup_lists/ 下
+# （备份运行里是 backup_list_<时间戳>.txt；单桶 -backup-file 时是 <原名>_<时间戳>.txt），
 # 然后逐对象 HEAD，HEAD 的 ETag 和行里的不一样 → mismatch.txt，不中转
 # （对象在写这一行之后被改写过；可喂回 -check-file 重查当前状态）；
 # 普通对象整对象流式中转上传，多段对象按行内 offset 分段流式中转上传
@@ -157,4 +170,6 @@ output_ch_capacity: 0
 # 备份不做损坏探测：是否损坏由检查阶段（list+check / -check-file）判定，
 # 输入列表里的对象一视同仁直接中转。
 # 本地输出：backup_ok.txt / backup_failed.txt / mismatch.txt。
-backup_bucket:
+backup_buckets:
+  bucket1: bucket1_backup
+  bucket2: bucket2_backup

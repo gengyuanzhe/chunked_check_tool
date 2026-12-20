@@ -6,7 +6,7 @@
 
 处理未正确解析 `X-Amz-Content-Sha256` header，把 `aws-chunked` PUT 请求的 `length;chunk-signature=…` / `x-amz-checksum-**` / `x-amz-trailer-signature` 等格式化内容当作原始 body 写入存储。本工具遍历整个桶，把损坏的普通对象、损坏的多段对象、列举失败、校验失败分别写入不同文件。
 
-配置里可以写多个账户，每个账户有自己的密钥和若干个桶。一次扫描运行按配置里的顺序逐个桶处理，每个桶的结果放在运行目录下以桶名命名的子目录里；没做完的桶用一条命令 `-resume-dir` 补完（见「多个桶的扫描与补完」）。
+配置里可以写多个账户，每个账户有自己的密钥和若干个桶。一次扫描运行按配置里的顺序逐个桶处理，每个桶的结果放在运行目录下以桶名命名的子目录里；没做完的桶用一条命令 `-resume-dir` 补完（见「多个桶的扫描与补完」）。扫描查出的损坏对象用 `-backup-dir` 按桶备份，没做完的也是用 `-resume-dir` 补完（见「多个桶的备份与补完」）。
 
 ## 编译
 
@@ -30,14 +30,18 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_arm64 .
 ./chunked_check_tool -c config.yaml
 ./chunked_check_tool -c config.yaml -bkt mybucket
 ./chunked_check_tool -c config.yaml -bkt mybucket -prefix data/2026/
-# 补完一次扫描运行：每个没做完的桶接着扫、重试失败的部分，或者从头扫；重复执行到退出码为 0
-./chunked_check_tool -c config.yaml -resume-dir out_<时间戳>        # 见「多个桶的扫描与补完」
 
-# 下面六个参数各处理一个桶，必须带 -bkt；结果直接写在 output_dir（备份是 backup_output_dir）下
+# -list-file、-check-file、-backup-file、-resume-list、-resume-check、-resume-backup 这六个参数各处理一个桶，必须带 -bkt，结果直接写在 output_dir（备份是 backup_output_dir）下
 ./chunked_check_tool -c config.yaml -bkt mybucket -list-file <list_failed.txt>  # 把上一轮 list_failed.txt 里失败的页重新列一遍
 ./chunked_check_tool -c config.yaml -bkt mybucket -check-file retry.txt   # 重查失败对象（check_failed/mp_check_failed/mismatch 的统一重试入口）
 ./chunked_check_tool -c config.yaml -bkt mybucket -backup-file list.txt  # 损坏对象备份，不校验直接中转（见 ## backup-file 模式）
+# 开始一次备份运行，输入是扫描运行的目录：不带 -bkt 时备份所有桶，带了只备份这一个桶
+./chunked_check_tool -c config.yaml -backup-dir out_<时间戳>
 ./chunked_check_tool -c config.yaml -bkt mybucket -resume-list <目录>  # 只接着扫这一个桶：<目录> 里有它的 list_checkpoint.txt（见「停止与断点续传」）
+# 补完一次扫描运行，每个没做完的桶接着扫、重试失败的部分，或者从头扫：不带 -bkt 时补完所有没做完的桶，带了只补这一个桶，重复执行到退出码为 0（见「多个桶的扫描与补完」）
+./chunked_check_tool -c config.yaml -resume-dir out_<时间戳>
+# 补完一次备份运行，被杀的桶接着做、失败的重试：不带 -bkt 时补完所有没做完的桶，带了只补这一个桶，重复执行到退出码为 0（见「多个桶的备份与补完」）
+./chunked_check_tool -c config.yaml -resume-dir backup_<时间戳>
 ./chunked_check_tool -c config.yaml -bkt mybucket -resume-check <out_<时间戳>>  # check-file 被中断后，从那一轮结果目录的 checkpoint 接着检查（见「check-file 被中断后的续跑」）
 ./chunked_check_tool -c config.yaml -bkt mybucket -resume-backup <backup_out_<时间戳>>  # 备份被中断后，从那一轮结果目录的 checkpoint 接着备份（见「备份被中断后的续跑」）
 ```
@@ -51,11 +55,12 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_arm64 .
 | `-prefix` | 否 | 列举前缀，默认空（整个桶）                                         |
 | `-list-file` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1f<marker>`（第一页失败时为单字段 `prefix`），工具按 `(prefix, marker)` 重新 seed 进 BFS 队列，从失败那一页的 marker 续页，避免重复枚举已成功的前几页 |
 | `-check-file` | 否 | 重查文件路径；mixed 格式（`bkt\x1fkey\x1f<etag>` 普通行 / `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff...` 多段行），即 check_failed.txt + mp_check_failed.txt + mismatch.txt 的统一重试载体；需 `is_check=true`。运行时在结果目录里留下清单副本和 checkpoint，被杀后可用 `-resume-check` 续跑（见 `## check-file 模式`） |
-| `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 之后先比 ETag + 中转 + ETag 终验，**不探测损坏**；需配置 `backup_bucket`（见 `## backup-file 模式`） |
+| `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 之后先比 ETag + 中转 + ETag 终验，**不探测损坏**；`-bkt` 那个桶要在配置的 `backup_buckets` 里有备份桶（见 `## backup-file 模式`） |
+| `-backup-dir` | 否 | 开始一次备份运行：一次扫描运行的输出目录，每个桶要备份的行从它自己的子目录里来，清单全部合并好之后按配置的顺序逐个桶备份。可以和 `-bkt` 一起用，只备份这一个桶。与其他指定文件或目录的参数互斥，不能和 `-prefix` 一起用（前缀只对扫描有意义）。需配置 `backup_output_dir`（见「多个桶的备份与补完」） |
 | `-resume-list` | 否 | 只接着扫 `-bkt` 指定的这一个桶：目录里有它的 `list_checkpoint.txt`（一次扫描运行里是 `<运行目录>/<桶名>`）。结果写进 `output_dir`，所以要接着写进同一个目录时把 `output_dir` 设成它、`output_dir_timestamp` 设成 false。与其他文件 flag 互斥，`-prefix` 必须为空（快照就是扫描范围）。更常用的做法是对整个运行目录用 `-resume-dir`。工具把那一轮没做完的目录重新放进队列：在途的从游标续列，其余的从头列。见下文「停止与断点续传」 |
-| `-resume-dir` | 否 | 补完一次扫描运行：那次运行的输出目录（不带上面的参数启动的运行，或之前用这个参数补过的运行）。每个没做完的桶会接着扫、重试失败的部分，或者从头扫，结果写回这个目录。与其他指定文件或目录的参数互斥，不能和 `-prefix` 一起用（前缀记在运行目录的 `prefix.txt` 里）。可以和 `-bkt` 一起用，只补这一个桶。重复执行到退出码为 0（见「多个桶的扫描与补完」） |
+| `-resume-dir` | 否 | 补完一次扫描运行或一次备份运行：那次运行的输出目录。扫描运行是不带这些参数启动的运行，或者之前用这个参数补过的运行：每个没做完的桶会接着扫、重试失败的部分，或者从头扫。备份运行是用 `-backup-dir` 启动的运行：每个没做完的桶从行号接着备份，或者把失败的行重试一轮。工具按目录里 `run.log` 的内容分辨是哪一种运行。结果写回这个目录。与其他指定文件或目录的参数互斥，不能和 `-prefix` 一起用（前缀记在运行目录的 `prefix.txt` 里）。可以和 `-bkt` 一起用，只补这一个桶。重复执行到退出码为 0（见「多个桶的扫描与补完」「多个桶的备份与补完」） |
 | `-resume-check` | 否 | 续跑被中断的 check-file 运行：上一轮 `-check-file` 或 `-resume-check` 运行的结果目录。工具从那一轮 checkpoint 之后的那一行接着检查；与其他文件 flag 互斥，需 `is_check=true`（见「check-file 被中断后的续跑」） |
-| `-resume-backup` | 否 | 续跑被中断的备份：上一轮 `-backup-file` 或 `-resume-backup` 运行的结果目录。工具从那一轮 checkpoint 之后的那一行接着备份；与其他文件 flag 互斥。需配置 `backup_bucket` 和 `backup_output_dir`（见「备份被中断后的续跑」） |
+| `-resume-backup` | 否 | 续跑被中断的备份：上一轮 `-backup-file` 或 `-resume-backup` 运行的结果目录。工具从那一轮 checkpoint 之后的那一行接着备份；与其他文件 flag 互斥。需配置 `backup_output_dir`，`-bkt` 那个桶要在 `backup_buckets` 里有备份桶（见「备份被中断后的续跑」） |
 
 > `-list-file`、`-check-file`、`-backup-file`、`-resume-list`、`-resume-check`、`-resume-backup` 各处理一个桶，必须和 `-bkt` 一起用。
 
@@ -103,7 +108,9 @@ progress_interval_sec: 10            # 进度行间隔（秒）：每隔这么�
 inflight_threshold_sec: 10           # 一个请求发出多少秒还没返回，就在进度行后面点名它的 worker；默认 10，负值报错
 obj_ch_capacity: 0                  # lister→checker channel 容量；0=max(check_concurrency*4, 2000)
 output_ch_capacity: 0               # output writer channel 容量；0=1024
-backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填）
+backup_buckets:                     # 源桶名: 备份桶名，每个源桶配自己的备份桶；备份（-backup-file、-resume-backup、-backup-dir）必填
+  bucket1: bucket1_backup
+  bucket2: bucket2_backup
 ```
 
 | 字段 | 默认 | 说明 |
@@ -115,7 +122,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 | `check_concurrency` | `16` | 校验 worker 数 |
 | `output_dir` | `.` | 输出目录（自动创建） |
 | `output_dir_timestamp` | `true` | `true` 时在目录名后追加 `<YYYYMMDD_HHMMSS>` 后缀（`./out` → `./out_20260908_175201`），每次运行互不混写；`false` 时固定使用 `output_dir` 原样路径（断点续跑请显式设 `false`，否则每次重启进入新目录）。同时作用于 `backup_output_dir` |
-| `backup_output_dir` | （无） | `-backup-file` 模式专用输出目录，与 `output_dir` 分离避免 backup 结果与 list/check 结果混写。仅 backup 模式必填，其他模式忽略；同样受 `output_dir_timestamp` 控制并共享同一时间戳成对生成 |
+| `backup_output_dir` | （无） | 备份的输出目录（`-backup-file`、`-resume-backup` 和备份运行 `-backup-dir`），与 `output_dir` 分离避免 backup 结果与 list/check 结果混写。仅备份时必填，其他模式忽略；同样受 `output_dir_timestamp` 控制并共享同一时间戳成对生成。备份运行里每个桶的文件在它下面以桶名命名的子目录里（见「多个桶的备份与补完」） |
 | `is_check` | `true` | `false` 时只列举不校验，不写对象文件，仅写 `list_failed.*` |
 | `is_success_log` | `false` | 主扫描：`true` 时把正常普通对象 key 写入 `<ownerID>/ok_objects.txt`。`-check-file` 模式恒记录，不受此项控制 |
 | `max_keys` | `1000` | 每次 LIST 请求的最大键数（不配时默认 1000；配了须在 1..1000 内，否则启动报错）。服务端单页响应上限决定分页粒度 |
@@ -156,7 +163,7 @@ backup_bucket: backup-target       # 备份目标桶（-backup-file 模式必填
 - `inflight:` 行只在有 worker 的**一个请求**发出超过 `inflight_threshold_sec`（默认 10 秒）还没返回时出现，点名是谁、多久了。正常的请求只要几毫秒，所以看到它基本就是那个节点不应答（节点不应答时，一次请求要到约 3 倍 `response_header_timeout` 才报错，默认配置下约 90 秒；配成 0 会一直卡着）。计时按请求各算各的：多段对象每段一个上传请求，这一段传完就清零、下一段重新计时。一个例外：backup 模式里大个的普通对象是一个 PUT 请求传完的，传多久点名多久，属正常
 | `obj_ch_capacity` | `max(check_concurrency*4, 2000)` | lister→checker channel 容量；0 走默认 |
 | `output_ch_capacity` | `1024` | output writer channel 容量（每个结果/处理文件一个 channel）；0 走默认 |
-| `backup_bucket` | 空 | 备份目标桶名；`-backup-file` 模式必填，其他模式忽略 |
+| `backup_buckets` | 空 | 源桶名到备份桶名的映射（`源桶名: 备份桶名`），每个源桶的对象写进它自己的备份桶；备份时必填。备份开始前检查整份映射：`accounts` 里的两个桶不能映射到同一个备份桶，备份桶不能是 `accounts` 里的桶；值为空的条目、源桶不在 `accounts` 里的条目不检查。`-bkt` 的桶在这里没有条目时，`-backup-file`、`-resume-backup` 启动时报用法错误，备份运行里这个桶记 `not_backed_up`（见「多个桶的备份与补完」）。配置里不再读 `backup_bucket` 这个键 |
 
 ## check-file 模式
 
@@ -213,7 +220,7 @@ owner 字段可以没有（结果文件的行就没有），有则不能为空�
 
 ## backup-file 模式
 
-`-backup-file <path>` 把输入列表里的对象**原样中转**到 `backup_bucket`（客户端下载再上传，并做 ETag 终验）。输入文件每行格式（两种可混排，与 `-check-file` 相同，字段分隔符 `\x1f`）：
+`-backup-file <path>` 把输入列表里的对象**原样中转**到备份桶（客户端下载再上传，并做 ETag 终验）。备份桶是配置里 `backup_buckets` 为 `-bkt` 那个桶配的那个桶；多个桶一起备份见「多个桶的备份与补完」。输入文件每行格式（两种可混排，与 `-check-file` 相同，字段分隔符 `\x1f`）：
 
     bkt\x1fkey\x1f<md5>                                          # 普通对象（即上一轮 <ownerID>/corrupted_objects.txt 的行）
     bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset0\x1foffset1\x1f...   # 多段对象（corrupted_mp.txt 的行，自带真实 part 边界）
@@ -222,19 +229,19 @@ owner 字段可以没有（结果文件的行就没有），有则不能为空�
 
 流程：
 
-1. 把输入列表文件复制成本轮结果目录下的 `backup_list.txt`，再把它**流式**上传到 `backup_bucket` 的 `.backup_lists/<原名>_<YYYYMMDD_HHMMSS>.txt`（磁盘直读、不进内存——损坏清单可能有数 GB）。任一步失败都中止，不处理任何对象
+1. 把输入列表文件复制成本轮结果目录下的 `backup_list.txt`，再把它**流式**上传到备份桶的 `.backup_lists/<原名>_<YYYYMMDD_HHMMSS>.txt`（磁盘直读、不进内存——损坏清单可能有数 GB）。任一步失败都中止，不处理任何对象
 2. 逐对象 HEAD，取对象现在的 ETag 和 Size
 3. ETag 校验（mismatch）：HEAD 的 ETag 和行里的不一样 → 对象在写这一行之后被改写过，现在的不是检查判为损坏的那个。原始行写入 `mismatch.txt`，`mismatch.log` 记行里的 ETag、HEAD 的 ETag 和原因，不中转这个对象。类型对不上只是其中一种。**mismatch 行可喂 `-check-file` 重查当前状态**。这是对输入列表的校验，与第 5 步 ETag 终验失败（`backup_failed.txt`，stage=etag）是两回事
 4. 中转 = 客户端下载再上传（非服务端 copy）：
    - 普通对象：整对象流式 GET → 单次 PUT，流式转发不缓冲
    - 多段对象：按行内 offsets 分段，第 i 段 = `[offset_i, offset_{i+1})`，末段到对象末尾；逐段流式 GET → UploadPart，最后 CompleteMultipartUpload
-   - 目标 key 与源 key 相同，直接放 `backup_bucket` 根
+   - 目标 key 与源 key 相同，直接放备份桶根
 5. ETag 终验：中转完成后比对目标 ETag 与 HEAD 源 ETag，不一致 → `backup_failed.txt`（坏副本保留在目标桶留证据）。多段对象按原始段边界重新分段上传，字节保真时目标 ETag 与源完全相同（`MD5(各段MD5)-N`），任一段损坏/截断都会被检出
 6. 运行中每隔 `backup_checkpoint_interval_sec`（默认 60 秒）写一次 checkpoint：先把结果文件写到磁盘，再把「清单里这个行号之前的行都已处理完」记进结果目录下的 `backup_checkpoint.txt`；全部做完后再写最后一次。每写成功一次，`run.log` 里有一行 `backup: checkpoint <结果目录>/backup_checkpoint.txt: row N`，N 是这次写进去的行号。进程被杀后用 `-resume-backup` 从这个行号之后接着备份（见下文「备份被中断后的续跑」）
 
 约束与说明：
 
-- 六个文件 flag（`-list-file`/`-check-file`/`-backup-file`/`-resume-list`/`-resume-check`/`-resume-backup`）互斥；配置必须含非空 `backup_bucket` 与 `backup_output_dir`
+- 六个文件 flag（`-list-file`/`-check-file`/`-backup-file`/`-resume-list`/`-resume-check`/`-resume-backup`）互斥；配置必须有 `backup_output_dir`，`-bkt` 那个桶必须在 `backup_buckets` 里有备份桶
 - 三个备份结果文件（`backup_ok.txt`/`backup_failed.txt`/`mismatch.txt`）均写入**原始输入行**（`bkt\x1fkey\x1f<etag>` 或 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset…`），与输入文件同构：`backup_failed.txt` 可直接作为 `-backup-file` 输入重试失败对象（行内自带 offsets）；`.log` 文件保持结构化（key + 错误详情）
 - HEAD/中转失败 → 原始输入行写入 `backup_failed.txt`，`backup_failed.log` 记录失败阶段（head/upload/etag）与错误；多段中转失败会 AbortMultipartUpload 清理未完成分片
 - 坏行（格式错误/bkt 不匹配）与文件模式一致：写入 `parse_failed.txt` 并跳过
@@ -271,7 +278,7 @@ owner 字段可以没有（结果文件的行就没有），有则不能为空�
 
 ## 输出
 
-全部以 append 模式打开。目录结构（`output_dir_timestamp=true`（默认）时目录名为 `<output_dir>_<YYYYMMDD_HHMMSS>`，如 `./out` → `./out_20260908_175201`；`false` 时即 `output_dir` 本身）。扫描运行（多个桶）时，这个目录是运行目录：里面多一层以桶名命名的子目录，下面这些文件在每个桶的子目录里，运行目录本身只有 `run.log`、`prefix.txt` 和 `ownerIds.txt`（见「多个桶的扫描与补完」）。带六个单桶参数运行时，这些文件直接在 `output_dir` 下：
+全部以 append 模式打开。目录结构（`output_dir_timestamp=true`（默认）时目录名为 `<output_dir>_<YYYYMMDD_HHMMSS>`，如 `./out` → `./out_20260908_175201`；`false` 时即 `output_dir` 本身）。扫描运行（多个桶）时，这个目录是运行目录：里面多一层以桶名命名的子目录，下面这些文件在每个桶的子目录里，运行目录本身只有 `run.log`、`prefix.txt` 和 `ownerIds.txt`（见「多个桶的扫描与补完」）。备份运行（`-backup-dir`）时同理，备份的文件在 `backup_output_dir` 下每个桶的子目录里（见「多个桶的备份与补完」）。带六个单桶参数运行时，这些文件直接在 `output_dir` 下：
 
 ```
 <output_dir>/
@@ -315,7 +322,7 @@ owner 字段可以没有（结果文件的行就没有），有则不能为空�
 | `check_failed.txt` | 普通对象 RangeGet 失败（状态未知） | 是 | `-check-file check_failed.txt` 重查；确认损坏后再 `-backup-file` |
 | `mp_check_failed.txt` | 多段对象分段 RangeGet 失败（状态未知） | 是 | `-check-file mp_check_failed.txt` 重查 |
 | `mismatch.txt` | 对象在写这一行之后被改写过（HEAD 的 ETag 和行里不一样），这一行已过期 | 是 | `-check-file mismatch.txt` 重查当前状态 |
-| `backup_failed.txt` | 备份中转失败 | 是 | `-backup-file backup_failed.txt` 自喂重试 |
+| `backup_failed.txt` | 备份中转失败 | 是 | 一个桶自己的备份用 `-backup-file <目录>/backup_failed.txt` 重试；多个桶的备份运行用 `-resume-dir <备份运行目录>`，把失败的行重试一轮 |
 | `list_parse_failed.txt` | mode=offset 多段 ETag 解析失败（服务端未返回 `internal-list-mp-offset` 或 ETag 格式不合法） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file`（不补就直接喂 `-check-file`，这些行会进 `parse_failed.txt`：行里没有 offsets） |
 | `mp.txt` | 未验证多段（mode=0、`-check-file` 时 HEAD 的 ETag 和行里不一样的多段对象，或行里的 offsets 放不进对象大小的多段行） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file` |
 
@@ -429,6 +436,170 @@ out_20261219_103000/
 
 **只处理一个桶的六个参数**。`-list-file`、`-check-file`、`-backup-file`、`-resume-list`、`-resume-check`、`-resume-backup` 必须和 `-bkt` 一起用，行为和以前相同：结果直接写在 `output_dir`（备份是 `backup_output_dir`）下，不多一层桶目录。它们可以从某个桶的子目录里读文件，例如 `-check-file out_<时间戳>/ab/check_failed.txt`；`-resume-list` 可以指向某个桶的子目录，只接着扫这一个桶。
 
+### 多个桶的备份与补完（`-backup-dir`、`-resume-dir`）
+
+扫描运行（见上一节）查出损坏对象之后，把扫描运行的目录交给工具，一条命令就按配置的顺序逐个桶备份；被杀或者有失败之后，一条命令补完。备份一个桶的做法和「backup-file 模式」相同，只是清单不用自己拼：清单里一行是一个要备份的对象，工具从扫描目录里把每个桶的行读出来。
+
+每个源桶要有自己的备份桶，写在配置的 `backup_buckets` 里。对象按原来的对象名写进备份桶，两个源桶共用一个备份桶时，同名的对象会互相覆盖。下面的例子沿用上一节的账户（账户 1 有 ab、cd、ef，账户 2 有 gh），其中 ef 故意没有配备份桶：
+
+```yaml
+backup_buckets:        # 源桶名: 备份桶名
+  ab: ab_backup
+  cd: cd_backup
+  gh: gh_backup
+```
+
+读源桶和写备份桶用的都是源桶所属账户的密钥，所以每个备份桶要建在这个账户能写的位置。
+
+`backup_buckets` 有三个检查：
+
+- 两个源桶不能映射到同一个备份桶。例如 `ab` 和 `cd` 都写 `ab_backup`，报错 `backup_buckets: buckets "ab" and "cd" both back up into "ab_backup"`。
+- 备份桶不能是 `accounts` 里的桶。否则备份会把那个源桶里同名的对象盖掉。
+- 清单里有行的桶必须在 `backup_buckets` 里。没有的话，这个桶记为 `not_backed_up`（没有备份）并写明原因，接着处理下一个桶；清单是空的桶不需要备份桶。
+
+前两个检查在任何备份开始时做，检查的是整份 `backup_buckets`：单桶的 `-backup-file`、`-resume-backup` 在启动时报用法错误（退出码 2），备份运行（下面说的、处理多个桶的运行）在开始时报错（退出码 1），这时还没有写任何文件。值为空的条目、源桶不在 `accounts` 里的条目不检查。
+
+**目录**。每次备份运行一个目录，目录名是 `backup_output_dir` 加时间戳。里面是这次运行的 `run.log`、`scan_dir.txt` 和每个桶的子目录；子目录里的文件和 `-bkt <桶名> -backup-file` 的结果目录相同：
+
+```
+backup_20261219_150000/
+├── run.log                   # 这次运行的记录
+├── scan_dir.txt              # 这次备份读的扫描目录，里面是它的绝对路径
+├── ab/
+│   ├── run.log               # 备份 ab 时的配置、进度行和汇总
+│   ├── backup_list.txt       # ab 的清单：从扫描目录里合并出来的，106 行
+│   ├── backup_checkpoint.txt # 行号记录：清单里到第几行已经处理完
+│   ├── backup_ok.txt
+│   ├── backup_failed.txt
+│   ├── mismatch.txt
+│   └── ...
+├── cd/                       # cd 没有损坏对象，backup_list.txt 是空文件
+├── ef/
+└── gh/
+```
+
+补完时结果写回原来的目录，不新建带时间戳的目录。备份运行开始时会拒绝名为 `run.log`、`scan_dir.txt` 的桶，因为它们的结果目录会和运行目录自己的文件重名；这样的桶可以用带 `-bkt` 的 `-backup-file`、`-resume-backup` 处理。`output_dir_timestamp: false` 时目录是固定的，新的运行在合并清单之前先删掉每个桶子目录里旧的 `.txt` 和 `.txt.tmp`，`run.log` 留着，不让旧的清单被当成这一次的。
+
+**新的运行分两步**，第二步在第一步全部做完之后才开始：
+
+```bash
+./chunked_check_tool -c config.yaml -backup-dir out_<时间戳>      # 只备份一个桶时加 -bkt <桶名>
+```
+
+1. **合并清单**。对配置里的每个桶，把扫描目录里这个桶的损坏对象行合并成它自己的 `backup_list.txt`：按目录名的顺序读 `<扫描目录>/<桶名>/` 下每个 owner 目录里的 `corrupted_objects.txt` 和 `corrupted_mp.txt`，行原样抄过去，不解析、不排序、不去重。例如 ab 在扫描目录里有三个 owner 目录：`owner_a` 的两个文件是 60 行和 4 行，`owner_b` 只有 40 行的 `corrupted_objects.txt`，`_unknown` 有 2 行，合并出来的清单就是 106 行，`_unknown` 的 2 行排在最前面（下划线排在小写字母前面）。某个文件的最后一行没有换行符，说明它是扫描被杀时写了一半的，这一行不抄，在这个桶自己的 `run.log` 里记一行。扫描目录里没有这个桶的目录时，清单是空文件。合并时读取出错（某个文件打不开、读不出）：整次运行停下并报错，这时还没有备份任何对象，用 `-backup-dir` 重新开始。
+2. **逐个桶备份**。清单全部合并完才开始备份第一个桶，一个桶做完才开始下一个。每个桶开始时 `run.log` 里记一行 `bucket=<桶名> start`。从第一行 `bucket=X start` 起，这次备份运行不再读扫描目录，之后被杀也不需要它：补完只看备份目录。
+
+备份一个桶的做法和 `-bkt <桶名> -resume-backup <这个桶的目录>` 相同：检查源桶能不能访问 → 把清单归档到这个桶的备份桶（`.backup_lists/backup_list_<时间戳>.txt`）→ 逐行处理（HEAD、比 ETag、中转、比对 ETag）→ 最后一次行号记录。清单是空的桶不备份，也不发任何请求，结果行里的数字都是 0。
+
+`scan_dir.txt` 只记这次备份的清单来自哪个扫描目录，工具不用它读任何文件。它用在两处：补完时 `run=resume dir=… scan_dir=…` 那一行里的 `scan_dir=` 是它的内容；清单合并完之前被杀的运行不补完、要重新开始，这时 `-resume-dir` 的报错里用它给出重新开始的命令。
+
+**读到扫描还没做完的桶**。合并一个桶的清单之前，工具按上一节「一个桶做完的条件」判断这个桶的扫描做完没有。没做完时备份照做，扫描目录里已经有多少行就备份多少行，同时在 `run.log` 里记一行，提醒这个桶以后要再备份一次：
+
+```
+2026/12/19 15:00:00 bucket=gh scan not finished: the listing of its scan is not done; the rows read are those the scan had written so far — back the bucket up again with -bkt gh -backup-dir /data/out_20261219_103000 once its scan is finished
+```
+
+冒号后面是原因，是下面四种里遇到的第一个：
+
+- 扫描目录里没有这个桶的目录：`no results of a scan in <目录>`
+- 列举还没做完（`list_checkpoint.txt` 不是空文件，或者不存在）：`the listing of its scan is not done`
+- 有检查失败的对象还没有重查（`check_failed.txt` 或 `mp_check_failed.txt` 不为空）：`objects whose check failed are not rechecked`
+- 有重查做到一半：`a recheck of its scan is in progress`
+
+这一行在合并清单时写，所以都在第一行 `bucket=<桶名> start` 之前。它不影响退出码，汇总的末行用 `scan_unfinished` 数出这样的桶有几个。扫描做完之后，用 `-bkt <桶名> -backup-dir <扫描目录>` 对这个桶再备份一次；这是一次新的运行，有自己的目录，这个桶所有的行再传一遍。
+
+**这次运行的 `run.log`**。以 `=== backup accounts ===` 开头（扫描运行的第一行是 `=== accounts ===`，`-resume-dir` 靠这一行分辨目录是哪一种运行的），每个账户一行，然后是一行 `run=new dir=… scan_dir=…` 或 `run=resume dir=… scan_dir=…`，说明这次执行是新的运行还是补完；`scan_dir=` 后面是 `scan_dir.txt` 的内容，补完时目录里没有这个文件就是空的。之后是每个桶的行，最后是按账户分组的汇总。上面的例子第一次执行是这样的：
+
+```
+2026/12/19 15:00:00 === backup accounts ===
+2026/12/19 15:00:00 account=0 ak=<账户1的AK> sk=*** buckets=[ab, cd, ef]
+2026/12/19 15:00:00 account=1 ak=<账户2的AK> sk=*** buckets=[gh]
+2026/12/19 15:00:00 run=new dir=backup_20261219_150000 scan_dir=/data/out_20261219_103000
+2026/12/19 15:00:00 bucket=gh scan not finished: the listing of its scan is not done; the rows read are those the scan had written so far — back the bucket up again with -bkt gh -backup-dir /data/out_20261219_103000 once its scan is finished
+2026/12/19 15:00:00 bucket=ab start
+2026/12/19 15:10:00 bucket=ab backup ok read=106 backup_ok=104 backup_failed=0 backup_mismatch=2 parse_failed=0 total_sec=600.00
+2026/12/19 15:10:00 bucket=cd start
+2026/12/19 15:10:00 bucket=cd backup ok read=0 backup_ok=0 backup_failed=0 backup_mismatch=0 parse_failed=0 total_sec=0.00
+2026/12/19 15:10:00 bucket=ef start
+2026/12/19 15:10:00 bucket=ef not_backed_up err=backup_buckets has no backup bucket for bucket ef, which has 12 rows to back up
+2026/12/19 15:10:00 bucket=gh start
+2026/12/19 15:13:00 bucket=gh backup ok read=7 backup_ok=7 backup_failed=0 backup_mismatch=0 parse_failed=0 total_sec=180.00
+2026/12/19 15:13:00 === batch summary ===
+2026/12/19 15:13:00 account=0 ak=<账户1的AK> sk=*** buckets=[ab, cd, ef]
+2026/12/19 15:13:00 bucket=ab backup ok read=106 backup_ok=104 backup_failed=0 backup_mismatch=2 parse_failed=0 total_sec=600.00
+2026/12/19 15:13:00 bucket=cd backup ok read=0 backup_ok=0 backup_failed=0 backup_mismatch=0 parse_failed=0 total_sec=0.00
+2026/12/19 15:13:00 bucket=ef not_backed_up err=backup_buckets has no backup bucket for bucket ef, which has 12 rows to back up
+2026/12/19 15:13:00 account=1 ak=<账户2的AK> sk=*** buckets=[gh]
+2026/12/19 15:13:00 bucket=gh scan not finished: the listing of its scan is not done; the rows read are those the scan had written so far — back the bucket up again with -bkt gh -backup-dir /data/out_20261219_103000 once its scan is finished
+2026/12/19 15:13:00 bucket=gh backup ok read=7 backup_ok=7 backup_failed=0 backup_mismatch=0 parse_failed=0 total_sec=180.00
+2026/12/19 15:13:00 buckets=4 ok=3 not_ok=1 scan_unfinished=1
+```
+
+- `bucket=<桶名> backup <ok|failed> <数字>`：数字是这个桶这次执行的汇总里的 `read`、`backup_ok`、`backup_failed`、`backup_mismatch`、`parse_failed`，`total_sec` 在最后，和它自己 `run.log` 里的汇总相同。清单的行都处理完、没有失败的行是 `ok`，否则是 `failed`。
+- `bucket=<桶名> not_backed_up err=<原因>`：这次执行没有备份这个桶的任何一行。原因是存储拒绝访问它（403 密钥不对、404 桶不存在、5xx 等），往它的备份桶写清单归档时被拒绝，或者清单有行而 `backup_buckets` 里没有它。
+- 每个桶处理完时写一行结果，所有桶处理完之后按账户分组再写一遍，末行是 `buckets=N ok=A not_ok=B scan_unfinished=K`：N 是这次执行处理的桶数，A 是 `ok` 的个数（补完时跳过的桶也算在内），B 是其余的个数，K 是合并清单时扫描还没做完的桶数。
+- 数字只属于这一次执行，几次执行的数字不相加。一个桶分几次执行才做完时，每次执行各有一行。
+- 运行在某个桶上中途停下时（存储没有应答、读扫描目录出错、处理这个桶时出错），有一行 `bucket=<桶名> stopped err=<原因>`，这次执行没有汇总。
+- 进度行只写到终端和桶自己的 `run.log`，不写进这次运行的 `run.log`。
+
+**退出码**。所有桶都是 `ok` 或 `skipped` 时是 0；否则是 1，并提示用 `-resume-dir` 补完，例如 `1 of 4 buckets are not ok; to finish them run again with -resume-dir backup_20261219_150000`。读到扫描没做完的桶不影响退出码。命令行写错（例如 `-backup-dir` 和 `-prefix` 一起给）是 2。
+
+**一个桶做完的条件**。两条都满足就是做完了：
+
+- `backup_checkpoint.txt` 里的行号不小于 `backup_list.txt` 的行数（没有行号文件算 0），也就是清单里的行都处理完了。
+- `backup_failed.txt` 没有行，或者不存在。
+
+`mismatch.txt`（对象在扫描之后被改写过，没有中转）和 `parse_failed.txt` 不影响，它们的数量在结果行的 `backup_mismatch` 和 `parse_failed` 里。
+
+**补完**。
+
+```bash
+./chunked_check_tool -c config.yaml -resume-dir backup_<时间戳>      # 只补一个桶时加 -bkt <桶名>
+```
+
+重复执行这条命令，直到退出码为 0。补完只看备份目录，不读扫描目录。每次执行，每个桶按顺序看第一个符合的情况：
+
+1. 行号小于清单的行数：做到一半被杀，接着做。清单变成行号之后剩下的行（所以接着做之后，`backup_list.txt` 里不再是这个桶最初的清单），行号从剩下的行里重新数。动手之前记一行 `bucket=<桶名> backup: go on from row <N>`，N 是从清单的第几行开始（行号加 1）。
+2. 行号等于清单的行数，`backup_failed.txt` 有行：重试一轮。动手之前记一行 `bucket=<桶名> backup: new round from backup_failed.txt`，再把 `backup_failed.txt` 里的行写成新的 `backup_list.txt`，删掉 `backup_failed.txt`，从第 1 行做。这一轮里新出现的失败留给下一次执行，命令自己不循环，因为有的失败重试多少次都还在，例如对象已经被删。
+3. 行号等于清单的行数，`backup_failed.txt` 没有行或者不存在：做完了，记 `bucket=<桶名> skipped`，它的文件不动。
+
+行号比清单的行数大时哪一条都不符合：整次运行停下并报错，这个桶既不跳过也不接着做（这种状态怎么来的、怎么处理，见下面「使用时注意」里「整机断电之后」那一条）。
+
+没做完的桶如果不在 `backup_buckets` 里（两次执行之间配置改过），记 `not_backed_up`，它的文件不动。换个例子看补完的结果：第一次执行做到 gh 的第 4 行时被杀（gh 的清单是 7 行，行号记录是 4），ef 仍然没有备份桶。补完一次时，ab、cd 记 `skipped`；ef 的备份桶补进配置之后从第 1 行做，12 行里 1 行失败，结果是 `failed`；gh 先记一行 `bucket=gh backup: go on from row 5`，再从第 5 行接着做完。这次执行的退出码是 1，因为 ef 有失败的行；再补完一次，ef 先记一行 `bucket=ef backup: new round from backup_failed.txt`，那一行重试成功，退出码 0。
+
+接着做和重试一轮都按「备份被中断后的续跑」的做法从行号记录接着备份：最后一个行号记录之后已经处理过的行会再做一遍，最多一个 `backup_checkpoint_interval_sec` 间隔（默认 60 秒）里处理的行。
+
+**重试一轮的顺序**：先写新的清单，再删 `backup_failed.txt`，顺序不能反。中间被杀时，这些行同时在新清单和失败文件里，下一次执行按「做到一半」接着做，之后失败文件里的旧行再重试一次：重复，不漏。反过来先删失败文件，中间被杀时这些行两边都没有了，桶会被错判成做完。写清单用的是换清单的写法：先写临时文件、写到磁盘，删掉旧的行号记录，再改名。所以新的清单要么完整、要么不出现；旧的行号记录也不会留下来指向新的清单（留着它，新清单比它短时每次续跑都报错，比它长时会跳过前面的行，而那些对象的失败记录已经删掉了）。
+
+**补完之前的检查**。下面三项任何一项不满足，就报错退出（退出码 1），不处理任何桶，也不动任何文件：
+
+- 目录的 `run.log` 说明它是一次备份运行的目录（里面有 `=== backup accounts ===` 这一行）。
+- 这次要处理的每个桶（配置里的全部桶，或者 `-bkt` 指定的那一个）的子目录里都有 `backup_list.txt`。有桶没有，说明这次运行是在清单合并完之前被杀的，还没有备份任何对象；或者它当初是带 `-bkt` 开始的。错误里给出重新开始的命令 `-backup-dir <扫描目录>`；带 `-bkt` 开始的运行可以用同样的 `-bkt` 补完。清单在、但是看不了（例如没有权限）时，报的是那个错误，不带重新开始的命令。
+- `backup_buckets` 通过上面前两个检查。
+
+**出错时**。
+
+- 检查源桶时存储应答了，但拒绝了（403 密钥不对、404 桶不存在、5xx 等）：这个桶记 `not_backed_up`，接着处理下一个桶。解决之后执行 `-resume-dir`：还没开始备份过的桶从第 1 行做，上次做到第 N 行时停下的桶从第 N+1 行接着做。
+- 往备份桶写的时候被拒绝（错误里带 HTTP 状态码，例如备份桶不存在、没有写权限），并且这次拒绝让这个桶的备份到此为止：这个桶记 `not_backed_up`，接着处理下一个桶。实际上就是清单归档那一步，它是往备份桶写的第一个请求。清单归档之后中转某个对象时被拒绝的，只是这一行失败（进 `backup_failed.txt`），这个桶的结果是 `failed`，由 `-resume-dir` 重试。
+- 存储没有应答（连接不上、超时）：每个桶都会遇到同样的问题，整次运行停下，退出码 1。
+- 合并清单时读扫描目录出错：整次运行停下，这时还没有备份任何对象，用 `-backup-dir` 重新开始。
+- 处理某个桶时出错（结果文件建不了、清单数不出行数、`backup_checkpoint.txt` 的内容不是行号、它的行号比清单的行数还大、`backup_failed.txt` 不是不存在却看不了）：整次运行停下，退出码 1，`run.log` 里有一行 `bucket=<桶名> stopped err=<原因>`。解决之后再执行 `-resume-dir`，接着做这个桶。只有文件不存在才算没有失败的行，别的原因不把桶当成做完的。
+- 结果写不到磁盘（例如磁盘满了）：行号记录只在结果文件写到磁盘之后才写，所以这样的桶不会变成 `ok`，退出码是 1。原因在这个桶自己的 `run.log` 里。
+- `-backup-dir` 给的目录不是扫描运行的目录，或者就是 `backup_output_dir` 这个目录本身：报错退出（退出码 1），不创建备份运行的目录，不写任何文件。后一种情况只在 `output_dir_timestamp: false` 时才会遇到（默认的时间戳目录是新的，不会和扫描目录相同），必须拒绝：新的运行会删掉每个桶子目录里旧的 `.txt`，和扫描目录是同一个目录时删掉的就是扫描自己的结果。
+- `-resume-dir` 给的目录不是任何一种运行的目录：报错退出，目录里的文件不动；给的是扫描运行的目录时补完的是扫描。
+
+**使用时注意**。
+
+- 补完之前确认上一次执行已经退出。两次执行同时进行会写同名的临时文件，清单和行号记录都可能写坏。
+- 整机断电之后，如果 `backup_checkpoint.txt` 的内容不是行号（例如成了空文件），或者它的行号比清单的行数还大（它说的是另一份清单，照它接着做会漏掉这个桶清单里的行），每次 `-resume-dir` 都会报错停下。删掉这个文件再补完，这个桶从清单的第 1 行重做，不会漏。
+- 合并清单时被杀的运行不补完，重新开始：`-resume-dir` 会报错并给出重新开始的命令。这时还没有对象被备份，重新开始只是把清单再合并一遍，不损失什么。
+- 扫描目录在清单合并完之前不能动。合并只发生在新的运行一开始，这期间被杀的话要靠扫描目录重新开始；合并完之后这次备份运行不再读它，怎么补完都不需要它。以后恢复对象时还要用它：每个对象原来的 owner 是它在 `<扫描目录>/<桶名>/` 下那个目录的名字，要恢复哪些对象看备份运行目录里每个桶的 `backup_ok.txt`。所以建议一直留着扫描目录，也不要把同一个桶重新从头扫描到同一个目录（`output_dir_timestamp: false` 时不带 `-resume-dir` 再运行就是），那会删掉旧的扫描结果。
+- `run.log` 里有 `scan not finished` 这样的行，或者末行的 `scan_unfinished` 不是 0，说明有桶在扫描做完之前就备份了，以后要再备份一次（见上面「读到扫描还没做完的桶」）。
+- 重复的行会备份两次。扫描被杀后续跑时重查过的对象，在损坏文件里会出现两次，`read` 和 `backup_ok` 各算两次，对象被相同的字节覆盖。这样的桶里还可能有一行是两行粘在一起的（被杀时一行只写进去一部分，续跑的结果接在它后面），这一行备份时读不懂，进 `parse_failed.txt`；它开头的那个对象在文件后面有完整的行，所以不影响备份，不用处理。
+- 备份运行被 kill -9 时会在备份桶遗留未完成的分段上传，和 `-backup-file` 相同。
+- 两次执行之间改了配置（例如换了某个桶的备份桶），已经做完的桶仍然跳过。
+- 恢复出来的对象属于谁，不在备份的设计里。有一点要注意：私有存储按上传的人记对象属于谁，这是推断（从一个桶里有多个 owner 推出来的，见设计文档 `docs/superpowers/specs/2026-12-19-batch-backup-design.md` 第 16 节），没有验证过。如果恢复时用源桶所属账户的密钥把对象写回源桶，写回的对象就属于这个账户，不是对象原来的 owner。
+
 ### 停止与断点续传
 
 工具不拦截任何信号。Ctrl-C、kill、`kill -9` 效果一样：进程立即退出，不执行收尾代码——不打印汇总，结果文件可能缺最后 3 秒的行，末行可能是半行。
@@ -438,6 +609,7 @@ out_20261219_103000/
 - 扫描运行（多个桶）：`-resume-dir <运行目录>`，每个没做完的桶接着做，见上一节「多个桶的扫描与补完」。只接着扫一个桶时用 `-bkt <桶名> -resume-list <目录>`。两者都最多重做一个快照间隔的进度（默认 30 分钟，见 `list_checkpoint_interval_sec`）。`list_checkpoint.txt` 是覆盖式快照，只有还没做完的目录，每次快照整体重写并 fsync（整机断电也能续跑）。续跑要用和被杀那一轮相同的 `max_keys`：不同的话页的边界会变，对不上的页子目录会多重复一遍（不会漏检）
 - check-file（`-check-file`、`-resume-check`）：`-resume-check <被杀那一轮的结果目录>`，从那一轮 checkpoint 之后的那一行接着检查，最多重做一个间隔（默认 60 秒，见 `check_checkpoint_interval_sec`）里处理的行（见上文「check-file 被中断后的续跑」）
 - 备份（`-backup-file`、`-resume-backup`）：`-resume-backup <被杀那一轮的结果目录>`，从那一轮 checkpoint 之后的那一行接着备份，最多重做一个间隔（默认 60 秒，见 `backup_checkpoint_interval_sec`）里处理的行（见上文「备份被中断后的续跑」）
+- 备份运行（多个桶，`-backup-dir`）：`-resume-dir <备份运行目录>`，每个没做完的桶从行号接着做，或者把失败的行重试一轮，同样最多重做一个间隔里处理的行（见上文「多个桶的备份与补完」）。合并清单做到一半被杀的运行不补完，用 `-backup-dir` 重新开始
 
 S3 扫描的汇总最后一行是 `journal_snapshot_failed: N`，即这一轮写快照失败的次数。不是 0 时到 `run.log` 里找 `journal: snapshot` 的错误行：这一轮的 `list_checkpoint.txt` 可能是旧的，也可能根本不存在。
 
@@ -456,9 +628,9 @@ S3 扫描的汇总最后一行是 `journal_snapshot_failed: N`，即这一轮写
 #   两个失败文件在桶自己的目录里，不在 owner 目录里；一次只重查一个桶
 cat out_<t1>/B/check_failed.txt out_<t1>/B/mp_check_failed.txt | sort -u > retry.txt
 ./chunked_check_tool -c config.yaml -bkt B -check-file retry.txt
-# 4 备份
-cat out_<t1>/*/*/corrupted_objects.txt out_<t1>/*/*/corrupted_mp.txt | sort -u > backup_in.txt
-./chunked_check_tool -c config.yaml -bkt B -backup-file backup_in.txt   → backup_out_<t>/
+# 4 备份：输入是扫描运行的目录，每个桶的清单由工具合并；被杀或有失败时补完，重复执行到退出码为 0
+./chunked_check_tool -c config.yaml -backup-dir out_<t1>             → backup_out_<t>/<桶名>/
+./chunked_check_tool -c config.yaml -resume-dir backup_out_<t>
 ```
 
 **stats 注意**：补跑（`-list-file` 或 append 模式重跑）会让 `list_obj`/`list_mp`/`ok_obj`/`corrupt_mp` 等 atomic 计数器累加重复对象——summary 数字会翻倍，结果文件会有重复行。这是已知行为：append 模式不去重，使用者需自行知晓。`corrupted_mp.txt` 单文件内字节级重复行可用 `sort -u` 去重（同一对象同 offsets 字节级相同）。

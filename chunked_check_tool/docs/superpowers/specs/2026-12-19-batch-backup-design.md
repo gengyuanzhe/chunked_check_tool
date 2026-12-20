@@ -242,8 +242,8 @@ bucket=gh scan not finished: <原因>; the rows read are those the scan had writ
 | 桶目录里的情况 | 怎么做 |
 |---|---|
 | `backup_checkpoint.txt` 的行号小于清单的行数（没有行号文件算 0） | 做到一半被杀。接着做：清单变成行号之后剩下的行，行号从剩下的行里重新数（和 `-resume-backup` 相同） |
-| 行号不小于清单的行数，`backup_failed.txt` 有行 | 重试一轮，见下 |
-| 行号不小于清单的行数，`backup_failed.txt` 没有行或者不存在 | 做完了，记 `bucket=<桶名> skipped` |
+| 行号等于清单的行数，`backup_failed.txt` 有行 | 重试一轮，见下 |
+| 行号等于清单的行数，`backup_failed.txt` 没有行或者不存在 | 做完了，记 `bucket=<桶名> skipped` |
 
 数不出清单的行数、`backup_checkpoint.txt` 的内容不是行号，或者它的行号比清单的行数大（它说的是另一份清单，接着做会漏掉清单里的行；单桶的 `-resume-backup` 对这种状态同样拒绝）：整次运行停下并报错（见第 11 节）。
 
