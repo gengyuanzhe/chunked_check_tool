@@ -617,6 +617,45 @@ func TestResumeSaysWhatItDoesBeforeItDoesIt(t *testing.T) {
 	}
 }
 
+// TestResumeListsABucketAddedToTheAccountsFromTheBeginning — a bucket of
+// the config that has no directory in the run's directory yet, as one
+// added to accounts after the run started, is listed from the beginning
+// with the run's prefix; a bucket that has a checkpoint goes on from it,
+// and a bucket that is no longer in the config is not touched.
+func TestResumeListsABucketAddedToTheAccountsFromTheBeginning(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{
+		"ab": {"p/a/k": "ab body"}, "cd": {}, "ef": {"p/k": "ef body"},
+	})
+	dir := t.TempDir()
+	startRun(t, dir, "p/")
+	// ab was being listed, cd is finished. ef has no directory, as one
+	// added to the accounts after the run started; gh was removed from
+	// them.
+	put(t, filepath.Join(dir, "ab", listCheckpointName), "discovered\x1fp/a/\n")
+	put(t, filepath.Join(dir, "cd", listCheckpointName), "")
+	put(t, filepath.Join(dir, "gh", listCheckpointName), "discovered\x1f\n")
+	if err := runScanBatch(batchConfig(f, dir), "", "", dir, "", io.Discard, io.Discard); err != nil {
+		t.Fatalf("runScanBatch: %v", err)
+	}
+	f.mu.Lock()
+	lists := append([]string(nil), f.lists...)
+	f.mu.Unlock()
+	// Every bucket's objects are on one page, so each listing is one request.
+	want := []string{"ab prefix=p/a/", "ef prefix=p/"}
+	if strings.Join(lists, "\n") != strings.Join(want, "\n") {
+		t.Errorf("the listings asked of the storage:\n%s\nwant:\n%s", strings.Join(lists, "\n"), strings.Join(want, "\n"))
+	}
+	log := readFile(t, filepath.Join(dir, "run.log"))
+	after(t, log, "bucket=ab start", " bucket=ab listing: go on from list_checkpoint.txt\n")
+	after(t, log, "bucket=ef start", " bucket=ef listing: from the beginning\n")
+	if !strings.Contains(log, " bucket=cd skipped\n") || strings.Contains(log, "bucket=gh") {
+		t.Errorf("cd, which is finished, is not skipped or gh, which left the config, is worked on:\n%s", log)
+	}
+	if got := readFile(t, filepath.Join(dir, "ef", listCheckpointName)); got != "" {
+		t.Errorf("the checkpoint of ef is %q, want an empty file: its listing is finished and the file was not there before", got)
+	}
+}
+
 // TestScanBatchWritesOneConfigAndOneSummaryForABucket — an execution that
 // lists a bucket and then rechecks its failed objects writes the bucket's
 // config once and one summary, with a part for each of the two. A bucket
