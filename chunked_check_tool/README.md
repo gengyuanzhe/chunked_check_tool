@@ -121,7 +121,7 @@ backup_buckets:                     # 源桶名: 备份桶名，每个源桶配�
 | `list_concurrency` | `8` | 列举 worker 数 |
 | `check_concurrency` | `16` | 校验 worker 数 |
 | `output_dir` | `.` | 输出目录（自动创建） |
-| `output_dir_timestamp` | `true` | `true` 时在目录名后追加 `<YYYYMMDD_HHMMSS>` 后缀（`./out` → `./out_20260908_175201`），每次运行互不混写；`false` 时固定使用 `output_dir` 原样路径（断点续跑请显式设 `false`，否则每次重启进入新目录）。同时作用于 `backup_output_dir` |
+| `output_dir_timestamp` | `true` | `true` 时在目录名后追加 `<YYYYMMDD_HHMMSS>` 后缀（`./out` → `./out_20260908_175201`），每次运行互不混写；`false` 时固定使用 `output_dir` 原样路径。续跑不需要设成 `false`：`-resume-dir` 把结果写回运行自己的目录；`-resume-check`、`-resume-backup` 把上一轮的目录作为参数传入，这一轮的结果写进一个新的带时间戳的目录。只有想让各次执行的结果都留在同一个固定目录里时才设 `false`，例如用 `-resume-list` 接着写进同一个目录。同时作用于 `backup_output_dir` |
 | `backup_output_dir` | （无） | 备份的输出目录（`-backup-file`、`-resume-backup` 和备份运行 `-backup-dir`），与 `output_dir` 分离避免 backup 结果与 list/check 结果混写。仅备份时必填，其他模式忽略；同样受 `output_dir_timestamp` 控制并共享同一时间戳成对生成。备份运行里每个桶的文件在它下面以桶名命名的子目录里（见「多个桶的备份与补完」） |
 | `is_check` | `true` | `false` 时只列举不校验，不写对象文件，仅写 `list_failed.*` |
 | `is_success_log` | `false` | 主扫描：`true` 时把正常普通对象 key 写入 `<ownerID>/ok_objects.txt`。`-check-file` 模式恒记录，不受此项控制 |

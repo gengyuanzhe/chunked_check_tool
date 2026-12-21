@@ -36,7 +36,8 @@ output_dir: ./out
 
 # 是否在 output_dir 名字后追加 _YYYYMMDD_HHMMSS 后缀（./out → ./out_20260908_175201），
 # 每次运行落到独立目录，结果互不混写。默认 true；false=固定使用 output_dir 原样路径。
-# 断点续跑场景请显式设为 false，否则每次重启都会进入新目录。
+# 续跑不需要设为 false：-resume-dir 把结果写回运行自己的目录；-resume-check、-resume-backup
+# 把上一轮的目录作为参数传入，结果写进新一轮自己的目录。
 # 该开关同时作用于 backup_output_dir：开启时两个目录使用同一时间戳成对生成
 # （./out_<stamp> 与 ./backup_<stamp>）。
 output_dir_timestamp: true

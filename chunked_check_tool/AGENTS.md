@@ -298,7 +298,7 @@ list+check 主模式之外，还有三个各拿一个失败文件做重试的模
 | `list_concurrency` | `8` | 列举并发度 |
 | `check_concurrency` | `16` | 校验并发度 |
 | `output_dir` | `.` | 输出目录 |
-| `output_dir_timestamp` | `true` | true=目录名追加 `<YYYYMMDD_HHMMSS>` 后缀（`./out` → `./out_20260908_175201`）隔离每次运行；false=固定使用 output_dir 原样路径（断点续跑需显式 false）。后缀在 `LoadConfig` 内追加（尾部 `/` 先裁剪），下游全部用改写后的 `cfg.OutputDir`；同一 `stamp` 同时作用于 `backup_output_dir` |
+| `output_dir_timestamp` | `true` | true=目录名追加 `<YYYYMMDD_HHMMSS>` 后缀（`./out` → `./out_20260908_175201`）隔离每次运行；false=固定使用 output_dir 原样路径（只有想让各次执行的结果留在同一个固定目录里时才设 false；`-resume-dir`、`-resume-check`、`-resume-backup` 在 true 下照常续跑，其中 `-resume-check`、`-resume-backup` 每一轮的结果写进一个新的带时间戳的目录）。后缀在 `LoadConfig` 内追加（尾部 `/` 先裁剪），下游全部用改写后的 `cfg.OutputDir`；同一 `stamp` 同时作用于 `backup_output_dir` |
 | `backup_output_dir` | （无，必填） | 备份的输出目录（`-backup-file`、`-resume-backup`，以及备份运行 `-backup-dir`）；与 `output_dir` 分离以免 backup 结果与 list/check 结果混写。`NewBackupOutput` 用 `cfg.BackupOutputDir` 建 `MkdirAll` 并写所有 backup 文件；list/check 模式忽略该字段。`main` 启动时若给了 `-backup-file`、`-backup-dir`、`-resume-backup` 之一而 `BackupOutputDir==""` 直接 `os.Exit(2)`，同样受 `output_dir_timestamp` 控制并与 `output_dir` 共享同一时间戳成对生成。备份运行里它是运行目录，每个桶的文件在 `<运行目录>/<桶名>/` 下（不变量 32） |
 | `backup_buckets` | 空 | 源桶名到备份桶名的映射（`ab: ab_backup`），备份时每个源桶的对象写进它自己的备份桶；`Config.BackupBucket` 不从文件读，`forBucket` 按正在处理的桶填入。备份开始前检查整份映射：`accounts` 里的两个桶不能映射到同一个备份桶，备份桶不能是 `accounts` 里的桶；值为空的条目、源桶不在 `accounts` 里的条目不检查（`checkBackupBuckets`）。`-bkt` 的桶在这里没有条目时，`-backup-file`、`-resume-backup` 报用法错误，备份运行里这个桶记 `not_backed_up`（不变量 32）。`backup_bucket` 这个键不再读 |
 | `is_check` | `true` | true=列举+校验；false=仅列举（不校验普通对象，不写对象文件，不创建 owner 目录，仅写 list_failed.*） |
