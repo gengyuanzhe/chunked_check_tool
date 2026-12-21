@@ -424,10 +424,10 @@ func runBackupBatch(cfg *Config, buckets []string, dir, scanDir string, resume b
 // finishBackupBatch is one execution that finishes, with -resume-dir, the
 // backup run whose directory is resumeDir: every bucket of the config, or
 // only the one named by onlyBucket. It reads that directory alone: every
-// list was merged when the run started. A bucket without a list means the
-// run was stopped before every list was built and nothing was backed up;
-// then, or when backup_buckets does not hold, nothing is processed and
-// nothing is touched.
+// list was merged when the run started. A bucket without a list, or a
+// backup_buckets that does not hold, stops the run before anything is
+// touched; the error about a bucket without a list says what may have
+// happened and what to do in each case.
 func finishBackupBatch(cfg *Config, onlyBucket, resumeDir, cfgPath string, stdout, stderr io.Writer) error {
 	if !isBackupRunDir(resumeDir) {
 		return fmt.Errorf("-resume-dir %s: not the output directory of a backup run", resumeDir)
@@ -437,9 +437,12 @@ func finishBackupBatch(cfg *Config, onlyBucket, resumeDir, cfgPath string, stdou
 		return err
 	}
 	scanDir := scanDirOf(resumeDir)
-	restart := "; start again with -backup-dir"
-	if scanDir != "" {
-		restart += " " + scanDir
+	// Each command in the error names the scan directory the run recorded;
+	// without a readable scan_dir.txt it carries a stand-in and the error
+	// says so.
+	at, standIn := " "+scanDir, ""
+	if scanDir == "" {
+		at, standIn = " <scan dir>", " (the run's directory has no readable scan_dir.txt, so it does not say which scan directory <scan dir> stands for)"
 	}
 	for _, bkt := range buckets {
 		path := filepath.Join(resumeDir, bkt, backupListName)
@@ -447,8 +450,8 @@ func finishBackupBatch(cfg *Config, onlyBucket, resumeDir, cfgPath string, stdou
 			if !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("stat %s: %w", path, err)
 			}
-			return fmt.Errorf("-resume-dir %s: bucket %s has no backup_list.txt (the run was stopped before every list was built, and nothing was backed up; or it was started with -bkt)%s",
-				resumeDir, bkt, restart)
+			return fmt.Errorf("-resume-dir %s: bucket %s has no backup_list.txt, so nothing of it was backed up in this run. Either the run was stopped before every list was built: then start the run again with -backup-dir%s, with the same -bkt if you gave one. Or the bucket was not part of the run, because the run was started with -bkt or the bucket was added to accounts after the run started: then back the bucket up with -bkt %s -backup-dir%s, and finish the other buckets one at a time with -resume-dir %s -bkt <bucket>%s",
+				resumeDir, bkt, at, bkt, at, resumeDir, standIn)
 		}
 	}
 	if err := cfg.checkBackupBuckets(); err != nil {

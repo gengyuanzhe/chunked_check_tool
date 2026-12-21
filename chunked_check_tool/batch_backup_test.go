@@ -1592,18 +1592,27 @@ func TestResumeBackupRefusesARunWhoseListsAreNotAllBuilt(t *testing.T) {
 			if err == nil {
 				t.Fatal("finishBackupBatch returned no error although a bucket has no list")
 			}
-			for _, want := range []string{"bucket " + tc.withoutList + " has no backup_list.txt", "start again with -backup-dir"} {
+			// Each command the error gives names the scan directory the run
+			// recorded; without a readable scan_dir.txt the command carries
+			// a stand-in and the error says so.
+			at, standIn := " "+scanDir, ""
+			if tc.noScanDirFile {
+				at, standIn = " <scan dir>", "no readable scan_dir.txt"
+			}
+			for _, want := range []string{
+				"bucket " + tc.withoutList + " has no backup_list.txt",
+				// The run may have been stopped before every list was built.
+				"start the run again with -backup-dir" + at + ",",
+				// Or the bucket was never part of it: a run started with
+				// -bkt, or a bucket added to accounts later.
+				"started with -bkt", "added to accounts",
+				"back the bucket up with -bkt " + tc.withoutList + " -backup-dir" + at + ",",
+				"finish the other buckets one at a time with -resume-dir " + dir + " -bkt <bucket>",
+				standIn,
+			} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("the error has no %q: %v", want, err)
 				}
-			}
-			// The command names the scan directory only when the run recorded one.
-			want := "; start again with -backup-dir " + scanDir
-			if tc.noScanDirFile {
-				want = "; start again with -backup-dir"
-			}
-			if !strings.HasSuffix(err.Error(), want) {
-				t.Errorf("the error does not end with %q: %v", want, err)
 			}
 			if got := readFile(t, filepath.Join(dir, "ab", backupCheckpointName)); got != "1\n" {
 				t.Errorf("ab/backup_checkpoint.txt = %q, want \"1\\n\": nothing was touched", got)
@@ -1630,6 +1639,78 @@ func TestResumeBackupRefusesARunWhoseListsAreNotAllBuilt(t *testing.T) {
 	}
 	if lines := runLogText(t, dir); lines[len(lines)-1] != "buckets=1 ok=1 not_ok=0 scan_unfinished=0" {
 		t.Errorf("the last line of the run's log is %q, want buckets=1 ok=1 not_ok=0 scan_unfinished=0", lines[len(lines)-1])
+	}
+}
+
+// TestResumeBackupAdviceBacksUpABucketOutsideTheRunThenTheRunFinishes — the
+// error about a bucket without a list says to back the bucket up on its own
+// and then to go on with the run. Followed for every bucket the run never
+// held, the run then finishes: the bucket that was interrupted is relayed
+// from its checkpoint and the others are not done again.
+func TestResumeBackupAdviceBacksUpABucketOutsideTheRunThenTheRunFinishes(t *testing.T) {
+	f := newBackupS3(t, threeBackupBuckets())
+	dir, scanDir := t.TempDir(), t.TempDir()
+	scannedRun(t, scanDir)
+	startBackupRun(t, dir, scanDir)
+	abInterruptedAfterK1(t, dir) // as a run started with -bkt ab leaves it
+	f.alreadyBackedUp("ab_backup", "k1", backupBody("ab", "k1"))
+	cfg := backupBatchConfig(f, dir)
+	for _, bkt := range []string{"cd", "ef"} {
+		err := finishBackupRun(t, cfg, dir)
+		if err == nil || !strings.Contains(err.Error(), "bucket "+bkt+" has no backup_list.txt") {
+			t.Fatalf("with no list for %s, finishBackupBatch error = %v, want one about %s", bkt, err, bkt)
+		}
+		if _, err := startBackupBatchRun(t, cfg, bkt, scanDir); err != nil {
+			t.Fatalf("the advice of the error, -bkt %s -backup-dir <scan directory>: %v", bkt, err)
+		}
+	}
+	if err := finishBackupRun(t, cfg, dir); err != nil {
+		t.Fatalf("finishBackupBatch once the advice was followed for every bucket: %v", err)
+	}
+	for bkt, want := range map[string]map[string]string{
+		"ab_backup": abInBackup(),
+		"ef_backup": {"k1": backupBody("ef", "k1"), "k2": backupBody("ef", "k2")},
+	} {
+		if got := f.relayedOf(bkt); !maps.Equal(got, want) {
+			t.Errorf("%s holds %v, want %v", bkt, got, want)
+		}
+	}
+	log := readFile(t, filepath.Join(dir, runLogName))
+	after(t, log, "bucket=ab backup: go on from row 2", "bucket=ab backup ok")
+	for _, bkt := range []string{"cd", "ef"} {
+		if !strings.Contains(log, " bucket="+bkt+" skipped\n") {
+			t.Errorf("the last execution does not skip %s, which was backed up on its own:\n%s", bkt, log)
+		}
+	}
+}
+
+// TestResumeBackupAdviceFinishesTheOtherBucketsOneAtATime — a bucket backed
+// up on its own goes into a directory of its own under the default
+// output_dir_timestamp, so the run's directory still has no list for it:
+// -resume-dir keeps refusing the run as a whole, and naming a bucket with
+// -bkt finishes that bucket.
+func TestResumeBackupAdviceFinishesTheOtherBucketsOneAtATime(t *testing.T) {
+	f := newBackupS3(t, threeBackupBuckets())
+	dir, scanDir := t.TempDir(), t.TempDir()
+	scannedRun(t, scanDir)
+	startBackupRun(t, dir, scanDir)
+	abInterruptedAfterK1(t, dir)
+	f.alreadyBackedUp("ab_backup", "k1", backupBody("ab", "k1"))
+	if _, err := startBackupBatchRun(t, backupBatchConfig(f, t.TempDir()), "ef", scanDir); err != nil {
+		t.Fatalf("the advice of the error, -bkt ef -backup-dir <scan directory>, into a directory of its own: %v", err)
+	}
+	cfg := backupBatchConfig(f, dir)
+	if err := finishBackupRun(t, cfg, dir); err == nil || !strings.Contains(err.Error(), "has no backup_list.txt") {
+		t.Errorf("the run is finished as a whole although its directory still has no list for cd and ef: %v", err)
+	}
+	if err := finishBackupBatch(cfg, "ab", dir, "", io.Discard, io.Discard); err != nil {
+		t.Fatalf("finishBackupBatch with -bkt ab: %v", err)
+	}
+	if got := f.relayedOf("ab_backup"); !maps.Equal(got, abInBackup()) {
+		t.Errorf("ab_backup holds %v, want all of ab's: %v", got, abInBackup())
+	}
+	if got := f.relayedOf("ef_backup"); len(got) != 2 {
+		t.Errorf("ef_backup holds %d objects, want the two of the run on its own", len(got))
 	}
 }
 
@@ -1863,7 +1944,7 @@ func TestResumeBackupDoesNotSayStartAgainWhenAListCannotBeLookedAt(t *testing.T)
 	if err == nil || !strings.Contains(err.Error(), "ef") || !strings.Contains(err.Error(), backupListName) {
 		t.Fatalf("finishBackupBatch error = %v, want one that names ef's list", err)
 	}
-	for _, unwanted := range []string{"start again with -backup-dir", "has no " + backupListName} {
+	for _, unwanted := range []string{"start the run again with -backup-dir", "has no " + backupListName} {
 		if strings.Contains(err.Error(), unwanted) {
 			t.Errorf("the error advises %q although ef's list is there and only cannot be looked at: %v", unwanted, err)
 		}
