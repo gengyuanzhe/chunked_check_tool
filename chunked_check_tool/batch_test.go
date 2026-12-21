@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -860,6 +861,60 @@ func TestResumeSaysWhyTheProgressFileIsNotUsed(t *testing.T) {
 	bucketLog := readFile(t, filepath.Join(ab, "run.log"))
 	if !strings.Contains(bucketLog, "scanned from the beginning") || !strings.Contains(bucketLog, "torn line") {
 		t.Errorf("the bucket's run.log does not say that its checkpoint was left unused and why:\n%s", bucketLog)
+	}
+}
+
+// TestScanBatchGivesTheLogPackageToTheBucketOnlyWhileItRuns — while a
+// bucket is scanned, a line of the log package reaches the error stream and
+// the bucket's own run.log, not the standard output. A line written once
+// the run is over reaches none of the buckets' logs: the log package writes
+// to os.Stderr again.
+func TestScanBatchGivesTheLogPackageToTheBucketOnlyWhileItRuns(t *testing.T) {
+	f := newBatchS3(t, threeBuckets())
+	dir := t.TempDir()
+	startRun(t, dir, "")
+	var out, errs bytes.Buffer
+	// The run hands the log package to os.Stderr once a bucket is done:
+	// a pipe stands in for it, so that a later line can be seen.
+	pipeRead, pipeWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, logWriter := os.Stderr, log.Writer()
+	os.Stderr = pipeWrite
+	t.Cleanup(func() {
+		os.Stderr = stderr
+		log.SetOutput(logWriter)
+		pipeWrite.Close()
+		pipeRead.Close()
+	})
+	if err := runScanBatch(batchConfig(f, dir), "", "", dir, "", &out, &errs); err != nil {
+		t.Fatalf("runScanBatch: %v", err)
+	}
+	const while = "journal: snapshot "
+	if bucketLog := readFile(t, filepath.Join(dir, "ab", "run.log")); !strings.Contains(bucketLog, while) {
+		t.Errorf("the run.log of ab does not hold the line the log package wrote while ab was scanned:\n%s", bucketLog)
+	}
+	if !strings.Contains(errs.String(), while) {
+		t.Errorf("the error stream does not hold the line the log package wrote while a bucket was scanned:\n%s", errs.String())
+	}
+	if strings.Contains(out.String(), while) {
+		t.Errorf("the standard output holds a line of the log package:\n%s", out.String())
+	}
+	const after = "a line of the log package written after the run"
+	log.Print(after)
+	pipeWrite.Close()
+	later, _ := io.ReadAll(pipeRead)
+	if !strings.Contains(string(later), after) {
+		t.Errorf("after the run the log package does not write to the error stream, which holds %q", later)
+	}
+	for _, bkt := range []string{"ab", "cd", "ef"} {
+		if bucketLog := readFile(t, filepath.Join(dir, bkt, "run.log")); strings.Contains(bucketLog, after) {
+			t.Errorf("the run.log of %s holds a line written after the run:\n%s", bkt, bucketLog)
+		}
+	}
+	if strings.Contains(errs.String(), after) || strings.Contains(out.String(), after) {
+		t.Error("a line of the log package written after the run reached one of the two writers of the run")
 	}
 }
 

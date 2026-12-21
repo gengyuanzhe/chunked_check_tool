@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,17 +208,10 @@ func mergeBucketList(bucket, dir, scanDir string) (scanUnfinished string, err er
 // a run: the bucket's run.log is open while it runs, and the backup is the
 // bucket's only step, so it prints the config and its own summary.
 func backupWithBucketLog(bcfg *Config, bucket, bucketDir, cfgPath string, stdout, stderr io.Writer) (StatsSnapshot, error) {
-	runLogPath := filepath.Join(bucketDir, "run.log")
-	runLog, err := os.OpenFile(runLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		return StatsSnapshot{}, fmt.Errorf("open %s: %w", runLogPath, err)
-	}
-	defer runLog.Close()
-	bucketOut := io.MultiWriter(stdout, runLog)
-	log.SetOutput(io.MultiWriter(stderr, runLog))
-	defer log.SetOutput(os.Stderr)
-	printConfig(bucketOut, cfgPath, bcfg, bucket, "", "", "", "", "", "", bucketDir, runLogPath)
-	return backupBucket(bcfg, bucket, "", bucketDir, bucketOut)
+	return withBucketLog(bucketDir, stdout, stderr, func(bucketOut io.Writer, runLogPath string) (StatsSnapshot, error) {
+		printConfig(bucketOut, cfgPath, bcfg, bucket, "", "", "", "", "", "", bucketDir, runLogPath)
+		return backupBucket(bcfg, bucket, "", bucketDir, bucketOut)
+	})
 }
 
 // backupStopped sorts out an error that ended a bucket's backup: a refusal

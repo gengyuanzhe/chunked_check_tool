@@ -555,13 +555,12 @@ func noteInBucketLog(bucketDir, format string, args ...any) {
 	fmt.Fprintf(f, "%s "+format+"\n", append([]any{logTime()}, args...)...)
 }
 
-// scanWithBucketLog scans one bucket with its own run.log open: the
-// scan's output (config, progress, summary) and the log package's lines
-// (snapshots, nodes isolated) go to the terminal and to that file while
-// the scan runs. The log package's output is put back afterwards. alone
-// says the scan is the bucket's only step of the execution, and then it
-// prints its own summary.
-func scanWithBucketLog(bcfg *Config, bucket, prefix, listFile, resumeList, bucketDir, cfgPath string, alone bool, stdout, stderr io.Writer) (StatsSnapshot, error) {
+// withBucketLog runs step with the run.log of the bucket's directory open:
+// what step writes, and the lines of the log package, go to the terminal
+// and to that file while step runs; the log package writes to os.Stderr
+// again afterwards. step gets the writer for its output and the path of
+// the log.
+func withBucketLog(bucketDir string, stdout, stderr io.Writer, step func(bucketOut io.Writer, runLogPath string) (StatsSnapshot, error)) (StatsSnapshot, error) {
 	runLogPath := filepath.Join(bucketDir, "run.log")
 	runLog, err := os.OpenFile(runLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
@@ -571,8 +570,17 @@ func scanWithBucketLog(bcfg *Config, bucket, prefix, listFile, resumeList, bucke
 	bucketOut := io.MultiWriter(stdout, runLog)
 	log.SetOutput(io.MultiWriter(stderr, runLog))
 	defer log.SetOutput(os.Stderr)
-	printConfig(bucketOut, cfgPath, bcfg, bucket, prefix, listFile, "", "", resumeList, "", "", runLogPath)
-	return scanBucket(bcfg, bucket, prefix, listFile, resumeList, bucketOut, alone)
+	return step(bucketOut, runLogPath)
+}
+
+// scanWithBucketLog scans one bucket with its own run.log open (see
+// withBucketLog). alone says the scan is the bucket's only step of the
+// execution, and then it prints its own summary.
+func scanWithBucketLog(bcfg *Config, bucket, prefix, listFile, resumeList, bucketDir, cfgPath string, alone bool, stdout, stderr io.Writer) (StatsSnapshot, error) {
+	return withBucketLog(bucketDir, stdout, stderr, func(bucketOut io.Writer, runLogPath string) (StatsSnapshot, error) {
+		printConfig(bucketOut, cfgPath, bcfg, bucket, prefix, listFile, "", "", resumeList, "", "", runLogPath)
+		return scanBucket(bcfg, bucket, prefix, listFile, resumeList, bucketOut, alone)
+	})
 }
 
 // recheckWithBucketLog is scanWithBucketLog for the recheck of the objects
@@ -583,19 +591,12 @@ func scanWithBucketLog(bcfg *Config, bucket, prefix, listFile, resumeList, bucke
 // execution it prints neither, as the listing printed the config and
 // printBucketSummary writes one summary for the two.
 func recheckWithBucketLog(bcfg *Config, bucket, bucketDir, cfgPath string, alone bool, stdout, stderr io.Writer) (StatsSnapshot, error) {
-	runLogPath := filepath.Join(bucketDir, "run.log")
-	runLog, err := os.OpenFile(runLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		return StatsSnapshot{}, fmt.Errorf("open %s: %w", runLogPath, err)
-	}
-	defer runLog.Close()
-	bucketOut := io.MultiWriter(stdout, runLog)
-	log.SetOutput(io.MultiWriter(stderr, runLog))
-	defer log.SetOutput(os.Stderr)
-	if alone {
-		printConfig(bucketOut, cfgPath, bcfg, bucket, "", "", "", "", "", bucketDir, "", runLogPath)
-	}
-	return checkFileBucket(bcfg, bucket, "", bucketDir, FileInputRecheck, bucketOut, alone)
+	return withBucketLog(bucketDir, stdout, stderr, func(bucketOut io.Writer, runLogPath string) (StatsSnapshot, error) {
+		if alone {
+			printConfig(bucketOut, cfgPath, bcfg, bucket, "", "", "", "", "", bucketDir, "", runLogPath)
+		}
+		return checkFileBucket(bcfg, bucket, "", bucketDir, FileInputRecheck, bucketOut, alone)
+	})
 }
 
 // printBucketSummary writes one summary for an execution's two steps on a
