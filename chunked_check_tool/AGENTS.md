@@ -395,6 +395,8 @@ run.log 是进程运行日志，路径为`<output_dir>/run.log`。`output_dir_ti
 
 ## 7. 编译与测试
 
+给执行验收测试的 AI 用的指南在 `docs/ai-test-guide.md`：它说明三条命令（扫描、备份、补完）各自做什么、结果写在哪里，并列出一组可以照着执行的测试用例，每条写明准备、操作和期望。改了这三条命令的行为时，同步修改其中对应的用例。
+
 ```bash
 # 默认（当前平台）
 go build -o chunked_check_tool .
