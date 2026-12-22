@@ -389,6 +389,73 @@ func TestBackupOutputNoCheckModeFiles(t *testing.T) {
 	}
 }
 
+// TestBackupOutputStartsANewLineBehindAHalfRow — a result file that a
+// stopped process left ending in half a row: the row written behind it is
+// a row of its own.
+func TestBackupOutputStartsANewLineBehindAHalfRow(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "backup_failed.txt", "ab\x1fha")
+	out, err := NewBackupOutput(&Config{OutputDir: dir, BackupOutputDir: dir}, "ab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.WriteBackupFailed("row")
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertFileContent(t, dir, "backup_failed.txt", "ab\x1fha\nrow\n")
+}
+
+// TestBackupOutputAddsNoNewLineWhereNoneIsNeeded — a new file, an empty
+// one and one that ends with a newline get no newline in front of the row.
+func TestBackupOutputAddsNoNewLineWhereNoneIsNeeded(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		exists bool
+		before string
+		want   string
+	}{
+		{"a file that is not there", false, "", "row\n"},
+		{"an empty file", true, "", "row\n"},
+		{"a file that ends with a newline", true, "old\n", "old\nrow\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.exists {
+				writeFile(t, dir, "backup_failed.txt", tc.before)
+			}
+			out, err := NewBackupOutput(&Config{OutputDir: dir, BackupOutputDir: dir}, "ab")
+			if err != nil {
+				t.Fatal(err)
+			}
+			out.WriteBackupFailed("row")
+			if err := out.Close(); err != nil {
+				t.Fatal(err)
+			}
+			assertFileContent(t, dir, "backup_failed.txt", tc.want)
+		})
+	}
+}
+
+// TestOutputStartsANewLineBehindAHalfRowOfAnOwnerFile — the same for a
+// result file under an owner's directory.
+func TestOutputStartsANewLineBehindAHalfRowOfAnOwnerFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "alice"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, filepath.Join("alice", "corrupted_objects.txt"), "ab\x1fali")
+	out, err := NewOutput(&Config{OutputDir: dir, IsCheck: true}, "ab", FileInputNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.WriteCorrupted("alice", "k1", regETag)
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertFileContent(t, filepath.Join(dir, "alice"), "corrupted_objects.txt", "ab\x1fali\nab\x1fk1\x1f"+regETag+"\n")
+}
+
 func assertFileContent(t *testing.T, dir, name, want string) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(dir, name))

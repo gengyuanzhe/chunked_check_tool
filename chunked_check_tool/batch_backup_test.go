@@ -145,6 +145,29 @@ func TestMergeScanRowsDropsATornLastRow(t *testing.T) {
 	}
 }
 
+// TestBackupBatchBacksUpTheRowBehindAHalfRowOfTheScan — the scan was
+// stopped while it wrote a row of ab's corrupted_objects.txt and went on
+// behind that half row, which is a row of its own: the row behind it is
+// backed up, and the half row goes to parse_failed.
+func TestBackupBatchBacksUpTheRowBehindAHalfRowOfTheScan(t *testing.T) {
+	f := newBackupS3(t, threeBackupBuckets())
+	scanDir, dir := t.TempDir(), t.TempDir()
+	startRun(t, scanDir, "")
+	half := "ab\x1fk3\x1f0123\n"
+	put(t, filepath.Join(scanDir, "ab", "alice", corruptedObjectsName), abAliceRows()+half+abUnknownRows())
+	for _, bkt := range []string{"ab", "cd", "ef"} {
+		scanDone(t, scanDir, bkt)
+	}
+
+	if _, err := startBackupBatchRun(t, backupBatchConfig(f, dir), "", scanDir); err != nil {
+		t.Fatalf("startBackupBatch: %v", err)
+	}
+	if got, want := f.relayedOf("ab_backup"), abInBackup(); !maps.Equal(got, want) {
+		t.Errorf("the objects in ab_backup = %v, want all of ab's: %v", got, want)
+	}
+	assertFileContent(t, filepath.Join(dir, "ab"), "parse_failed.txt", half)
+}
+
 func TestMergeScanRowsLeavesNoListWhenAFileCannotBeRead(t *testing.T) {
 	scanBucketDir := t.TempDir()
 	put(t, filepath.Join(scanBucketDir, "_unknown", corruptedObjectsName), row("ab", "k1", "one"))

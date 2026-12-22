@@ -392,13 +392,33 @@ func ownerDirName(ownerID string) string {
 // when the journal snapshot is taken; the periodic flush does not fsync.
 var outputFlushInterval = 3 * time.Second
 
+// openAppend opens the result file at path to append to it. One that a
+// stopped process left ending in half a row gets a newline first: a row
+// written right behind the short one is a row of its own, not the rest of
+// it. Should the last byte not be readable or the newline not writable,
+// the file is used as it is: the rows that follow cannot be written
+// either, and their flush says so.
+func openAppend(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], fi.Size()-1); err == nil && last[0] != '\n' {
+			_, _ = f.Write([]byte{'\n'})
+		}
+	}
+	return f, nil
+}
+
 // openAndStartRoot opens <dir>/<name> (append mode) and starts a writer
 // goroutine that writes one channel value per line, flushing buffered lines
 // every outputFlushInterval so a kill -9 loses at most one interval of tail
 // lines instead of the whole bufio buffer. Used for the global root .txt
 // files (list_failed, check_failed, mp_check_failed).
 func (o *Output) openAndStartRoot(name string, ch chan string) error {
-	f, err := os.OpenFile(filepath.Join(o.dir, name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	f, err := openAppend(filepath.Join(o.dir, name))
 	if err != nil {
 		return fmt.Errorf("open %s: %w", name, err)
 	}
@@ -485,7 +505,7 @@ func (o *Output) openAndStartOwner(name string, ch chan ownerLine, render ownerR
 				if err := os.MkdirAll(subDir, 0755); err != nil {
 					return
 				}
-				f, err := os.OpenFile(filepath.Join(subDir, name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+				f, err := openAppend(filepath.Join(subDir, name))
 				if err != nil {
 					return
 				}
