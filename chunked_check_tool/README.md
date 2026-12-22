@@ -111,6 +111,7 @@ output_ch_capacity: 0               # output writer channel 容量；0=1024
 backup_buckets:                     # 源桶名: 备份桶名，每个源桶配自己的备份桶；备份（-backup-file、-resume-backup、-backup-dir）必填
   bucket1: bucket1_backup
   bucket2: bucket2_backup
+create_backup_bucket: false            # 备份桶不存在时是否自动创建，默认不创建
 ```
 
 | 字段 | 默认 | 说明 |
@@ -164,6 +165,7 @@ backup_buckets:                     # 源桶名: 备份桶名，每个源桶配�
 | `obj_ch_capacity` | `max(check_concurrency*4, 2000)` | lister→checker channel 容量；0 走默认 |
 | `output_ch_capacity` | `1024` | output writer channel 容量（每个结果/处理文件一个 channel）；0 走默认 |
 | `backup_buckets` | 空 | 源桶名到备份桶名的映射（`源桶名: 备份桶名`），每个源桶的对象写进它自己的备份桶；备份时必填。备份开始前检查整份映射：`accounts` 里的两个桶不能映射到同一个备份桶，备份桶不能是 `accounts` 里的桶；值为空的条目、源桶不在 `accounts` 里的条目不检查。`-bkt` 的桶在这里没有条目时，`-backup-file`、`-resume-backup` 启动时报用法错误，备份运行里这个桶记 `not_backed_up`（见「多个桶的备份与补完」）。配置里不再读 `backup_bucket` 这个键 |
+| `create_backup_bucket` | `false` | 备份开始前，备份桶不存在时是否自动创建。开启后，每次备份开始之前（单桶的 `-backup-file`、`-resume-backup`，备份运行和它的补完）先检查每个要写入的备份桶：存储回答桶不存在（404）就创建它，用源桶所属账户的密钥，`run.log` 里记一行 `bucket=X backup bucket Y was not there and was created`。存储拒绝时整次备份停下，不写任何文件。`backup_buckets` 里没有备份桶的桶不创建，照旧记 `not_backed_up`。关闭时行为不变 |
 
 ## check-file 模式
 

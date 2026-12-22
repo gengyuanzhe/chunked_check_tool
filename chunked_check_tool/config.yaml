@@ -174,3 +174,11 @@ output_ch_capacity: 0
 backup_buckets:
   bucket1: bucket1_backup
   bucket2: bucket2_backup
+
+# 备份桶不存在时是否自动创建，默认 false（不创建）。开启后，每次备份开始之前（单桶的
+# -backup-file、-resume-backup；备份运行的 -backup-dir，以及补完它的 -resume-dir），工具先对
+# 每个要写入的备份桶发一次 HEAD：存储回答 404（桶不存在）就创建它，用源桶所属账户的密钥。
+# 存储对这次 HEAD 或对创建返回别的错误（例如 403）时，整次备份停下、不写任何文件；
+# backup_buckets 里没有备份桶的桶不创建，照旧记 not_backed_up。
+# 关闭时行为不变：备份桶不存在，第一次往里面写（上传清单）时报错，这个桶记 not_backed_up。
+create_backup_bucket: false
