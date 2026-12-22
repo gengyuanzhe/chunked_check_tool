@@ -261,18 +261,55 @@ func orEmpty(s string) string {
 	return s
 }
 
-// preflightCheck probes every endpoint with a HEAD bucket request before the
-// scan starts. It catches configuration errors that would otherwise silently
-// fill the failure files: wrong AK/SK (403), wrong endpoint (connection
-// refused / 5xx), or a non-existent bucket (404). Any failure is returned as
-// an error; main() prints it and exits.
+// preflightCheck probes every endpoint with a HEAD bucket request before a
+// bucket is worked on. It catches configuration errors that would otherwise
+// fill the failure files: wrong AK/SK (403), a wrong endpoint (connection
+// refused / 5xx), or a non-existent bucket (404).
+//
+// Strict, it stops at the first endpoint that fails; a run over several
+// buckets is strict before the first bucket it works on. Tolerant
+// (cfg.preflightTolerant), it goes on once an endpoint answered: the
+// workers bound to an endpoint that did not fail and slow down, as they do
+// when a node stops answering in the middle of a bucket. With no endpoint
+// answering it fails like the strict check, and a refusal is reported
+// before a missing answer.
 func preflightCheck(cfg *Config, bucket string) error {
-	for _, ep := range cfg.Endpoints {
-		if err := preflightProbeEndpoint(cfg, bucket, ep); err != nil {
+	healthy := 0
+	healthyEndpoints := make([]bool, len(cfg.Endpoints))
+	var failed []error
+	var first, refusal error
+	for i, ep := range cfg.Endpoints {
+		err := preflightProbeEndpoint(cfg, bucket, ep)
+		if err == nil {
+			healthy++
+			healthyEndpoints[i] = true
+			continue
+		}
+		if !cfg.preflightTolerant {
 			return fmt.Errorf("preflight: %w", err)
 		}
+		failed = append(failed, err)
+		if first == nil {
+			first = err
+		}
+		if status := extractHTTPStatusCode(err); status >= 400 && status < 500 && refusal == nil {
+			refusal = err
+		}
 	}
-	return nil
+	if healthy > 0 {
+		cfg.healthyEndpoints = healthyEndpoints
+		for _, err := range failed {
+			log.Printf("preflight: %v; bucket %s goes on: %d of %d endpoints answer", err, bucket, healthy, len(cfg.Endpoints))
+		}
+		return nil
+	}
+	if refusal != nil {
+		first = refusal
+	}
+	if first == nil {
+		return nil
+	}
+	return fmt.Errorf("preflight: %w", first)
 }
 
 // preflightProbeEndpoint issues a HEAD bucket to one endpoint and returns an
@@ -910,18 +947,33 @@ func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, listInP
 // disk — the corrupted-objects list is the disaster artifact and can be
 // gigabytes, so it must never be fully buffered in memory.
 func uploadBackupList(ctx context.Context, cfg *Config, bucket, path, base string) error {
-	// Worker index just past the backup worker pool (0..check_concurrency-1),
-	// so the archive upload is bound to endpoints[check_concurrency % number
-	// of endpoints] (the design's pick). That can be the same node as the
-	// first backup worker's — when check_concurrency is a multiple of the
-	// endpoint count — which is fine: this one upload is done before the
-	// workers start.
-	w := newWorker(cfg, cfg.CheckConcurrency, bucket, NewStats(), nil, nil, nil)
+	// One client for this one upload, bound to a node the check before the
+	// bucket found answering (archiveNode).
+	w := newWorker(cfg, archiveNode(cfg), bucket, NewStats(), nil, nil, nil)
 	listKey := fmt.Sprintf(".backup_lists/%s_%s.txt", base, time.Now().Format("20060102_150405"))
 	if _, err := w.PutObjectLocal(ctx, cfg.BackupBucket, listKey, path); err != nil {
 		return fmt.Errorf("upload backup list to %s/%s: %w", cfg.BackupBucket, listKey, err)
 	}
 	return nil
+}
+
+// archiveNode returns the index of the endpoint the archive of the list is
+// uploaded through: the one the worker after the backup workers is bound to
+// (endpoints[check_concurrency % number of endpoints]), unless the check
+// before the bucket found that endpoint not answering and another one
+// answering. That can be the same node as the first backup worker's — when
+// check_concurrency is a multiple of the endpoint count — which is fine:
+// this one upload is done before the workers start.
+func archiveNode(cfg *Config) int {
+	pick := cfg.CheckConcurrency % len(cfg.Endpoints)
+	if len(cfg.healthyEndpoints) == len(cfg.Endpoints) && !cfg.healthyEndpoints[pick] {
+		for i, answers := range cfg.healthyEndpoints {
+			if answers {
+				return i
+			}
+		}
+	}
+	return pick
 }
 
 // createBackupBucketIfMissing makes sure the backup bucket of cfg is there

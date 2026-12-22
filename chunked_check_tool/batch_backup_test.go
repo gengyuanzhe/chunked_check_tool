@@ -412,6 +412,13 @@ func (f *batchBackupS3) downloadsOf(bucket, key string) int {
 	return f.downloads[bucket+"/"+key]
 }
 
+// holdingNow reports whether a held request is waiting right now.
+func (f *batchBackupS3) holdingNow() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.holding
+}
+
 // createdBuckets returns the buckets created so far, in order.
 func (f *batchBackupS3) createdBuckets() []string {
 	f.mu.Lock()
@@ -952,6 +959,127 @@ func TestBackupBatchCreatesNoBucketForABucketWithoutOne(t *testing.T) {
 	}
 	if line := logLine(t, dir, "bucket=ef not_backed_up"); !strings.Contains(line, "backup_buckets has no backup bucket for bucket ef") {
 		t.Errorf("ef is not reported as a bucket without a backup bucket:\n%s", line)
+	}
+}
+
+// TestBackupBatchStopsWhenAnEndpointIsDownAtTheStart — the first bucket an
+// execution works on asks every endpoint: one that does not answer stops
+// the run although the others answer.
+func TestBackupBatchStopsWhenAnEndpointIsDownAtTheStart(t *testing.T) {
+	f := newBackupS3(t, threeBackupBuckets())
+	scanDir, dir := t.TempDir(), t.TempDir()
+	scannedRun(t, scanDir)
+	cfg := backupBatchConfig(f, dir)
+	cfg.Endpoints = []string{f.host(), "127.0.0.1:1"}
+	_, err := startBackupBatchRun(t, cfg, "", scanDir)
+	if err == nil || !strings.Contains(err.Error(), "preflight: endpoint 127.0.0.1:1 failed") {
+		t.Fatalf("startBackupBatch error = %v, want the endpoint that does not answer to stop the run", err)
+	}
+	if line := logLine(t, dir, "bucket=ab stopped err="); !strings.Contains(line, "preflight: endpoint 127.0.0.1:1 failed") {
+		t.Errorf("the run's log does not say that the run stopped on the endpoint that does not answer:\n%s", line)
+	}
+	if got := f.relayedOf("ab_backup"); len(got) != 0 {
+		t.Errorf("the objects in ab_backup = %v, want none", got)
+	}
+}
+
+// TestBackupBatchGoesOnWhenAnEndpointStopsAnsweringLater — once the first
+// bucket is behind it, the run goes on when an endpoint stops answering:
+// the bucket says so in its own log and is backed up through the other
+// endpoints.
+func TestBackupBatchGoesOnWhenAnEndpointStopsAnsweringLater(t *testing.T) {
+	f := newBackupS3(t, threeBackupBuckets())
+	second := secondAddress(t, f.Config.Handler)
+	scanDir, dir := t.TempDir(), t.TempDir()
+	scannedRun(t, scanDir)
+	cfg := backupBatchConfig(f, dir)
+	// One backup worker, on the first address.
+	cfg.Endpoints = []string{f.host(), addressOf(second)}
+	cfg.CheckConcurrency = 1
+	// The second address stops answering while ab is backed up.
+	f.hold("ab", "k1")
+	done := make(chan error, 1)
+	go func() {
+		done <- startBackupBatch(cfg, "", scanDir, "", io.Discard, io.Discard)
+	}()
+	waitHeld(t, f.holdingNow)
+	second.Close()
+	close(f.unblock)
+	if err := <-done; err != nil {
+		t.Fatalf("startBackupBatch: %v; the run was to go on through the endpoint that still answers", err)
+	}
+	after(t, readFile(t, filepath.Join(dir, runLogName)), "bucket=cd backup ok", "bucket=ef backup ok")
+	// cd's list is empty, so it is done without a request; ef is the bucket
+	// whose check meets the address that stopped answering.
+	abLog, efLog := readFile(t, filepath.Join(dir, "ab", runLogName)), readFile(t, filepath.Join(dir, "ef", runLogName))
+	if strings.Contains(abLog, "preflight: endpoint") || !strings.Contains(efLog, "preflight: endpoint "+addressOf(second)+" failed") {
+		t.Errorf("the note about the address that stopped answering does not belong to ef alone:\nab's run.log:\n%s\nef's run.log:\n%s", abLog, efLog)
+	}
+	if got, want := f.relayedOf("ef_backup"), map[string]string{"k1": backupBody("ef", "k1"), "k2": backupBody("ef", "k2")}; !maps.Equal(got, want) {
+		t.Errorf("the objects in ef_backup = %v, want all of ef's: %v", got, want)
+	}
+}
+
+// cdAndEfObjects are three source buckets of which cd and ef hold two
+// objects each.
+func cdAndEfObjects() map[string]map[string]string {
+	return map[string]map[string]string{
+		"ab": {"k1": backupBody("ab", "k1")}, "cd": {"k1": backupBody("cd", "k1"), "k2": backupBody("cd", "k2")}, "ef": {"k1": backupBody("ef", "k1"), "k2": backupBody("ef", "k2")},
+	}
+}
+
+// abDoneCdAndEfToBackUp makes dir the directory of a backup run in which ab
+// is done and cd and ef are still to be backed up.
+func abDoneCdAndEfToBackUp(t *testing.T, dir string) {
+	t.Helper()
+	startBackupRun(t, dir, filepath.Join(t.TempDir(), "scan"))
+	backupDone(t, dir, "ab", abRow("k1"))
+	for _, bkt := range []string{"cd", "ef"} {
+		put(t, filepath.Join(dir, bkt, backupListName), row(bkt, "k1", backupBody(bkt, "k1"))+"\n"+row(bkt, "k2", backupBody(bkt, "k2"))+"\n")
+	}
+}
+
+// TestResumeBackupIsStrictForTheFirstBucketItWorksOn — a bucket that is
+// skipped is not the first one: the first bucket the execution works on
+// asks every endpoint, and an endpoint that does not answer stops the run.
+func TestResumeBackupIsStrictForTheFirstBucketItWorksOn(t *testing.T) {
+	f := newBackupS3(t, cdAndEfObjects())
+	dir := t.TempDir()
+	abDoneCdAndEfToBackUp(t, dir)
+	cfg := backupBatchConfig(f, dir)
+	cfg.Endpoints = []string{f.host(), "127.0.0.1:1"}
+	err := finishBackupRun(t, cfg, dir)
+	if err == nil || !strings.Contains(err.Error(), "preflight: endpoint 127.0.0.1:1 failed") {
+		t.Fatalf("finishBackupBatch error = %v, want the endpoint that does not answer to stop the run", err)
+	}
+	after(t, readFile(t, filepath.Join(dir, runLogName)), "bucket=ab skipped", "bucket=cd stopped err=preflight: endpoint 127.0.0.1:1 failed")
+}
+
+// TestResumeBackupGoesOnWhenAnEndpointStopsAnsweringLater — the same as
+// for a new run: after the first bucket it works on, a resumed run goes on
+// when an endpoint stops answering.
+func TestResumeBackupGoesOnWhenAnEndpointStopsAnsweringLater(t *testing.T) {
+	f := newBackupS3(t, cdAndEfObjects())
+	second := secondAddress(t, f.Config.Handler)
+	dir := t.TempDir()
+	abDoneCdAndEfToBackUp(t, dir)
+	cfg := backupBatchConfig(f, dir)
+	cfg.Endpoints = []string{f.host(), addressOf(second)}
+	cfg.CheckConcurrency = 1
+	f.hold("cd", "k1")
+	done := make(chan error, 1)
+	go func() { done <- finishBackupRun(t, cfg, dir) }()
+	waitHeld(t, f.holdingNow)
+	second.Close()
+	close(f.unblock)
+	if err := <-done; err != nil {
+		t.Fatalf("finishBackupBatch: %v; the run was to go on through the endpoint that still answers", err)
+	}
+	after(t, readFile(t, filepath.Join(dir, runLogName)), "bucket=ab skipped", "bucket=cd backup ok")
+	after(t, readFile(t, filepath.Join(dir, runLogName)), "bucket=cd backup ok", "bucket=ef backup ok")
+	cdLog, efLog := readFile(t, filepath.Join(dir, "cd", runLogName)), readFile(t, filepath.Join(dir, "ef", runLogName))
+	if strings.Contains(cdLog, "preflight: endpoint") || !strings.Contains(efLog, "preflight: endpoint "+addressOf(second)+" failed") {
+		t.Errorf("the note about the address that stopped answering does not belong to ef alone:\ncd's run.log:\n%s\nef's run.log:\n%s", cdLog, efLog)
 	}
 }
 

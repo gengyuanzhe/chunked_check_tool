@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -85,6 +88,52 @@ func TestPreflightProbeServerError(t *testing.T) {
 	err := preflightProbeEndpoint(cfg, "testbucket", host)
 	if err == nil {
 		t.Error("expected error for 500, got nil")
+	}
+}
+
+// TestPreflightCheckStrictStopsOnOneEndpointThatDoesNotAnswer — the check
+// before the first bucket an execution works on asks every endpoint, and
+// one that does not answer fails it although the others answer.
+func TestPreflightCheckStrictStopsOnOneEndpointThatDoesNotAnswer(t *testing.T) {
+	live := makeHeadBucketServer(t, 200)
+	defer live.Close()
+	cfg := &Config{Endpoints: []string{addressOf(live), "127.0.0.1:1"}, Scheme: "http", AK: "testak", SK: "testsk"}
+	if err := preflightCheck(cfg, "testbucket"); err == nil || !strings.Contains(err.Error(), "endpoint 127.0.0.1:1 failed") {
+		t.Fatalf("preflightCheck error = %v, want the endpoint that does not answer to fail the check", err)
+	}
+}
+
+// TestPreflightCheckTolerantGoesOnWhenAnEndpointAnswers — the check before
+// any later bucket goes on when an endpoint answers; the one that does not
+// is named in the log.
+func TestPreflightCheckTolerantGoesOnWhenAnEndpointAnswers(t *testing.T) {
+	live := makeHeadBucketServer(t, 200)
+	defer live.Close()
+	cfg := &Config{Endpoints: []string{addressOf(live), "127.0.0.1:1"}, Scheme: "http", AK: "testak", SK: "testsk", preflightTolerant: true}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	if err := preflightCheck(cfg, "testbucket"); err != nil {
+		t.Fatalf("preflightCheck: %v; an endpoint answers", err)
+	}
+	if !strings.Contains(logged.String(), "preflight: endpoint 127.0.0.1:1 failed") {
+		t.Errorf("the log does not name the endpoint that does not answer:\n%s", logged.String())
+	}
+}
+
+// TestPreflightCheckTolerantFailsWhenNoEndpointAnswers — with no endpoint
+// answering, the check fails as the strict one does, and a refusal is
+// reported before a missing answer.
+func TestPreflightCheckTolerantFailsWhenNoEndpointAnswers(t *testing.T) {
+	refusing := makeHeadBucketServer(t, 403)
+	defer refusing.Close()
+	cfg := &Config{Endpoints: []string{"127.0.0.1:1", addressOf(refusing)}, Scheme: "http", AK: "testak", SK: "testsk", preflightTolerant: true}
+	if err := preflightCheck(cfg, "testbucket"); err == nil || extractHTTPStatusCode(err) != 403 {
+		t.Fatalf("preflightCheck error = %v, want the refusal of the endpoint that answers", err)
+	}
+	cfg.Endpoints = []string{"127.0.0.1:1", "127.0.0.1:1"}
+	if err := preflightCheck(cfg, "testbucket"); err == nil {
+		t.Fatal("preflightCheck returned no error although no endpoint answers")
 	}
 }
 

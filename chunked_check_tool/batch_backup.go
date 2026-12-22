@@ -396,8 +396,12 @@ func runBackupBatch(cfg *Config, buckets []string, dir, scanDir string, resume b
 			}
 		}
 	}
+	// The check before the first bucket the execution works on asks every
+	// endpoint; before a bucket after it goes on when an endpoint answers.
+	first := true
 	for i, bkt := range buckets {
 		logBatchf(blog, "bucket=%s start", bkt)
+		cfg.preflightTolerant = !first
 		var res bucketResult
 		var err error
 		if resume {
@@ -417,6 +421,9 @@ func runBackupBatch(cfg *Config, buckets []string, dir, scanDir string, resume b
 		lines := res.lines()
 		logBatchf(blog, "%s", lines[len(lines)-1])
 		results = append(results, res)
+		if res.Status != statusSkipped {
+			first = false
+		}
 	}
 
 	logBatchf(blog, "=== batch summary ===")

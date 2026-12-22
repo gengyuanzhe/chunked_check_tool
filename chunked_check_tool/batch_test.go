@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // batchS3 serves several buckets for the tests of a scan run: each bucket
@@ -35,18 +36,36 @@ type batchS3 struct {
 	// makes the HEAD of a bucket answer 500.
 	failList map[string]bool
 	failHEAD map[string]bool
+	// held is the "<bucket>/<key>" whose GET, or the "<bucket>/" whose
+	// LIST, waits for unblock; holding is true while it does.
+	held    string
+	unblock chan struct{}
+	holding bool
 }
 
 func newBatchS3(t *testing.T, buckets map[string]map[string]string) *batchS3 {
 	t.Helper()
 	f := &batchS3{buckets: buckets, refuse: map[string]bool{}, missing: map[string]bool{}, aks: map[string][]string{},
-		failList: map[string]bool{}, failHEAD: map[string]bool{}}
+		failList: map[string]bool{}, failHEAD: map[string]bool{}, unblock: make(chan struct{})}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawQuery == "location=" {
 			io.WriteString(w, `<LocationConstraint>us-east-1</LocationConstraint>`)
 			return
 		}
 		bucket, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		// A held request waits here, outside the lock, until the test lets it go.
+		f.mu.Lock()
+		held := f.held != "" && f.held == bucket+"/"+key && r.Method == "GET"
+		if held {
+			f.holding = true
+		}
+		f.mu.Unlock()
+		if held {
+			<-f.unblock
+			f.mu.Lock()
+			f.holding = false
+			f.mu.Unlock()
+		}
 		if ak := signedWith(r); ak != "" {
 			f.mu.Lock()
 			f.aks[bucket] = append(f.aks[bucket], ak)
@@ -250,6 +269,90 @@ func after(t *testing.T, s, first, next string) {
 	}
 	if !strings.Contains(s[i+len(first):], next) {
 		t.Errorf("%q does not come after %q in:\n%s", next, first, s)
+	}
+}
+
+// secondAddress starts another listener on the storage of a fake: the same
+// storage, reached through a second address.
+func secondAddress(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func addressOf(srv *httptest.Server) string { return strings.TrimPrefix(srv.URL, "http://") }
+
+// hold makes the GET of the object key of bucket, or the LIST of bucket
+// when key is empty, wait until unblock is closed.
+func (f *batchS3) hold(bucket, key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.held = bucket + "/" + key
+}
+
+func (f *batchS3) holdingNow() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.holding
+}
+
+// waitHeld waits until a fake holds a request.
+func waitHeld(t *testing.T, holding func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !holding() {
+		if time.Now().After(deadline) {
+			t.Fatal("no request was held")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestScanBatchStopsWhenAnEndpointIsDownAtTheStart — the first bucket an
+// execution works on asks every endpoint: one that does not answer stops
+// the run although the others answer.
+func TestScanBatchStopsWhenAnEndpointIsDownAtTheStart(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{"ab": {"k1": "one"}, "cd": {}, "ef": {}})
+	dir := t.TempDir()
+	cfg := batchConfig(f, dir)
+	cfg.Endpoints = []string{f.host(), "127.0.0.1:1"}
+	err := runScanBatch(cfg, "", "", "", "", io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "preflight: endpoint 127.0.0.1:1 failed") {
+		t.Fatalf("runScanBatch error = %v, want the endpoint that does not answer to stop the run", err)
+	}
+	if line := logLine(t, dir, "bucket=ab stopped err="); !strings.Contains(line, "preflight: endpoint 127.0.0.1:1 failed") {
+		t.Errorf("the run's log does not say that the run stopped on the endpoint that does not answer:\n%s", line)
+	}
+}
+
+// TestScanBatchGoesOnWhenAnEndpointStopsAnsweringLater — once the first
+// bucket is behind it, the run goes on when an endpoint stops answering:
+// the bucket says so in its own log and is worked on through the other
+// endpoints.
+func TestScanBatchGoesOnWhenAnEndpointStopsAnsweringLater(t *testing.T) {
+	f := newBatchS3(t, map[string]map[string]string{"ab": {}, "cd": {}, "ef": {"k1": "e1"}})
+	second := secondAddress(t, f.Config.Handler)
+	dir := t.TempDir()
+	cfg := batchConfig(f, dir)
+	// One lister, on the first address, and one checker, on the second.
+	cfg.Endpoints = []string{f.host(), addressOf(second)}
+	cfg.ListConcurrency, cfg.CheckConcurrency = 1, 1
+	// The second address stops answering while the first bucket is listed;
+	// ab and cd hold no object, so only the check of ef's object needs it.
+	f.hold("ab", "")
+	done := make(chan error, 1)
+	go func() { done <- runScanBatch(cfg, "", "", "", "", io.Discard, io.Discard) }()
+	waitHeld(t, f.holdingNow)
+	second.Close()
+	close(f.unblock)
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "1 of 3 buckets are not ok") {
+		t.Fatalf("runScanBatch error = %v, want ef alone, whose object is checked through the address that stopped answering, to be not ok", err)
+	}
+	after(t, readFile(t, filepath.Join(dir, runLogName)), "bucket=ab scan ok", "bucket=cd scan ok")
+	abLog, cdLog := readFile(t, filepath.Join(dir, "ab", runLogName)), readFile(t, filepath.Join(dir, "cd", runLogName))
+	if strings.Contains(abLog, "preflight: endpoint") || !strings.Contains(cdLog, "preflight: endpoint "+addressOf(second)+" failed") {
+		t.Errorf("the note about the address that stopped answering does not belong to cd alone:\nab's run.log:\n%s\ncd's run.log:\n%s", abLog, cdLog)
 	}
 }
 

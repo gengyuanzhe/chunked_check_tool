@@ -204,8 +204,12 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 	var results []bucketResult
 	// A line about the step a bucket is in goes where this loop's lines go.
 	note := func(format string, args ...any) { logBatchf(blog, format, args...) }
+	// The check before the first bucket the execution works on asks every
+	// endpoint; before a bucket after it goes on when an endpoint answers.
+	first := true
 	for _, bkt := range buckets {
 		logBatchf(blog, "bucket=%s start", bkt)
+		cfg.preflightTolerant = !first
 		res, err := scanBucketInRun(cfg, bkt, prefix, dir, resume, cfgPath, note, stdout, stderr)
 		// An error here is one that stops the run: it is not a bucket that
 		// could not be scanned (that is statusNotScanned), and the
@@ -219,6 +223,9 @@ func runScanBatch(cfg *Config, onlyBucket, prefix, resumeDir, cfgPath string, st
 			logBatchf(blog, "%s", line)
 		}
 		results = append(results, res)
+		if res.Status != statusSkipped {
+			first = false
+		}
 	}
 
 	// The owners are read from the directories once every bucket is done:

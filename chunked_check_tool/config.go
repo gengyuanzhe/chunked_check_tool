@@ -122,6 +122,13 @@ type Config struct {
 	// processed.
 	BackupBuckets map[string]string `yaml:"backup_buckets"`
 	BackupBucket  string            `yaml:"-"`
+	// preflightTolerant is not read from the file. A run over several
+	// buckets sets it before every bucket after the first one it works on:
+	// the check before the bucket then goes on when an endpoint does not
+	// answer and another does (preflightCheck). healthyEndpoints, one entry
+	// per endpoint, is what that check found: whether the endpoint answered.
+	preflightTolerant bool
+	healthyEndpoints  []bool
 	// CreateBackupBucket makes a backup create a backup bucket that is not
 	// there before it starts. Off unless the config sets it.
 	CreateBackupBucket bool `yaml:"create_backup_bucket"`
