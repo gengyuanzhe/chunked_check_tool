@@ -363,6 +363,25 @@ func runBackupBatch(cfg *Config, buckets []string, dir, scanDir string, resume b
 	var results []bucketResult
 	// A line about the step a bucket is in goes where this loop's lines go.
 	note := func(format string, args ...any) { logBatchf(blog, format, args...) }
+	if cfg.CreateBackupBucket {
+		// Before anything else, every backup bucket the run writes into is
+		// there; one that cannot be had stops the run before it writes
+		// anything.
+		for _, bkt := range buckets {
+			target := cfg.BackupBuckets[bkt]
+			if target == "" {
+				continue // the bucket is reported as not backed up when its turn comes
+			}
+			created, err := createBackupBucketIfMissing(cfg.forBucket(bkt))
+			if err != nil {
+				logBatchf(blog, "bucket=%s stopped err=%s", bkt, errorOnOneLine(err))
+				return fmt.Errorf("bucket %s: %w", bkt, err)
+			}
+			if created {
+				note("bucket=%s backup bucket %s was not there and was created", bkt, target)
+			}
+		}
+	}
 	reasons := make([]string, len(buckets))
 	if !resume {
 		for i, bkt := range buckets {

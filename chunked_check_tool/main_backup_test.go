@@ -53,15 +53,20 @@ type fakeBackupS3Server struct {
 	// objectRequests counts the HEADs and GETs of objects so far. The
 	// preflight's requests on the bucket itself are not counted.
 	objectRequests int
+	// bucketExists says whether the backup bucket is there; created holds
+	// the buckets created, in order.
+	bucketExists bool
+	created      []string
 }
 
 func newFakeBackupS3Server(t *testing.T) *fakeBackupS3Server {
 	t.Helper()
 	f := &fakeBackupS3Server{
-		objects:   map[string]fakeBackupObject{},
-		uploads:   map[string]map[int][]byte{},
-		relayed:   map[string][]byte{},
-		relayETag: map[string]string{},
+		objects:      map[string]fakeBackupObject{},
+		uploads:      map[string]map[int][]byte{},
+		relayed:      map[string][]byte{},
+		relayETag:    map[string]string{},
+		bucketExists: true,
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
@@ -124,6 +129,18 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	q := r.URL.Query()
 	switch {
+	case r.Method == "HEAD" && path == "/dstbucket":
+		// HEAD on the backup bucket: is it there?
+		if f.bucketExists {
+			w.WriteHeader(200)
+			return
+		}
+		w.WriteHeader(404)
+	case r.Method == "PUT" && path == "/dstbucket":
+		// Creating the backup bucket.
+		f.bucketExists = true
+		f.created = append(f.created, "dstbucket")
+		w.WriteHeader(200)
 	case r.Method == "HEAD" && path == "/srcbucket":
 		// HEAD on the bucket itself (preflight probe).
 		w.WriteHeader(200)
@@ -227,6 +244,10 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 
 	case r.Method == "PUT":
 		// Regular PUT: the list-file archive or a regular-object relay.
+		if !f.bucketExists {
+			w.WriteHeader(404)
+			return
+		}
 		content := decodePutBody(r, reqBody)
 		key := strings.TrimPrefix(path, "/dstbucket/")
 		f.relayed[key] = content
@@ -663,6 +684,60 @@ func backupRunConfig(f *fakeBackupS3Server, dir string) *Config {
 		BackupBucket:     "dstbucket",
 		CheckConcurrency: 2,
 		ListConcurrency:  2,
+	}
+}
+
+// TestRunBackupCreatesABackingBucketThatIsNotThere — with
+// create_backup_bucket on, a backup bucket that is not there is created
+// before the backup starts.
+func TestRunBackupCreatesABackingBucketThatIsNotThere(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	content := []byte("plain regular object body")
+	f.objects["reg1"] = fakeBackupObject{ETag: md5Hex(content), Content: content}
+	f.bucketExists = false
+	dir := t.TempDir()
+	cfg := backupRunConfig(f, dir)
+	cfg.CreateBackupBucket = true
+	backupPath := filepath.Join(dir, "list.txt")
+	row := "srcbucket\x1freg1\x1f" + md5Hex(content)
+	if err := os.WriteFile(backupPath, []byte(row+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runBackup(cfg, "srcbucket", backupPath, "", &bytes.Buffer{}); err != nil {
+		t.Fatalf("runBackup: %v", err)
+	}
+	if len(f.created) != 1 || f.created[0] != "dstbucket" {
+		t.Errorf("the buckets created = %v, want dstbucket", f.created)
+	}
+	if _, ok := f.relayed["reg1"]; !ok {
+		t.Errorf("reg1 was not relayed into dstbucket")
+	}
+}
+
+// TestRunBackupLeavesABackingBucketThatIsNotThereAlone — by default the
+// backup bucket is not created, and the backup fails as it did.
+func TestRunBackupLeavesABackingBucketThatIsNotThereAlone(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	content := []byte("plain regular object body")
+	f.objects["reg1"] = fakeBackupObject{ETag: md5Hex(content), Content: content}
+	f.bucketExists = false
+	dir := t.TempDir()
+	backupPath := filepath.Join(dir, "list.txt")
+	row := "srcbucket\x1freg1\x1f" + md5Hex(content)
+	if err := os.WriteFile(backupPath, []byte(row+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runBackup(backupRunConfig(f, dir), "srcbucket", backupPath, "", &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("runBackup error = %v, want the storage's 404 for the bucket that is not there", err)
+	}
+	if len(f.created) != 0 {
+		t.Errorf("the buckets created = %v, want none: the switch is off", f.created)
+	}
+	if len(f.relayed) != 0 {
+		t.Errorf("the objects relayed into dstbucket = %d, want none", len(f.relayed))
 	}
 }
 

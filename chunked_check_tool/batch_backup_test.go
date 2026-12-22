@@ -240,12 +240,19 @@ type batchBackupS3 struct {
 	refuse    map[string]bool              // the HEAD of the bucket answers 404
 	failHEAD  map[string]bool              // the HEAD of the bucket answers 500
 	refusePut map[string]bool              // a write into the backup bucket answers 403
-	missing   map[string]bool              // "<bucket>/<key>": the object is not there
-	aks       map[string][]string          // bucket → the access key of each request
-	relayed   map[string]map[string]string // backup bucket → the objects relayed into it, key → content
-	listPuts  map[string][]string          // backup bucket → the archive keys
-	downloads map[string]int               // "<bucket>/<key>" → GETs
-	requests  int                          // every request but the ?location= probe
+	// absent is a backup bucket that is not there: its HEAD and a write
+	// into it answer 404, until the bucket is created. refuseCreate makes
+	// creating the bucket answer 403; created holds the buckets created, in
+	// order.
+	absent       map[string]bool
+	refuseCreate map[string]bool
+	created      []string
+	missing      map[string]bool              // "<bucket>/<key>": the object is not there
+	aks          map[string][]string          // bucket → the access key of each request
+	relayed      map[string]map[string]string // backup bucket → the objects relayed into it, key → content
+	listPuts     map[string][]string          // backup bucket → the archive keys
+	downloads    map[string]int               // "<bucket>/<key>" → GETs
+	requests     int                          // every request but the ?location= probe
 	// held is the "<bucket>/<key>" whose GET waits for endHold; holding is
 	// true while it does.
 	held    string
@@ -258,6 +265,7 @@ func newBatchBackupS3(t *testing.T, objects map[string]map[string]string, backup
 	f := &batchBackupS3{
 		objects: objects, backups: map[string]bool{}, refuse: map[string]bool{}, failHEAD: map[string]bool{},
 		refusePut: map[string]bool{}, missing: map[string]bool{}, aks: map[string][]string{},
+		absent: map[string]bool{}, refuseCreate: map[string]bool{},
 		relayed: map[string]map[string]string{}, listPuts: map[string][]string{}, downloads: map[string]int{},
 		unblock: make(chan struct{}),
 	}
@@ -308,7 +316,24 @@ func (f *batchBackupS3) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch {
+	case r.Method == "PUT" && key == "":
+		// Creating the bucket.
+		if f.refuseCreate[bucket] {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `<Error><Code>AccessDenied</Code><Message>no bucket</Message></Error>`)
+			return
+		}
+		delete(f.absent, bucket)
+		f.created = append(f.created, bucket)
+		w.WriteHeader(http.StatusOK)
 	case f.backups[bucket] && r.Method == "PUT":
+		if f.absent[bucket] {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `<Error><Code>NoSuchBucket</Code><Message>no such bucket</Message></Error>`)
+			return
+		}
 		if f.refusePut[bucket] {
 			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(http.StatusForbidden)
@@ -329,7 +354,7 @@ func (f *batchBackupS3) handle(w http.ResponseWriter, r *http.Request) {
 	case key == "":
 		// The HEAD of the bucket: the startup check's request.
 		switch {
-		case f.refuse[bucket]:
+		case f.absent[bucket], f.refuse[bucket]:
 			w.WriteHeader(http.StatusNotFound)
 		case f.failHEAD[bucket]:
 			w.WriteHeader(http.StatusInternalServerError)
@@ -385,6 +410,13 @@ func (f *batchBackupS3) downloadsOf(bucket, key string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.downloads[bucket+"/"+key]
+}
+
+// createdBuckets returns the buckets created so far, in order.
+func (f *batchBackupS3) createdBuckets() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.created...)
 }
 
 func (f *batchBackupS3) relayedOf(bucket string) map[string]string {
@@ -797,6 +829,129 @@ func TestBackupBatchReportsABucketWithoutABackupBucket(t *testing.T) {
 	}
 	if keys := f.keysOf("ef"); len(keys) != 0 {
 		t.Errorf("ef was asked %d requests although it has no backup bucket", len(keys))
+	}
+}
+
+// TestBackupBatchCreatesABackingBucketThatIsNotThere — with
+// create_backup_bucket on, a backup bucket that is not there is created
+// before the run does anything else, and the backup goes on into it.
+func TestBackupBatchCreatesABackingBucketThatIsNotThere(t *testing.T) {
+	f := newBackupS3(t, threeBackupBuckets())
+	f.absent["ab_backup"] = true
+	scanDir, dir := t.TempDir(), t.TempDir()
+	scannedRun(t, scanDir)
+	cfg := backupBatchConfig(f, dir)
+	cfg.CreateBackupBucket = true
+
+	if _, err := startBackupBatchRun(t, cfg, "", scanDir); err != nil {
+		t.Fatalf("startBackupBatch: %v", err)
+	}
+	if got := f.createdBuckets(); !slices.Equal(got, []string{"ab_backup"}) {
+		t.Errorf("the buckets created = %v, want only ab_backup", got)
+	}
+	if got, want := f.relayedOf("ab_backup"), abInBackup(); !maps.Equal(got, want) {
+		t.Errorf("the objects in ab_backup = %v, want all of ab's: %v", got, want)
+	}
+	after(t, readFile(t, filepath.Join(dir, runLogName)),
+		"bucket=ab backup bucket ab_backup was not there and was created", "bucket=ab start")
+}
+
+// TestBackupBatchLeavesABackingBucketThatIsNotThereAlone — by default a
+// backup bucket that is not there is not created: the bucket is reported
+// as not backed up, as before.
+func TestBackupBatchLeavesABackingBucketThatIsNotThereAlone(t *testing.T) {
+	f := newBackupS3(t, threeBackupBuckets())
+	f.absent["ab_backup"] = true
+	scanDir, dir := t.TempDir(), t.TempDir()
+	scannedRun(t, scanDir)
+	if _, err := startBackupBatchRun(t, backupBatchConfig(f, dir), "", scanDir); err == nil {
+		t.Fatal("startBackupBatch returned no error although ab_backup is not there")
+	}
+	if got := f.createdBuckets(); len(got) != 0 {
+		t.Errorf("the buckets created = %v, want none: the switch is off", got)
+	}
+	if line := logLine(t, dir, "bucket=ab not_backed_up"); !strings.Contains(line, "404") {
+		t.Errorf("ab is not reported as refused by a bucket that is not there:\n%s", line)
+	}
+	if got := f.relayedOf("ab_backup"); len(got) != 0 {
+		t.Errorf("the objects in ab_backup = %v, want none", got)
+	}
+}
+
+// TestBackupBatchStopsWhenABackingBucketCannotBeCreated — the storage
+// refuses to create the bucket: the run stops before it writes anything,
+// and its log names the bucket it stopped on.
+func TestBackupBatchStopsWhenABackingBucketCannotBeCreated(t *testing.T) {
+	f := newBackupS3(t, threeBackupBuckets())
+	f.absent["ab_backup"] = true
+	f.refuseCreate["ab_backup"] = true
+	scanDir, dir := t.TempDir(), t.TempDir()
+	scannedRun(t, scanDir)
+	cfg := backupBatchConfig(f, dir)
+	cfg.CreateBackupBucket = true
+
+	_, err := startBackupBatchRun(t, cfg, "", scanDir)
+	if err == nil || !strings.Contains(err.Error(), "ab_backup") || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("startBackupBatch error = %v, want one naming ab_backup and the refusal", err)
+	}
+	if line := logLine(t, dir, "bucket=ab stopped err="); !strings.Contains(line, "ab_backup") {
+		t.Errorf("the run's log does not say that the run stopped on ab's backup bucket:\n%s", line)
+	}
+	assertFileAbsent(t, filepath.Join(dir, "ab"), backupListName)
+	for _, backup := range []string{"ab_backup", "cd_backup", "ef_backup"} {
+		if got := f.relayedOf(backup); len(got) != 0 {
+			t.Errorf("the objects in %s = %v, want none: nothing was backed up", backup, got)
+		}
+	}
+}
+
+// TestResumeBackupCreatesABackingBucketThatIsNotThere — a backup that is
+// resumed creates a backup bucket that is not there too, before it goes on.
+func TestResumeBackupCreatesABackingBucketThatIsNotThere(t *testing.T) {
+	f := newBackupS3(t, threeBackupBuckets())
+	dir := t.TempDir()
+	startBackupRun(t, dir, filepath.Join(t.TempDir(), "scan"))
+	abInterruptedAfterK1(t, dir)
+	f.alreadyBackedUp("ab_backup", "k1", backupBody("ab", "k1"))
+	cdAndEfDone(t, dir)
+	f.absent["ab_backup"] = true
+	cfg := backupBatchConfig(f, dir)
+	cfg.CreateBackupBucket = true
+
+	if err := finishBackupRun(t, cfg, dir); err != nil {
+		t.Fatalf("finishBackupBatch: %v", err)
+	}
+	if got := f.createdBuckets(); !slices.Equal(got, []string{"ab_backup"}) {
+		t.Errorf("the buckets created = %v, want only ab_backup", got)
+	}
+	if got, want := f.relayedOf("ab_backup"), abInBackup(); !maps.Equal(got, want) {
+		t.Errorf("the objects in ab_backup = %v, want all of ab's: %v", got, want)
+	}
+}
+
+// TestBackupBatchCreatesNoBucketForABucketWithoutOne — a bucket that has
+// no entry in backup_buckets is reported as before; no bucket is made up
+// for it.
+func TestBackupBatchCreatesNoBucketForABucketWithoutOne(t *testing.T) {
+	f := newBackupS3(t, threeBackupBuckets())
+	// Neither cd's nor ef's would-be backup bucket is there; neither bucket
+	// has one in backup_buckets.
+	f.absent["cd_backup"] = true
+	f.absent["ef_backup"] = true
+	scanDir, dir := t.TempDir(), t.TempDir()
+	scannedRun(t, scanDir)
+	cfg := backupBatchConfig(f, dir)
+	cfg.BackupBuckets = map[string]string{"ab": "ab_backup"}
+	cfg.CreateBackupBucket = true
+
+	if _, err := startBackupBatchRun(t, cfg, "", scanDir); err == nil {
+		t.Fatal("startBackupBatch returned no error although ef has no backup bucket")
+	}
+	if got := f.createdBuckets(); len(got) != 0 {
+		t.Errorf("the buckets created = %v, want none: ab_backup is there and the others have no entry", got)
+	}
+	if line := logLine(t, dir, "bucket=ef not_backed_up"); !strings.Contains(line, "backup_buckets has no backup bucket for bucket ef") {
+		t.Errorf("ef is not reported as a bucket without a backup bucket:\n%s", line)
 	}
 }
 

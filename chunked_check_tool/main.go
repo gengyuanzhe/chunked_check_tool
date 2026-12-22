@@ -215,6 +215,7 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, listF
 	fmt.Fprintf(w, "    resume_check: %s\n", orEmpty(resumeCheck))
 	fmt.Fprintf(w, "    resume_backup: %s\n", orEmpty(resumeBackup))
 	fmt.Fprintf(w, "    backup_bucket: %s\n", orEmpty(cfg.BackupBucket))
+	fmt.Fprintf(w, "    create_backup_bucket: %t\n", cfg.CreateBackupBucket)
 	fmt.Fprintf(w, "    endpoints: %s\n", strings.Join(cfg.Endpoints, ", "))
 	fmt.Fprintf(w, "    scheme: %s\n", cfg.Scheme)
 	fmt.Fprintf(w, "    ak: %s\n", cfg.AK)
@@ -589,8 +590,18 @@ func newWorker(cfg *Config, workerIdx int, bucket string, stats *Stats, act *wor
 
 // runBackup is the backup of one bucket, -backup-file or -resume-backup,
 // and returns only its error. The numbers of the backup come from
-// backupBucket, which it calls.
+// backupBucket, which it calls. With create_backup_bucket on, a backup
+// bucket that is not there is created first.
 func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.Writer) error {
+	if cfg.CreateBackupBucket {
+		created, err := createBackupBucketIfMissing(cfg)
+		if err != nil {
+			return err
+		}
+		if created {
+			log.Printf("backup: the backup bucket %s was not there and was created", cfg.BackupBucket)
+		}
+	}
 	_, err := backupBucket(cfg, bucket, backupFile, resumeBackup, false, stdout)
 	return err
 }
@@ -911,4 +922,32 @@ func uploadBackupList(ctx context.Context, cfg *Config, bucket, path, base strin
 		return fmt.Errorf("upload backup list to %s/%s: %w", cfg.BackupBucket, listKey, err)
 	}
 	return nil
+}
+
+// createBackupBucketIfMissing makes sure the backup bucket of cfg is there
+// before a backup starts. Only a bucket the storage says it does not have,
+// with a 404 to the HEAD of the bucket, is created; anything else the
+// storage answers, to that HEAD or to the creation, is an error naming the
+// bucket. The bucket is created with the keys the backup writes with, those
+// of the account the source bucket belongs to. It reports whether the
+// bucket was created.
+func createBackupBucketIfMissing(cfg *Config) (created bool, err error) {
+	client, err := NewAWSClient(cfg.Endpoints[0], cfg.AK, cfg.SK, cfg.Scheme == "https",
+		time.Duration(cfg.DialTimeout)*time.Second, time.Duration(cfg.ResponseHeaderTimeout)*time.Second)
+	if err != nil {
+		return false, fmt.Errorf("backup bucket %s: %w", cfg.BackupBucket, err)
+	}
+	ctx := context.Background()
+	if _, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(cfg.BackupBucket)}); err != nil {
+		// A 403 does not say the bucket is not there: the storage answers it
+		// for a bucket that exists and may not be accessed as well.
+		if extractHTTPStatusCode(err) != 404 {
+			return false, fmt.Errorf("backup bucket %s: %w", cfg.BackupBucket, err)
+		}
+		if _, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(cfg.BackupBucket)}); err != nil {
+			return false, fmt.Errorf("create backup bucket %s: %w", cfg.BackupBucket, err)
+		}
+		return true, nil
+	}
+	return false, nil
 }

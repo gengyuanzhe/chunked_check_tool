@@ -992,6 +992,43 @@ func TestPrintConfigNamesTheTimeouts(t *testing.T) {
 	}
 }
 
+// TestLoadConfig_CreateBackupBucket — backup buckets that are not there are
+// created only when the config says so; the switch is off unless it is set
+// to true.
+func TestLoadConfig_CreateBackupBucket(t *testing.T) {
+	for _, tc := range []struct {
+		name, yaml string
+		want       bool
+	}{
+		{"absent", "", false},
+		{"on", "create_backup_bucket: true\n", true},
+		{"off", "create_backup_bucket: false\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cfg.yaml")
+			content := "endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [ab, cd, ef]\n" + tc.yaml
+			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if cfg.CreateBackupBucket != tc.want {
+				t.Errorf("CreateBackupBucket = %t, want %t", cfg.CreateBackupBucket, tc.want)
+			}
+		})
+	}
+}
+
+func TestPrintConfigNamesTheCreateBackupBucketSwitch(t *testing.T) {
+	var buf bytes.Buffer
+	printConfig(&buf, "cfg.yaml", &Config{CreateBackupBucket: true}, "bkt", "", "", "", "", "", "", "", "")
+	if want := "\n    create_backup_bucket: true\n"; !strings.Contains(buf.String(), want) {
+		t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
+	}
+}
+
 // TestLoadConfig_SlowMode — the two slow-mode settings: failure_threshold is
 // how many consecutive failures a worker allows before it slows down, and
 // slow_mode_interval_sec is how long it waits between requests once slow.

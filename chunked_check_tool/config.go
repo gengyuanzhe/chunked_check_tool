@@ -122,6 +122,9 @@ type Config struct {
 	// processed.
 	BackupBuckets map[string]string `yaml:"backup_buckets"`
 	BackupBucket  string            `yaml:"-"`
+	// CreateBackupBucket makes a backup create a backup bucket that is not
+	// there before it starts. Off unless the config sets it.
+	CreateBackupBucket bool `yaml:"create_backup_bucket"`
 	// MaxKeys is the LIST page size AND the threshold for the
 	// short-response quirk detection (IsTruncated but fewer entries than
 	// requested — a server pagination quirk signal). Defaults to 1000 when
