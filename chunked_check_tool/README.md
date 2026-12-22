@@ -561,7 +561,7 @@ backup_20261219_150000/
 
 重复执行这条命令，直到退出码为 0。补完只看备份目录，不读扫描目录。每次执行，每个桶按顺序看第一个符合的情况：
 
-1. 行号小于清单的行数：做到一半被杀，接着做。清单变成行号之后剩下的行（所以接着做之后，`backup_list.txt` 里不再是这个桶最初的清单），行号从剩下的行里重新数。动手之前记一行 `bucket=<桶名> backup: go on from row <N>`，N 是从清单的第几行开始（行号加 1）。
+1. 行号小于清单的行数：做到一半被杀，接着做。清单不改写，直接从 `backup_checkpoint.txt` 记的行号的下一行接着做，行号沿用清单里原来的编号。动手之前记一行 `bucket=<桶名> backup: go on from row <N>`，N 是从清单的第几行开始（行号加 1）。
 2. 行号等于清单的行数，`backup_failed.txt` 有行：重试一轮。动手之前记一行 `bucket=<桶名> backup: new round from backup_failed.txt`，再把 `backup_failed.txt` 里的行写成新的 `backup_list.txt`，删掉 `backup_failed.txt`，从第 1 行做。这一轮里新出现的失败留给下一次执行，命令自己不循环，因为有的失败重试多少次都还在，例如对象已经被删。
 3. 行号等于清单的行数，`backup_failed.txt` 没有行或者不存在：做完了，记 `bucket=<桶名> skipped`，它的文件不动。
 
