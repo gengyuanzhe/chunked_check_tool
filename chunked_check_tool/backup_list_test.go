@@ -124,6 +124,33 @@ func TestPutBackupListGoesOnWhenTheDirectoryCannotBeFsynced(t *testing.T) {
 	assertFileContent(t, dir, backupListName, "new\n")
 }
 
+// TestRunListInPlaceStartsAtTheDirectorysCheckpoint — a run that goes on
+// with the list already in its directory starts at the row after that
+// directory's checkpoint; without one, at the first row.
+func TestRunListInPlaceStartsAtTheDirectorysCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, backupListName, "a\nb\nc\n")
+	checkpoint, rows, err := runListInPlace(dir, backupRunFiles)
+	if err != nil || checkpoint != 0 || rows != 3 {
+		t.Fatalf("runListInPlace = (%d, %d, %v) without a checkpoint; want (0, 3, nil)", checkpoint, rows, err)
+	}
+	writeFile(t, dir, backupCheckpointName, "2\n")
+	if checkpoint, rows, err = runListInPlace(dir, backupRunFiles); err != nil || checkpoint != 2 || rows != 3 {
+		t.Fatalf("runListInPlace = (%d, %d, %v) with the checkpoint at row 2; want (2, 3, nil)", checkpoint, rows, err)
+	}
+}
+
+// TestRunListInPlaceRefusesACheckpointPastTheList — a checkpoint that
+// names a row the list does not have belongs to another list.
+func TestRunListInPlaceRefusesACheckpointPastTheList(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, backupListName, "a\nb\n")
+	writeFile(t, dir, backupCheckpointName, "5\n")
+	if _, _, err := runListInPlace(dir, backupRunFiles); err == nil {
+		t.Fatal("runListInPlace returned no error although the checkpoint names row 5 of a list of 2 rows")
+	}
+}
+
 func TestPutBackupListRemovesTheCheckpointAfterTheNewListIsWritten(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, backupCheckpointName, "7\n")

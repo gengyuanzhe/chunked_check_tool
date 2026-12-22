@@ -1225,14 +1225,24 @@ func TestResumeBackupContinuesABucketFromItsCheckpoint(t *testing.T) {
 	ab := filepath.Join(dir, "ab")
 	var out bytes.Buffer
 
+	listPath := filepath.Join(ab, backupListName)
+	listBefore, err := os.Stat(listPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := finishBackupBatch(backupBatchConfig(f, dir), "", dir, "", &out, io.Discard); err != nil {
 		t.Fatalf("finishBackupBatch: %v", err)
 	}
-	if got, want := readFile(t, filepath.Join(ab, backupListName)), abRow("k2")+abRow("k3"); got != want {
-		t.Errorf("backup_list.txt = %q, want the two rows after the checkpoint: %q", got, want)
+	// The list is the one the interrupted run worked on, not a copy of its
+	// rows after the checkpoint.
+	if got, want := readFile(t, listPath), abRowsInKeyOrder(); got != want {
+		t.Errorf("backup_list.txt = %q, want the list as the interrupted run left it: %q", got, want)
 	}
-	if got := readFile(t, filepath.Join(ab, backupCheckpointName)); got != "2\n" {
-		t.Errorf("backup_checkpoint.txt = %q, want \"2\\n\": both rows of the new list are done", got)
+	if listAfter, err := os.Stat(listPath); err != nil || !os.SameFile(listBefore, listAfter) {
+		t.Errorf("backup_list.txt is another file after the execution (stat error %v): the list was replaced", err)
+	}
+	if got := readFile(t, filepath.Join(ab, backupCheckpointName)); got != "3\n" {
+		t.Errorf("backup_checkpoint.txt = %q, want \"3\\n\": all three rows of the list are done", got)
 	}
 	assertFileContentUnordered(t, ab, "backup_ok.txt", abRowsInKeyOrder())
 	if got, want := f.relayedOf("ab_backup"), abInBackup(); !maps.Equal(got, want) {

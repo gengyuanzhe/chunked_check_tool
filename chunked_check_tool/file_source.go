@@ -43,6 +43,10 @@ type fileSource[T any] struct {
 	// that row of the list is over. The checkpoints of the backup and
 	// check-file runs keep track of rows that are over.
 	onMalformed func(row int64)
+	// handledBefore is the last row of the list an earlier run handled: Run
+	// does not read the rows up to it, and the rows it reads keep the numbers
+	// they have in the list.
+	handledBefore int64
 }
 
 func newFileSource[T any](path, bucket string, out *Output, stats *Stats, parse func(string, string, int) (T, error)) *fileSource[T] {
@@ -70,6 +74,9 @@ func (s *fileSource[T]) Run(ch chan<- T) error {
 	lineNum := 0
 	for scanner.Scan() {
 		lineNum++
+		if int64(lineNum) <= s.handledBefore {
+			continue
+		}
 		s.stats.IncrReadLine()
 		// scanner.Text() allocates a fresh string per line, so task fields
 		// that alias it (Key, RawLine) are safe to retain.

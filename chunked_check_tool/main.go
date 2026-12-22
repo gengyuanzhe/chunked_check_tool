@@ -591,7 +591,7 @@ func newWorker(cfg *Config, workerIdx int, bucket string, stats *Stats, act *wor
 // and returns only its error. The numbers of the backup come from
 // backupBucket, which it calls.
 func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.Writer) error {
-	_, err := backupBucket(cfg, bucket, backupFile, resumeBackup, stdout)
+	_, err := backupBucket(cfg, bucket, backupFile, resumeBackup, false, stdout)
 	return err
 }
 
@@ -608,8 +608,12 @@ func runBackup(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.W
 // list after that run's checkpoint, the rows that run did not handle, and
 // the work goes on from there. Either way the run keeps a checkpoint of its
 // own, so it can be resumed in turn. Exactly one of backupFile and
-// resumeBackup is set.
-func backupBucket(cfg *Config, bucket, backupFile, resumeBackup string, stdout io.Writer) (StatsSnapshot, error) {
+// resumeBackup is set. A run over several buckets sets listInPlace instead
+// (backupWithBucketLog): the list is already the one in the result
+// directory, written when the run started or when its retry round began,
+// and the run starts at the row after the directory's own checkpoint
+// without writing the list again.
+func backupBucket(cfg *Config, bucket, backupFile, resumeBackup string, listInPlace bool, stdout io.Writer) (StatsSnapshot, error) {
 	if err := preflightCheck(cfg, bucket); err != nil {
 		return StatsSnapshot{}, err
 	}
@@ -640,7 +644,17 @@ func backupBucket(cfg *Config, bucket, backupFile, resumeBackup string, stdout i
 	// touched.
 	listPath := filepath.Join(dir, backupListName)
 	archiveBase := "backup_list"
+	// Rows up to this one were handled by an earlier run; this one starts at the next.
+	var handledBefore int64
 	switch {
+	case listInPlace:
+		checkpoint, listRows, err := runListInPlace(dir, backupRunFiles)
+		if err != nil {
+			out.Close()
+			return StatsSnapshot{}, fmt.Errorf("resume backup: %w", err)
+		}
+		handledBefore = checkpoint
+		log.Printf("backup: list %s: %d rows, %d handled before this run, %d rows to back up", listPath, listRows, checkpoint, listRows-checkpoint)
 	case resumeBackup != "":
 		listRows, checkpoint, remaining, err := writeResumeList(resumeBackup, dir, backupRunFiles)
 		if err != nil {
@@ -669,7 +683,7 @@ func backupBucket(cfg *Config, bucket, backupFile, resumeBackup string, stdout i
 	progress := StartProgress(secondsFromConfig(cfg.ProgressIntervalSec, defaultProgressIntervalSec), stats, printer, backupBusy)
 
 	// rows tells the checkpoint how far the list is handled (see rowTracker).
-	rows := newRowTracker()
+	rows := newRowTrackerAfter(handledBefore)
 	var wg sync.WaitGroup
 	for i := 0; i < cfg.CheckConcurrency; i++ {
 		wg.Add(1)
@@ -696,6 +710,7 @@ func backupBucket(cfg *Config, bucket, backupFile, resumeBackup string, stdout i
 	checkpoints.Start()
 
 	src := newFileSource[backupJob](listPath, bucket, out, stats, parseBackupJob)
+	src.handledBefore = handledBefore
 	// A malformed row is over as soon as its line is handed to parse_failed.
 	src.onMalformed = rows.handled
 	// srcErr is the input read error, if any: like -check-file, the lines
@@ -750,7 +765,7 @@ func objChCapacity(cfg *Config) int {
 // and returns only its error. The numbers of the recheck come from
 // checkFileBucket, which it calls.
 func runCheckFile(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.Writer) error {
-	_, err := checkFileBucket(cfg, bucket, checkFile, resumeCheck, FileInputCheckFile, stdout, true)
+	_, err := checkFileBucket(cfg, bucket, checkFile, resumeCheck, false, FileInputCheckFile, stdout, true)
 	return err
 }
 
@@ -758,8 +773,11 @@ func runCheckFile(cfg *Config, bucket, checkFile, resumeCheck string, stdout io.
 // returns the numbers of the recheck, the ones its summary prints. A
 // recheck that stops before it produces any returns none. fileInput is
 // FileInputCheckFile, or FileInputRecheck for the recheck of a scan run.
-// withSummary is scanBucket's.
-func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, fileInput FileInputMode, stdout io.Writer, withSummary bool) (StatsSnapshot, error) {
+// withSummary is scanBucket's. The recheck of a scan run sets listInPlace
+// (recheckWithBucketLog): the list is already the one in the bucket's
+// directory, written when the round began, and the recheck starts at the
+// row after the directory's own checkpoint without writing the list again.
+func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, listInPlace bool, fileInput FileInputMode, stdout io.Writer, withSummary bool) (StatsSnapshot, error) {
 	if err := preflightCheck(cfg, bucket); err != nil {
 		return StatsSnapshot{}, err
 	}
@@ -789,7 +807,17 @@ func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, fileInp
 	// The run's list. A failure here ends the run before any object is
 	// touched.
 	listPath := filepath.Join(cfg.OutputDir, checkRunFiles.list)
+	// Rows up to this one were handled by an earlier run; this one starts at the next.
+	var handledBefore int64
 	switch {
+	case listInPlace:
+		checkpoint, listRows, err := runListInPlace(cfg.OutputDir, checkRunFiles)
+		if err != nil {
+			out.Close()
+			return StatsSnapshot{}, fmt.Errorf("resume check: %w", err)
+		}
+		handledBefore = checkpoint
+		log.Printf("check: list %s: %d rows, %d handled before this run, %d rows to check", listPath, listRows, checkpoint, listRows-checkpoint)
 	case resumeCheck != "":
 		listRows, checkpoint, remaining, err := writeResumeList(resumeCheck, cfg.OutputDir, checkRunFiles)
 		if err != nil {
@@ -810,7 +838,7 @@ func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, fileInp
 	progress := StartProgress(secondsFromConfig(cfg.ProgressIntervalSec, defaultProgressIntervalSec), stats, printer, checkBusy)
 
 	// rows tells the checkpoint how far the list is handled (see rowTracker).
-	rows := newRowTracker()
+	rows := newRowTrackerAfter(handledBefore)
 	var wg sync.WaitGroup
 	for i := 0; i < cfg.CheckConcurrency; i++ {
 		wg.Add(1)
@@ -837,6 +865,7 @@ func checkFileBucket(cfg *Config, bucket, checkFile, resumeCheck string, fileInp
 	checkpoints.Start()
 
 	src := newFileSource[checkJob](listPath, bucket, out, stats, parseCheckJob)
+	src.handledBefore = handledBefore
 	// A malformed row is over as soon as its line is handed to parse_failed.
 	src.onMalformed = rows.handled
 	// srcErr is the input read error, if any: the lines that were read are

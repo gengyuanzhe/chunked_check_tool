@@ -30,6 +30,22 @@ func TestRowTrackerAdvancesOnlyPastHandledRows(t *testing.T) {
 	}
 }
 
+// TestRowTrackerStartsAfterTheRowsHandledBefore — a run that goes on with
+// its list as it is counts from the rows an earlier run handled: the safe
+// row starts there and moves on only past rows handled now.
+func TestRowTrackerStartsAfterTheRowsHandledBefore(t *testing.T) {
+	rows := newRowTrackerAfter(3)
+	rows.handled(5) // finished before row 4
+	rows.handled(2) // handled by the earlier run already
+	if got := rows.safeRow(); got != 3 {
+		t.Fatalf("safe row = %d with row 4 not handled; want 3", got)
+	}
+	rows.handled(4)
+	if got := rows.safeRow(); got != 5 {
+		t.Fatalf("safe row = %d once rows 4 and 5 are handled; want 5", got)
+	}
+}
+
 // TestRowTrackerConcurrentHandled — the workers report their rows from
 // their own goroutines. Once every row is reported, whatever the order,
 // the safe row is the last row.

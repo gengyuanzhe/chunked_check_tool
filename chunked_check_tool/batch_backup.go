@@ -206,11 +206,13 @@ func mergeBucketList(bucket, dir, scanDir string) (scanUnfinished string, err er
 
 // backupWithBucketLog is scanWithBucketLog for the backup of one bucket of
 // a run: the bucket's run.log is open while it runs, and the backup is the
-// bucket's only step, so it prints the config and its own summary.
+// bucket's only step, so it prints the config and its own summary. The
+// backup works on the list already in the bucket's directory, from the row
+// after the directory's checkpoint.
 func backupWithBucketLog(bcfg *Config, bucket, bucketDir, cfgPath string, stdout, stderr io.Writer) (StatsSnapshot, error) {
 	return withBucketLog(bucketDir, stdout, stderr, func(bucketOut io.Writer, runLogPath string) (StatsSnapshot, error) {
 		printConfig(bucketOut, cfgPath, bcfg, bucket, "", "", "", "", "", "", bucketDir, runLogPath)
-		return backupBucket(bcfg, bucket, "", bucketDir, bucketOut)
+		return backupBucket(bcfg, bucket, "", "", true, bucketOut)
 	})
 }
 

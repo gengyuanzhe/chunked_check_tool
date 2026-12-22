@@ -808,6 +808,39 @@ func TestFileSourceReportsAMalformedRowAsHandled(t *testing.T) {
 	assertFileContent(t, dir, "parse_failed.txt", "not a row\n")
 }
 
+// TestFileSourceSkipsTheRowsHandledBefore — a run that goes on with its
+// list as it is starts at the row after its checkpoint: the rows before it
+// are neither parsed nor counted as read, and the rows read keep the
+// numbers they have in the list.
+func TestFileSourceSkipsTheRowsHandledBefore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "list.txt")
+	list := ""
+	for _, key := range []string{"k1", "k2", "k3"} {
+		list += "srcbucket\x1f" + key + "\x1f" + md5Hex([]byte(key)) + "\n"
+	}
+	if err := os.WriteFile(path, []byte(list), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stats := NewStats()
+	src := newFileSource[backupJob](path, "srcbucket", &Output{}, stats, parseBackupJob)
+	src.handledBefore = 2
+	ch := make(chan backupJob, 4)
+	if err := src.Run(ch); err != nil {
+		t.Fatal(err)
+	}
+	close(ch)
+	var jobs []backupJob
+	for job := range ch {
+		jobs = append(jobs, job)
+	}
+	if len(jobs) != 1 || jobs[0].task.Key != "k3" || jobs[0].row != 3 {
+		t.Errorf("jobs = %+v; want one, the row 3 object k3", jobs)
+	}
+	if got := stats.Snapshot().ReadLines; got != 1 {
+		t.Errorf("rows counted as read = %d; want 1: the two handled before are not read", got)
+	}
+}
+
 // TestFileSourceReportsAMalformedRowOnlyOnceItsLineIsHandedOver — a
 // malformed row counts as handled only once its line has been handed to the
 // output. Before that the line is nowhere: a checkpoint that already passed

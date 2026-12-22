@@ -159,6 +159,24 @@ func writeResumeList(prev, dir string, files runFiles) (listRows, checkpoint, re
 	return listRows, checkpoint, listRows - checkpoint, nil
 }
 
+// runListInPlace returns the checkpoint of the list already in dir and how
+// many rows that list has: a run that goes on with that list starts at the
+// row after the checkpoint and keeps the row numbers the list has, so the
+// list is not written again. A checkpoint past the end of the list is
+// refused, as writeResumeList refuses it.
+func runListInPlace(dir string, files runFiles) (checkpoint, listRows int64, err error) {
+	if checkpoint, err = readCheckpoint(dir, files); err != nil {
+		return 0, 0, err
+	}
+	if listRows, err = countRows(filepath.Join(dir, files.list)); err != nil {
+		return 0, 0, err
+	}
+	if checkpoint > listRows {
+		return 0, 0, fmt.Errorf("%s: the checkpoint names row %d, but the list has %d rows", dir, checkpoint, listRows)
+	}
+	return checkpoint, listRows, nil
+}
+
 // copyRowsAfter writes to w the lines of path from line first on, as they
 // are; a last line without a newline gets one. It returns how many lines
 // the file has.

@@ -704,6 +704,11 @@ func TestResumeFinishesAnInterruptedRecheckAndStartsNoOther(t *testing.T) {
 	put(t, filepath.Join(ab, checkListName), row("ab", "k1", "one")+row("ab", "k2", "two"))
 	put(t, filepath.Join(ab, checkCheckpointName), "1\n")
 	put(t, filepath.Join(ab, checkFailedName), row("ab", "k3", "three"))
+	listPath := filepath.Join(ab, checkListName)
+	listBefore, err := os.Stat(listPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := resumeBatch(t, batchConfig(f, dir), dir); err == nil {
 		t.Fatal("resumeBatch returned no error although an object is still failed")
 	}
@@ -718,13 +723,16 @@ func TestResumeFinishesAnInterruptedRecheckAndStartsNoOther(t *testing.T) {
 	if got := readFile(t, filepath.Join(ab, checkFailedName)); got != row("ab", "k3", "three") {
 		t.Errorf("check_failed.txt = %q, want the row that failed before the kill, left for the next execution", got)
 	}
-	// A resumed recheck works on a list of the rows it had left, and its
-	// checkpoint counts the rows of that list: one row was left, and it is done.
-	if got, want := readFile(t, filepath.Join(ab, checkListName)), row("ab", "k2", "two"); got != want {
-		t.Errorf("check_list.txt = %q, want only the row that was left: %q", got, want)
+	// The recheck that goes on keeps the list it was interrupted on, and its
+	// checkpoint still counts the rows of that list: both are done.
+	if got, want := readFile(t, listPath), row("ab", "k1", "one")+row("ab", "k2", "two"); got != want {
+		t.Errorf("check_list.txt = %q, want the list as the interrupted recheck left it: %q", got, want)
 	}
-	if got := readFile(t, filepath.Join(ab, checkCheckpointName)); got != "1\n" {
-		t.Errorf("check_checkpoint.txt = %q, want 1: the one row left is done", got)
+	if listAfter, err := os.Stat(listPath); err != nil || !os.SameFile(listBefore, listAfter) {
+		t.Errorf("check_list.txt is another file after the execution (stat error %v): the list was replaced", err)
+	}
+	if got := readFile(t, filepath.Join(ab, checkCheckpointName)); got != "2\n" {
+		t.Errorf("check_checkpoint.txt = %q, want 2: both rows of the list are done", got)
 	}
 	// The listing is done: the run's log says that the recheck in progress
 	// goes on, and says nothing about listing.

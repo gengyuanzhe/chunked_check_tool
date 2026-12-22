@@ -595,7 +595,7 @@ func recheckWithBucketLog(bcfg *Config, bucket, bucketDir, cfgPath string, alone
 		if alone {
 			printConfig(bucketOut, cfgPath, bcfg, bucket, "", "", "", "", "", bucketDir, "", runLogPath)
 		}
-		return checkFileBucket(bcfg, bucket, "", bucketDir, FileInputRecheck, bucketOut, alone)
+		return checkFileBucket(bcfg, bucket, "", "", true, FileInputRecheck, bucketOut, alone)
 	})
 }
 

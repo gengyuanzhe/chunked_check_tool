@@ -75,7 +75,7 @@ func TestCheckFileBucketReturnsItsSummaryNumbers(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	snap, err := checkFileBucket(cfg, "srcbucket", checkPath, "", FileInputCheckFile, &buf, true)
+	snap, err := checkFileBucket(cfg, "srcbucket", checkPath, "", false, FileInputCheckFile, &buf, true)
 	if err != nil {
 		t.Fatalf("checkFileBucket: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestBackupBucketReturnsItsSummaryNumbers(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	snap, err := backupBucket(backupRunConfig(f, t.TempDir()), "srcbucket", backupPath, "", &buf)
+	snap, err := backupBucket(backupRunConfig(f, t.TempDir()), "srcbucket", backupPath, "", false, &buf)
 	if err != nil {
 		t.Fatalf("backupBucket: %v", err)
 	}
@@ -135,7 +135,7 @@ func TestBackupBucketReturnsNoNumbersWhenItCannotStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	snap, err := backupBucket(cfg, "srcbucket", backupPath, "", &buf)
+	snap, err := backupBucket(cfg, "srcbucket", backupPath, "", false, &buf)
 	if err == nil {
 		t.Fatal("backupBucket returned no error although nothing listens on the endpoint")
 	}

@@ -39,6 +39,12 @@ func newRowTracker() *rowTracker {
 	return &rowTracker{}
 }
 
+// newRowTrackerAfter is the tracker of a list whose first n rows an earlier
+// run handled.
+func newRowTrackerAfter(n int64) *rowTracker {
+	return &rowTracker{safe: n}
+}
+
 // handled reports that row of the list is handled. Rows are numbered from 1.
 func (t *rowTracker) handled(row int64) {
 	t.mu.Lock()
