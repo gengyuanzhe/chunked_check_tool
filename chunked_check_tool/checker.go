@@ -262,7 +262,7 @@ func (c *Checker) Handle(task VerifyTask) (nodeVerdict, error) {
 	// ones that send nothing more.
 	headAnswered := false
 	if task.HeadFirst {
-		etag, size, err := c.worker.HeadObject(context.Background(), task.Key)
+		head, err := c.worker.HeadObject(context.Background(), task.Key)
 		if err != nil {
 			if task.IsMultipart {
 				// The row carries the ETag of the input row: the HEAD that
@@ -279,20 +279,20 @@ func (c *Checker) Handle(task VerifyTask) (nodeVerdict, error) {
 			return verdictFromErr(err)
 		}
 		headAnswered = true
-		task.ETag = etag
-		task.Size = size
+		task.ETag = head.ETag
+		task.Size = head.Size
 		// The row's offsets are part boundaries of the object the row was
 		// written for. They are this object's only while the HEAD gives the
 		// ETag the row carries. Another ETag means the object was rewritten
 		// since: what it is, is what the HEAD says, and the offsets belong to
 		// the earlier version. A multipart object is then recorded unverified
 		// (mp.txt), like one whose row never had offsets.
-		if etag != task.LineETag {
+		if head.ETag != task.LineETag {
 			log.Printf("check-file: rewritten since its row was written, the row's offsets are not used: key=%q row_etag=%q head_etag=%q",
-				task.Key, task.LineETag, etag)
-			task.IsMultipart = !isNormalETag(etag)
+				task.Key, task.LineETag, head.ETag)
+			task.IsMultipart = !isNormalETag(head.ETag)
 			task.Offsets = nil
-		} else if task.IsMultipart && size > 0 && !offsetsFitSize(task.Offsets, size) {
+		} else if task.IsMultipart && head.Size > 0 && !offsetsFitSize(task.Offsets, head.Size) {
 			// The ETag is the row's, so the offsets are meant for this
 			// object — but they do not fit it: a part starts inside the
 			// object, so an offset at or beyond its size is no boundary. A
@@ -303,7 +303,7 @@ func (c *Checker) Handle(task VerifyTask) (nodeVerdict, error) {
 			// in mp.txt. Offsets that are wrong but inside the object cannot
 			// be told from right ones.
 			log.Printf("check-file: the row's offsets do not fit the object of %d bytes, they are not used: key=%q offsets=%v",
-				size, task.Key, task.Offsets)
+				head.Size, task.Key, task.Offsets)
 			task.Offsets = nil
 		}
 	}

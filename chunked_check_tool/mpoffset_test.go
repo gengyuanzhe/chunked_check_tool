@@ -121,7 +121,7 @@ func TestMpOffsetHeaderListOnly(t *testing.T) {
 	if _, _, _, err := c.ListPage(context.Background(), "", "", false, 1000); err != nil {
 		t.Fatalf("ListPage: %v", err)
 	}
-	if _, _, err := c.HeadObject(context.Background(), "k1"); err != nil {
+	if _, err := c.HeadObject(context.Background(), "k1"); err != nil {
 		t.Fatalf("HeadObject: %v", err)
 	}
 	// The same bucket through a client without mode=offset: no header.

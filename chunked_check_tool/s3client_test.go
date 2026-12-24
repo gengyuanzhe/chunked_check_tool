@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -201,7 +202,7 @@ func TestS3ClientReturnsAFailedUploadRequestAsItCame(t *testing.T) {
 			return err
 		}, func(r *http.Request) bool { return r.Method == "GET" && r.URL.Path == "/bkt/k" }},
 		{"create multipart upload", func(ctx context.Context, c *S3Client) error {
-			_, err := c.CreateMultipart(ctx, "dst", "k")
+			_, err := c.CreateMultipart(ctx, "dst", "k", UploadMeta{})
 			return err
 		}, func(r *http.Request) bool { return r.Method == "POST" && r.URL.Query().Has("uploads") }},
 		{"archive PUT", func(ctx context.Context, c *S3Client) error {
@@ -269,18 +270,18 @@ func TestS3ClientHeadObject(t *testing.T) {
 		w.Header().Set("Content-Length", "1048576")
 		w.WriteHeader(200)
 	})
-	etag, size, err := c.HeadObject(context.Background(), "k1")
+	head, err := c.HeadObject(context.Background(), "k1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if gotPath != "/srcbucket/k1" {
 		t.Errorf("HEAD path = %q, want /srcbucket/k1", gotPath)
 	}
-	if etag != "0123456789abcdef0123456789abcdef" {
-		t.Errorf("etag = %q, want quotes stripped", etag)
+	if head.ETag != "0123456789abcdef0123456789abcdef" {
+		t.Errorf("etag = %q, want quotes stripped", head.ETag)
 	}
-	if size != 1048576 {
-		t.Errorf("size = %d, want 1048576", size)
+	if head.Size != 1048576 {
+		t.Errorf("size = %d, want 1048576", head.Size)
 	}
 }
 
@@ -291,12 +292,12 @@ func TestS3ClientHeadObjectMultipartETag(t *testing.T) {
 		w.Header().Set("Content-Length", "9437184")
 		w.WriteHeader(200)
 	})
-	etag, _, err := c.HeadObject(context.Background(), "k1")
+	head, err := c.HeadObject(context.Background(), "k1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if etag != "abc-3" {
-		t.Errorf("etag = %q, want abc-3", etag)
+	if head.ETag != "abc-3" {
+		t.Errorf("etag = %q, want abc-3", head.ETag)
 	}
 }
 
@@ -304,13 +305,100 @@ func TestS3ClientHeadObjectNotFound(t *testing.T) {
 	c := newOpsTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 	})
-	_, _, err := c.HeadObject(context.Background(), "missing")
+	_, err := c.HeadObject(context.Background(), "missing")
 	if err == nil {
 		t.Fatal("expected error for 404 HEAD")
 	}
 	if extractHTTPStatusCode(err) != 404 {
 		t.Errorf("status = %d, want 404", extractHTTPStatusCode(err))
 	}
+}
+
+// TestS3ClientHeadObjectReturnsTheContentHeaders — besides the ETag and the
+// size, a HEAD answer carries the content headers, the user metadata and the
+// tag count of the object. Expires is kept as the raw string.
+func TestS3ClientHeadObjectReturnsTheContentHeaders(t *testing.T) {
+	// answer returns a client whose node answers every HEAD with the
+	// headers below, x-amz-tagging-count only when tagCount is set.
+	answer := func(tagCount bool) *S3Client {
+		return newOpsTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			h := w.Header()
+			h.Set("ETag", `"0123456789abcdef0123456789abcdef"`)
+			h.Set("Content-Length", "11")
+			h.Set("Content-Type", "image/jpeg")
+			h.Set("Cache-Control", "max-age=3600")
+			h.Set("Content-Disposition", `attachment; filename="a.jpg"`)
+			h.Set("Content-Encoding", "x-test")
+			h.Set("Content-Language", "zh-CN")
+			h.Set("Expires", "Wed, 21 Oct 2026 07:28:00 GMT")
+			h.Set("x-amz-website-redirect-location", "/index.html")
+			h.Set("x-amz-meta-batch", "20261220")
+			if tagCount {
+				h.Set("x-amz-tagging-count", "2")
+			}
+			w.WriteHeader(200)
+		})
+	}
+
+	t.Run("all headers", func(t *testing.T) {
+		head, err := answer(true).HeadObject(context.Background(), "k1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []struct {
+			name      string
+			got, want string
+		}{
+			{"ETag", head.ETag, "0123456789abcdef0123456789abcdef"},
+			{"ContentType", head.ContentType, "image/jpeg"},
+			{"CacheControl", head.CacheControl, "max-age=3600"},
+			{"ContentDisposition", head.ContentDisposition, `attachment; filename="a.jpg"`},
+			{"ContentEncoding", head.ContentEncoding, "x-test"},
+			{"ContentLanguage", head.ContentLanguage, "zh-CN"},
+			{"Expires", head.Expires, "Wed, 21 Oct 2026 07:28:00 GMT"},
+			{"WebsiteRedirectLocation", head.WebsiteRedirectLocation, "/index.html"},
+		} {
+			if f.got != f.want {
+				t.Errorf("%s = %q, want %q", f.name, f.got, f.want)
+			}
+		}
+		if head.Size != 11 {
+			t.Errorf("Size = %d, want 11", head.Size)
+		}
+		if len(head.Metadata) != 1 || head.Metadata["batch"] != "20261220" {
+			t.Errorf("Metadata = %v, want map[batch:20261220]", head.Metadata)
+		}
+		if head.TagCount == nil || *head.TagCount != 2 {
+			t.Errorf("TagCount = %v, want 2", head.TagCount)
+		}
+	})
+
+	t.Run("without x-amz-tagging-count", func(t *testing.T) {
+		head, err := answer(false).HeadObject(context.Background(), "k1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if head.TagCount != nil {
+			t.Errorf("TagCount = %d, want nil: the answer has no x-amz-tagging-count", *head.TagCount)
+		}
+	})
+
+	t.Run("Expires is not an HTTP date", func(t *testing.T) {
+		c := newOpsTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			h := w.Header()
+			h.Set("ETag", `"0123456789abcdef0123456789abcdef"`)
+			h.Set("Content-Length", "11")
+			h.Set("Expires", "0")
+			w.WriteHeader(200)
+		})
+		head, err := c.HeadObject(context.Background(), "k1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if head.Expires != "0" {
+			t.Errorf("Expires = %q, want the header's value 0: it is kept as it is, not parsed as a date", head.Expires)
+		}
+	})
 }
 
 // TestS3ClientDownloadRange — a streaming ranged GET used by backup relay.
@@ -511,7 +599,7 @@ func TestS3ClientPutObjectError(t *testing.T) {
 	c := newOpsTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(403)
 	})
-	_, err := c.PutObjectStream(context.Background(), "dstbucket", "k", strings.NewReader("x"), 1)
+	_, err := c.PutObjectStream(context.Background(), "dstbucket", "k", strings.NewReader("x"), 1, UploadMeta{})
 	if err == nil {
 		t.Fatal("expected error for 403 put")
 	}
@@ -537,7 +625,7 @@ func TestS3ClientPutObjectStreamLargeBodySinglePUT(t *testing.T) {
 	})
 	// 17MiB: just over the 16MiB part size where minio-go used to split.
 	body := make([]byte, 17*1024*1024)
-	etag, err := c.PutObjectStream(context.Background(), "dstbucket", "k1", bytes.NewReader(body), int64(len(body)))
+	etag, err := c.PutObjectStream(context.Background(), "dstbucket", "k1", bytes.NewReader(body), int64(len(body)), UploadMeta{})
 	if err != nil {
 		t.Fatalf("PutObjectStream: %v", err)
 	}
@@ -546,6 +634,271 @@ func TestS3ClientPutObjectStreamLargeBodySinglePUT(t *testing.T) {
 	}
 	if multipartRequests != 0 {
 		t.Errorf("multipart requests = %d, want 0 (single PUT expected for a 17MiB regular relay)", multipartRequests)
+	}
+}
+
+// testUploadMeta is the UploadMeta the two upload tests send: every field
+// set, with an Expires that is not an HTTP date, a non-ASCII metadata value
+// and an empty one.
+func testUploadMeta() UploadMeta {
+	return UploadMeta{
+		ContentType:             "image/jpeg",
+		CacheControl:            "max-age=3600",
+		ContentDisposition:      `attachment; filename="a.jpg"`,
+		ContentEncoding:         "x-test",
+		ContentLanguage:         "zh-CN",
+		Expires:                 "0",
+		WebsiteRedirectLocation: "/index.html",
+		Metadata:                map[string]string{"batch": "20261220", "note": "备份 2026", "empty": ""},
+		Tagging:                 "env=prod&owner=team-a",
+	}
+}
+
+// requireContentHeaders fails the test unless the request carries the content
+// headers, the metadata and the tags of testUploadMeta as they are, and none
+// of what an upload must not carry: access permissions, a checksum, a
+// trailer, aws-chunked framing.
+func requireContentHeaders(t *testing.T, got http.Header) {
+	t.Helper()
+	for name, want := range map[string]string{
+		"Content-Type":                    "image/jpeg",
+		"Cache-Control":                   "max-age=3600",
+		"Content-Disposition":             `attachment; filename="a.jpg"`,
+		"Content-Encoding":                "x-test",
+		"Content-Language":                "zh-CN",
+		"Expires":                         "0",
+		"X-Amz-Website-Redirect-Location": "/index.html",
+		"X-Amz-Meta-Batch":                "20261220",
+		"X-Amz-Meta-Note":                 "备份 2026",
+		"X-Amz-Tagging":                   "env=prod&owner=team-a",
+	} {
+		if value := got.Get(name); value != want {
+			t.Errorf("%s = %q, want %q", name, value, want)
+		}
+	}
+	if _, ok := got["X-Amz-Meta-Empty"]; !ok {
+		t.Error("the request has no x-amz-meta-empty header, want one with an empty value")
+	}
+	for _, name := range []string{"X-Amz-Acl", "X-Amz-Grant-Read", "X-Amz-Grant-Full-Control", "X-Amz-Checksum-Crc32", "X-Amz-Trailer"} {
+		if _, ok := got[name]; ok {
+			t.Errorf("the request carries %s: %q", name, got.Get(name))
+		}
+	}
+	if got.Get("Content-Encoding") == "aws-chunked" {
+		t.Error("the request is aws-chunked framed")
+	}
+	if !signedHeader(got.Get("Authorization"), "expires") {
+		t.Error("expires is not among the signed headers: it must be on the request before the request is signed")
+	}
+}
+
+// signedHeader reports whether the Authorization header of a SigV4 request
+// names header among the headers it signed.
+func signedHeader(authorization, header string) bool {
+	_, rest, ok := strings.Cut(authorization, "SignedHeaders=")
+	if !ok {
+		return false
+	}
+	list, _, _ := strings.Cut(rest, ",")
+	return slices.Contains(strings.Split(list, ";"), header)
+}
+
+// TestS3ClientPutObjectStreamSendsTheContentHeadersAndTags — the relay's PUT
+// carries what UploadMeta holds, each as it is given; the body still goes out
+// raw under UNSIGNED-PAYLOAD.
+func TestS3ClientPutObjectStreamSendsTheContentHeadersAndTags(t *testing.T) {
+	var got http.Header
+	var gotBody []byte
+	c := newOpsTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("ETag", `"d41d8cd98f00b204e9800998ecf8427e"`)
+		w.WriteHeader(200)
+	})
+	if _, err := c.PutObjectStream(context.Background(), "dstbucket", "k1", strings.NewReader("raw bytes"), 9, testUploadMeta()); err != nil {
+		t.Fatal(err)
+	}
+	requireContentHeaders(t, got)
+	if got.Get("X-Amz-Content-Sha256") != "UNSIGNED-PAYLOAD" {
+		t.Errorf("x-amz-content-sha256 = %q, want UNSIGNED-PAYLOAD", got.Get("X-Amz-Content-Sha256"))
+	}
+	if string(gotBody) != "raw bytes" {
+		t.Errorf("body = %q, want the raw bytes", gotBody)
+	}
+}
+
+// TestS3ClientCreateMultipartSendsTheContentHeadersAndTags — a multipart
+// backup carries the same on the request that creates the upload.
+func TestS3ClientCreateMultipartSendsTheContentHeadersAndTags(t *testing.T) {
+	var got http.Header
+	c := newOpsTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><UploadId>uid-1</UploadId></InitiateMultipartUploadResult>`)
+	})
+	if _, err := c.CreateMultipart(context.Background(), "dstbucket", "k1", testUploadMeta()); err != nil {
+		t.Fatal(err)
+	}
+	requireContentHeaders(t, got)
+}
+
+// aclAnswer is an access-permissions answer as a storage writes it: an XML
+// declaration, newlines and indentation, a comment and a namespace of its
+// own. Everything in it has to survive the round trip through the client.
+const aclAnswer = `<?xml version="1.0" encoding="UTF-8"?>
+<!-- written by the storage -->
+<AccessControlPolicy xmlns="http://obs.myclouds.com/doc/2015-06-30/">
+  <Owner>
+    <ID>owner-id</ID>
+    <DisplayName>owner</DisplayName>
+  </Owner>
+  <AccessControlList>
+    <Grant>
+      <Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser">
+        <ID>owner-id</ID>
+      </Grantee>
+      <Permission>FULL_CONTROL</Permission>
+    </Grant>
+  </AccessControlList>
+</AccessControlPolicy>
+`
+
+// TestS3ClientGetObjectTaggingReturnsTheTagsInOrder — the tags come back in
+// the order the answer lists them.
+func TestS3ClientGetObjectTaggingReturnsTheTagsInOrder(t *testing.T) {
+	var gotPath string
+	var gotTagging bool
+	c := newOpsTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotTagging = r.URL.Path, r.URL.Query().Has("tagging")
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, `<Tagging><TagSet><Tag><Key>env</Key><Value>prod</Value></Tag><Tag><Key>owner</Key><Value>team a</Value></Tag></TagSet></Tagging>`)
+	})
+	tags, err := c.GetObjectTagging(context.Background(), "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/srcbucket/k1" || !gotTagging {
+		t.Errorf("request = %s (tagging subresource: %v), want /srcbucket/k1?tagging", gotPath, gotTagging)
+	}
+	want := []Tag{{Key: "env", Value: "prod"}, {Key: "owner", Value: "team a"}}
+	if !slices.Equal(tags, want) {
+		t.Errorf("tags = %v, want %v", tags, want)
+	}
+}
+
+// TestS3ClientGetObjectACLReturnsTheAnswerBytes — the access permissions come
+// back as the answer's body, byte for byte.
+func TestS3ClientGetObjectACLReturnsTheAnswerBytes(t *testing.T) {
+	var gotMethod, gotPath string
+	var gotACL bool
+	c := newOpsTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath, gotACL = r.Method, r.URL.Path, r.URL.Query().Has("acl")
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, aclAnswer)
+	})
+	acl, err := c.GetObjectACL(context.Background(), "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMethod != "GET" || gotPath != "/srcbucket/k1" || !gotACL {
+		t.Errorf("request = %s %s (acl subresource: %v), want GET /srcbucket/k1?acl", gotMethod, gotPath, gotACL)
+	}
+	if !bytes.Equal(acl, []byte(aclAnswer)) {
+		t.Errorf("acl = %q, want the answer's bytes %q", acl, aclAnswer)
+	}
+}
+
+// TestS3ClientGetObjectACLRejectedByTheParserKeepsTheStatus — a 2xx answer
+// whose XML the SDK's parser rejects is an error that carries the answer's
+// status: the node answered, so it must not read as a node fault, and no
+// bytes come back.
+func TestS3ClientGetObjectACLRejectedByTheParserKeepsTheStatus(t *testing.T) {
+	c := newOpsTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.Header().Set("x-amz-request-id", "req-1")
+		w.WriteHeader(200)
+		fmt.Fprint(w, `<AccessControlPolicy><Owner>`) // never closed
+	})
+	acl, err := c.GetObjectACL(context.Background(), "k1")
+	if err == nil {
+		t.Fatal("an answer the parser rejects must be an error")
+	}
+	if acl != nil {
+		t.Errorf("acl = %q, want no bytes", acl)
+	}
+	if got := extractHTTPStatusCode(err); got != 200 {
+		t.Errorf("status = %d, want 200: the node answered", got)
+	}
+	if got := extractRequestID(err); got != "req-1" {
+		t.Errorf("request id = %q, want req-1", got)
+	}
+	if verdict, verr := verdictFromErr(err); verdict != nodeAnswered || verr != nil {
+		t.Errorf("verdictFromErr = %v, %v, want nodeAnswered, nil", verdict, verr)
+	}
+}
+
+// TestS3ClientPutObjectACLSendsTheGivenBytes — the request body is the bytes
+// the caller gave, unchanged.
+func TestS3ClientPutObjectACLSendsTheGivenBytes(t *testing.T) {
+	var gotMethod, gotPath, gotContentType string
+	var gotACL bool
+	var gotBody []byte
+	c := newOpsTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath, gotACL = r.Method, r.URL.Path, r.URL.Query().Has("acl")
+		gotContentType = r.Header.Get("Content-Type")
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(200)
+	})
+	if err := c.PutObjectACL(context.Background(), "dstbucket", "k1", []byte(aclAnswer)); err != nil {
+		t.Fatal(err)
+	}
+	if gotMethod != "PUT" || gotPath != "/dstbucket/k1" || !gotACL {
+		t.Errorf("request = %s %s (acl subresource: %v), want PUT /dstbucket/k1?acl", gotMethod, gotPath, gotACL)
+	}
+	if gotContentType != "application/xml" {
+		t.Errorf("Content-Type = %q, want application/xml", gotContentType)
+	}
+	if !bytes.Equal(gotBody, []byte(aclAnswer)) {
+		t.Errorf("body = %q, want the given bytes %q", gotBody, aclAnswer)
+	}
+}
+
+// TestS3ClientUploadWithoutMetadataSendsWhatItSentBefore — UploadMeta{}
+// leaves the relay's PUT as it was: besides the headers the SDK adds on its
+// own, only content-length, the default content type, UNSIGNED-PAYLOAD and
+// the date are on the wire.
+func TestS3ClientUploadWithoutMetadataSendsWhatItSentBefore(t *testing.T) {
+	var got http.Header
+	c := newOpsTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("ETag", `"d41d8cd98f00b204e9800998ecf8427e"`)
+		w.WriteHeader(200)
+	})
+	if _, err := c.PutObjectStream(context.Background(), "dstbucket", "k1", strings.NewReader("x"), 1, UploadMeta{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Accept-Encoding", "Amz-Sdk-Invocation-Id", "Amz-Sdk-Request", "Authorization", "User-Agent"} {
+		got.Del(name)
+	}
+	for name, want := range map[string]string{
+		"Content-Length":       "1",
+		"Content-Type":         "application/octet-stream",
+		"X-Amz-Content-Sha256": "UNSIGNED-PAYLOAD",
+	} {
+		if value := got.Get(name); value != want {
+			t.Errorf("%s = %q, want %q", name, value, want)
+		}
+	}
+	if got.Get("X-Amz-Date") == "" {
+		t.Error("the request has no x-amz-date")
+	}
+	for name := range got {
+		switch name {
+		case "Content-Length", "Content-Type", "X-Amz-Content-Sha256", "X-Amz-Date":
+		default:
+			t.Errorf("the request carries %s: %q", name, got.Get(name))
+		}
 	}
 }
 
@@ -576,7 +929,7 @@ func TestS3ClientMultipartFlow(t *testing.T) {
 		}
 	})
 
-	uploadID, err := c.CreateMultipart(context.Background(), "dstbucket", "k")
+	uploadID, err := c.CreateMultipart(context.Background(), "dstbucket", "k", UploadMeta{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -735,12 +1088,12 @@ func TestHeadObjectShortBucketName(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := NewS3Client(client, "ab", NewStats(), &Config{})
-	etag, size, err := c.HeadObject(context.Background(), "k1")
+	head, err := c.HeadObject(context.Background(), "k1")
 	if err != nil {
 		t.Fatalf("HEAD with 2-char bucket must reach the wire: %v", err)
 	}
-	if etag != "0123456789abcdef0123456789abcdef" || size != 1 {
-		t.Errorf("HEAD result = %q/%d, want etag quotes stripped and size 1", etag, size)
+	if head.ETag != "0123456789abcdef0123456789abcdef" || head.Size != 1 {
+		t.Errorf("HEAD result = %q/%d, want etag quotes stripped and size 1", head.ETag, head.Size)
 	}
 }
 
@@ -754,7 +1107,7 @@ func TestS3ClientMultipartPartError(t *testing.T) {
 		}
 		w.WriteHeader(500)
 	})
-	uploadID, err := c.CreateMultipart(context.Background(), "dstbucket", "k")
+	uploadID, err := c.CreateMultipart(context.Background(), "dstbucket", "k", UploadMeta{})
 	if err != nil {
 		t.Fatal(err)
 	}

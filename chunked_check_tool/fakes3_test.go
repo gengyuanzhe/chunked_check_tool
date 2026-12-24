@@ -78,7 +78,8 @@ type FakeS3 struct {
 
 	// Multipart lifecycle knobs and state. CreateErr/UploadErr/CompleteErr
 	// fail the respective call. Uploads tracks in-progress part content;
-	// Completed/Aborted record outcomes for assertion.
+	// Completed/Aborted record outcomes for assertion; Creates records the
+	// CreateMultipart calls.
 	CreateErr   error
 	UploadErr   error
 	CompleteErr error
@@ -86,17 +87,34 @@ type FakeS3 struct {
 	nextUpload  int
 	Completed   []FakeCompletedUpload
 	Aborted     []string
+	Creates     []FakeCreateCall
 
 	// PutErr, when non-nil, makes PutObjectStream/PutObjectLocal fail.
 	// Calls are recorded in Puts for assertion.
 	PutErr error
 	Puts   []PutCall
+
+	// Tags maps key → the tags GetObjectTagging answers; TagErr fails every
+	// call. ACLs maps key → the bytes GetObjectACL answers, a key it does not
+	// hold answers defaultACL; ACLErr fails every call. ACLPuts records the
+	// PutObjectACL calls, PutACLErr fails them.
+	Tags      map[string][]Tag
+	TagErr    error
+	ACLs      map[string][]byte
+	ACLErr    error
+	ACLPuts   []FakeACLPut
+	PutACLErr error
 }
+
+// defaultACL is what FakeS3 answers for a key it has no ACLs entry for: the
+// owner and one FULL_CONTROL grant.
+var defaultACL = []byte(`<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>owner-id</ID><DisplayName>owner</DisplayName></Owner><AccessControlList><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser"><ID>owner-id</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant></AccessControlList></AccessControlPolicy>`)
 
 // HeadInfo is the FakeS3 HEAD result.
 type HeadInfo struct {
 	ETag string
 	Size int64
+	Meta ObjectHead // the rest of the HEAD answer; ETag and Size come from the fields above
 }
 
 // FakeCompletedUpload records one completed multipart upload: the combined
@@ -114,6 +132,21 @@ type PutCall struct {
 	Bucket  string
 	Key     string
 	Content string
+	Meta    UploadMeta // what PutObjectStream was given; zero for PutObjectLocal
+}
+
+// FakeCreateCall records one FakeS3 CreateMultipart invocation.
+type FakeCreateCall struct {
+	Bucket string
+	Key    string
+	Meta   UploadMeta
+}
+
+// FakeACLPut records one FakeS3 PutObjectACL invocation.
+type FakeACLPut struct {
+	Bucket string
+	Key    string
+	XML    []byte
 }
 
 func (f *FakeS3) ListPage(ctx context.Context, prefix, marker string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error) {
@@ -146,15 +179,17 @@ func (f *FakeS3) RangeGetAt(ctx context.Context, key string, offset, length int6
 	return f.Body, nil
 }
 
-func (f *FakeS3) HeadObject(ctx context.Context, key string) (string, int64, error) {
+func (f *FakeS3) HeadObject(ctx context.Context, key string) (ObjectHead, error) {
 	if f.HeadErr != nil {
-		return "", 0, f.HeadErr
+		return ObjectHead{}, f.HeadErr
 	}
 	if h, ok := f.Heads[key]; ok {
-		return h.ETag, h.Size, nil
+		h.Meta.ETag = h.ETag
+		h.Meta.Size = h.Size
+		return h.Meta, nil
 	}
 	// Default: a normal 32-hex ETag so unset keys behave as regular objects.
-	return "0123456789abcdef0123456789abcdef", 1, nil
+	return ObjectHead{ETag: "0123456789abcdef0123456789abcdef", Size: 1}, nil
 }
 
 func (f *FakeS3) DownloadRange(ctx context.Context, key string, start, length int64) (io.ReadCloser, error) {
@@ -177,20 +212,20 @@ func (f *FakeS3) DownloadRange(ctx context.Context, key string, start, length in
 
 // recordPut drains r, records the call, and returns the MD5 etag (or the
 // injected PutErr). Shared by PutObjectStream and PutObjectLocal.
-func (f *FakeS3) recordPut(bucket, key string, r io.Reader) (string, error) {
+func (f *FakeS3) recordPut(bucket, key string, r io.Reader, meta UploadMeta) (string, error) {
 	body, err := io.ReadAll(r)
 	if err != nil {
 		return "", err
 	}
-	f.Puts = append(f.Puts, PutCall{Bucket: bucket, Key: key, Content: string(body)})
+	f.Puts = append(f.Puts, PutCall{Bucket: bucket, Key: key, Content: string(body), Meta: meta})
 	if f.PutErr != nil {
 		return "", f.PutErr
 	}
 	return fmt.Sprintf("%x", md5.Sum(body)), nil
 }
 
-func (f *FakeS3) PutObjectStream(ctx context.Context, bucket, key string, r io.Reader, size int64) (string, error) {
-	return f.recordPut(bucket, key, r)
+func (f *FakeS3) PutObjectStream(ctx context.Context, bucket, key string, r io.Reader, size int64, meta UploadMeta) (string, error) {
+	return f.recordPut(bucket, key, r, meta)
 }
 
 // PutObjectLocal reads the local file — a real disk read, matching what the
@@ -201,10 +236,11 @@ func (f *FakeS3) PutObjectLocal(ctx context.Context, bucket, key, path string) (
 		return "", err
 	}
 	defer fh.Close()
-	return f.recordPut(bucket, key, fh)
+	return f.recordPut(bucket, key, fh, UploadMeta{})
 }
 
-func (f *FakeS3) CreateMultipart(ctx context.Context, bucket, key string) (string, error) {
+func (f *FakeS3) CreateMultipart(ctx context.Context, bucket, key string, meta UploadMeta) (string, error) {
+	f.Creates = append(f.Creates, FakeCreateCall{Bucket: bucket, Key: key, Meta: meta})
 	if f.CreateErr != nil {
 		return "", f.CreateErr
 	}
@@ -259,6 +295,28 @@ func (f *FakeS3) AbortMultipart(ctx context.Context, bucket, key, uploadID strin
 	delete(f.Uploads, uploadID)
 	f.Aborted = append(f.Aborted, uploadID)
 	return nil
+}
+
+func (f *FakeS3) GetObjectTagging(ctx context.Context, key string) ([]Tag, error) {
+	if f.TagErr != nil {
+		return nil, f.TagErr
+	}
+	return f.Tags[key], nil
+}
+
+func (f *FakeS3) GetObjectACL(ctx context.Context, key string) ([]byte, error) {
+	if f.ACLErr != nil {
+		return nil, f.ACLErr
+	}
+	if acl, ok := f.ACLs[key]; ok {
+		return acl, nil
+	}
+	return defaultACL, nil
+}
+
+func (f *FakeS3) PutObjectACL(ctx context.Context, bucket, key string, acl []byte) error {
+	f.ACLPuts = append(f.ACLPuts, FakeACLPut{Bucket: bucket, Key: key, XML: acl})
+	return f.PutACLErr
 }
 
 // multipartETag computes the S3 multipart ETag over the parts: the MD5 of

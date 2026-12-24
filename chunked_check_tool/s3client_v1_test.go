@@ -57,6 +57,15 @@ func (f *fakeCore) CompleteMultipartUpload(ctx context.Context, params *s3.Compl
 func (f *fakeCore) AbortMultipartUpload(ctx context.Context, params *s3.AbortMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error) {
 	return nil, f.err
 }
+func (f *fakeCore) GetObjectTagging(ctx context.Context, params *s3.GetObjectTaggingInput, optFns ...func(*s3.Options)) (*s3.GetObjectTaggingOutput, error) {
+	return nil, f.err
+}
+func (f *fakeCore) GetObjectAcl(ctx context.Context, params *s3.GetObjectAclInput, optFns ...func(*s3.Options)) (*s3.GetObjectAclOutput, error) {
+	return nil, f.err
+}
+func (f *fakeCore) PutObjectAcl(ctx context.Context, params *s3.PutObjectAclInput, optFns ...func(*s3.Options)) (*s3.PutObjectAclOutput, error) {
+	return nil, f.err
+}
 
 var v1Obj = func(key string) types.Object {
 	return types.Object{Key: aws.String(key), ETag: aws.String(`"0123456789abcdef0123456789abcdef"`)}
@@ -424,6 +433,18 @@ func (b *blockingCore) AbortMultipartUpload(ctx context.Context, params *s3.Abor
 	return nil, b.block()
 }
 
+func (b *blockingCore) GetObjectTagging(ctx context.Context, params *s3.GetObjectTaggingInput, optFns ...func(*s3.Options)) (*s3.GetObjectTaggingOutput, error) {
+	return nil, b.block()
+}
+
+func (b *blockingCore) GetObjectAcl(ctx context.Context, params *s3.GetObjectAclInput, optFns ...func(*s3.Options)) (*s3.GetObjectAclOutput, error) {
+	return nil, b.block()
+}
+
+func (b *blockingCore) PutObjectAcl(ctx context.Context, params *s3.PutObjectAclInput, optFns ...func(*s3.Options)) (*s3.PutObjectAclOutput, error) {
+	return nil, b.block()
+}
+
 // TestS3ClientReportsEveryKindOfRequestOpenToTheWorkersSlot — while any
 // request the client makes is open the worker's slot says since when it was
 // sent, and it is cleared once the request comes back — with an error here,
@@ -438,11 +459,14 @@ func TestS3ClientReportsEveryKindOfRequestOpenToTheWorkersSlot(t *testing.T) {
 		{"HEAD", func(c *S3Client) { c.HeadObject(ctx, "k") }},
 		{"range GET", func(c *S3Client) { c.RangeGetAt(ctx, "k", 0, 128) }},
 		{"relay GET", func(c *S3Client) { c.DownloadRange(ctx, "k", 0, 128) }},
-		{"PUT", func(c *S3Client) { c.PutObjectStream(ctx, "b", "k", strings.NewReader("x"), 1) }},
-		{"create multipart upload", func(c *S3Client) { c.CreateMultipart(ctx, "b", "k") }},
+		{"PUT", func(c *S3Client) { c.PutObjectStream(ctx, "b", "k", strings.NewReader("x"), 1, UploadMeta{}) }},
+		{"create multipart upload", func(c *S3Client) { c.CreateMultipart(ctx, "b", "k", UploadMeta{}) }},
 		{"upload part", func(c *S3Client) { c.UploadPart(ctx, "b", "k", "up", 1, strings.NewReader("x"), 1) }},
 		{"complete multipart upload", func(c *S3Client) { c.CompleteMultipart(ctx, "b", "k", "up", nil) }},
 		{"abort multipart upload", func(c *S3Client) { c.AbortMultipart(ctx, "b", "k", "up") }},
+		{"object tagging", func(c *S3Client) { c.GetObjectTagging(ctx, "k") }},
+		{"object acl", func(c *S3Client) { c.GetObjectACL(ctx, "k") }},
+		{"put object acl", func(c *S3Client) { c.PutObjectACL(ctx, "b", "k", []byte("<AccessControlPolicy/>")) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			core := &blockingCore{entered: make(chan struct{}), release: make(chan struct{})}

@@ -175,8 +175,8 @@ func (s *scriptedS3) RangeGetAt(ctx context.Context, key string, offset, length 
 	return nil, nil
 }
 
-func (s *scriptedS3) HeadObject(ctx context.Context, key string) (string, int64, error) {
-	return "", 0, nil
+func (s *scriptedS3) HeadObject(ctx context.Context, key string) (ObjectHead, error) {
+	return ObjectHead{}, nil
 }
 
 func (s *scriptedS3) DownloadRange(ctx context.Context, key string, start, length int64) (io.ReadCloser, error) {
@@ -187,11 +187,11 @@ func (s *scriptedS3) PutObjectLocal(ctx context.Context, bucket, key, path strin
 	return "", nil
 }
 
-func (s *scriptedS3) PutObjectStream(ctx context.Context, bucket, key string, r io.Reader, size int64) (string, error) {
+func (s *scriptedS3) PutObjectStream(ctx context.Context, bucket, key string, r io.Reader, size int64, meta UploadMeta) (string, error) {
 	return "", nil
 }
 
-func (s *scriptedS3) CreateMultipart(ctx context.Context, bucket, key string) (string, error) {
+func (s *scriptedS3) CreateMultipart(ctx context.Context, bucket, key string, meta UploadMeta) (string, error) {
 	return "", nil
 }
 
@@ -204,6 +204,18 @@ func (s *scriptedS3) CompleteMultipart(ctx context.Context, bucket, key, uploadI
 }
 
 func (s *scriptedS3) AbortMultipart(ctx context.Context, bucket, key, uploadID string) error {
+	return nil
+}
+
+func (s *scriptedS3) GetObjectTagging(ctx context.Context, key string) ([]Tag, error) {
+	return nil, nil
+}
+
+func (s *scriptedS3) GetObjectACL(ctx context.Context, key string) ([]byte, error) {
+	return nil, nil
+}
+
+func (s *scriptedS3) PutObjectACL(ctx context.Context, bucket, key string, acl []byte) error {
 	return nil
 }
 

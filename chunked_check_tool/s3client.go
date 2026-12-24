@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // ObjectInfo is the subset of S3 object metadata we care about.
@@ -73,7 +75,8 @@ func trimETagQuotes(s string) string {
 //
 // HeadObject returns the object's ETag (quotes stripped) and size via a
 // HEAD request — backup mode's authoritative regular-vs-multipart check
-// and the size source for relay part boundaries.
+// and the size source for relay part boundaries — along with the rest of
+// the answer: the content headers, the user metadata and the tag count.
 //
 // DownloadRange opens a streaming ranged GET of `length` bytes starting at
 // `start` — the backup relay pipes this reader straight into an upload
@@ -98,22 +101,35 @@ func trimETagQuotes(s string) string {
 // multipart upload could never match the source regular object's plain
 // MD5).
 //
+// PutObjectStream and CreateMultipart carry meta on the request besides the
+// bytes (see UploadMeta).
+//
 // CreateMultipart/UploadPart/CompleteMultipart/AbortMultipart are the
 // multipart lifecycle used by the multipart relay: parts are re-uploaded
 // at the input line's original offsets so that a byte-faithful relay
 // reproduces the source ETag (md5-of-part-md5s-N).
+//
+// GetObjectTagging returns the object's tags in the order the answer lists
+// them. GetObjectACL returns the answer's body of the object's access
+// permissions byte for byte and PutObjectACL writes those bytes to
+// bucket/key unchanged: the SDK's parsed ACL loses element order, unknown
+// elements and attributes. An answer the SDK's own parser rejects is an
+// error and its bytes are not returned.
 type S3API interface {
 	ListPage(ctx context.Context, prefix, marker string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error)
 	RangeGet(ctx context.Context, key string) ([]byte, error)
 	RangeGetAt(ctx context.Context, key string, offset, length int64) ([]byte, error)
-	HeadObject(ctx context.Context, key string) (string, int64, error)
+	HeadObject(ctx context.Context, key string) (ObjectHead, error)
 	DownloadRange(ctx context.Context, key string, start, length int64) (io.ReadCloser, error)
 	PutObjectLocal(ctx context.Context, bucket, key, path string) (string, error)
-	PutObjectStream(ctx context.Context, bucket, key string, r io.Reader, size int64) (string, error)
-	CreateMultipart(ctx context.Context, bucket, key string) (string, error)
+	PutObjectStream(ctx context.Context, bucket, key string, r io.Reader, size int64, meta UploadMeta) (string, error)
+	CreateMultipart(ctx context.Context, bucket, key string, meta UploadMeta) (string, error)
 	UploadPart(ctx context.Context, bucket, key, uploadID string, partNum int, r io.Reader, size int64) (string, error)
 	CompleteMultipart(ctx context.Context, bucket, key, uploadID string, parts []UploadedPart) (string, error)
 	AbortMultipart(ctx context.Context, bucket, key, uploadID string) error
+	GetObjectTagging(ctx context.Context, key string) ([]Tag, error)
+	GetObjectACL(ctx context.Context, key string) ([]byte, error)
+	PutObjectACL(ctx context.Context, bucket, key string, acl []byte) error
 }
 
 // UploadedPart identifies one uploaded part for CompleteMultipart.
@@ -150,10 +166,13 @@ const tlsHandshakeTimeout = 10 * time.Second
 // The client is built via s3.New with fully explicit options (no
 // LoadDefaultConfig): env vars and ~/.aws/config must never leak into a
 // data-integrity tool's credentials or retry behavior. Request checksum
-// calculation keeps the SDK default (when_supported): a non-seekable relay
-// stream over plain HTTP can only be sent through the aws-chunked trailer
-// path — the SDK has no signed-chunk streaming — and disabling checksums
-// would make those PUTs fail at signing instead.
+// calculation is left at its zero value (Unset), so the SDK adds no
+// checksum header to PutObject and UploadPart and a relay body goes out
+// raw; only PutObjectAcl, which requires a checksum, gets
+// x-amz-checksum-crc32. Do not set RequestChecksumCalculation to
+// WhenSupported: a non-seekable relay stream would then fail over plain
+// HTTP ("request stream is not seekable") and go out aws-chunked with a
+// trailer over HTTPS — the framing this tool exists to back up.
 func NewAWSClient(endpoint, ak, sk string, secure bool, dialTimeout, headerTimeout time.Duration) (*s3.Client, error) {
 	// endpoint must be host:port, no scheme — the scheme is a separate
 	// config field and the single source for it.
@@ -207,6 +226,9 @@ type awsS3API interface {
 	UploadPart(ctx context.Context, params *s3.UploadPartInput, optFns ...func(*s3.Options)) (*s3.UploadPartOutput, error)
 	CompleteMultipartUpload(ctx context.Context, params *s3.CompleteMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error)
 	AbortMultipartUpload(ctx context.Context, params *s3.AbortMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error)
+	GetObjectTagging(ctx context.Context, params *s3.GetObjectTaggingInput, optFns ...func(*s3.Options)) (*s3.GetObjectTaggingOutput, error)
+	GetObjectAcl(ctx context.Context, params *s3.GetObjectAclInput, optFns ...func(*s3.Options)) (*s3.GetObjectAclOutput, error)
+	PutObjectAcl(ctx context.Context, params *s3.PutObjectAclInput, optFns ...func(*s3.Options)) (*s3.PutObjectAclOutput, error)
 }
 
 // tracedAPI is an awsS3API that reports each request open to the owning
@@ -273,6 +295,27 @@ func (t *tracedAPI) CompleteMultipartUpload(ctx context.Context, params *s3.Comp
 func (t *tracedAPI) AbortMultipartUpload(ctx context.Context, params *s3.AbortMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error) {
 	t.req.Store(monoNow())
 	out, err := t.awsS3API.AbortMultipartUpload(ctx, params, optFns...)
+	t.req.Store(0)
+	return out, err
+}
+
+func (t *tracedAPI) GetObjectTagging(ctx context.Context, params *s3.GetObjectTaggingInput, optFns ...func(*s3.Options)) (*s3.GetObjectTaggingOutput, error) {
+	t.req.Store(monoNow())
+	out, err := t.awsS3API.GetObjectTagging(ctx, params, optFns...)
+	t.req.Store(0)
+	return out, err
+}
+
+func (t *tracedAPI) GetObjectAcl(ctx context.Context, params *s3.GetObjectAclInput, optFns ...func(*s3.Options)) (*s3.GetObjectAclOutput, error) {
+	t.req.Store(monoNow())
+	out, err := t.awsS3API.GetObjectAcl(ctx, params, optFns...)
+	t.req.Store(0)
+	return out, err
+}
+
+func (t *tracedAPI) PutObjectAcl(ctx context.Context, params *s3.PutObjectAclInput, optFns ...func(*s3.Options)) (*s3.PutObjectAclOutput, error) {
+	t.req.Store(monoNow())
+	out, err := t.awsS3API.PutObjectAcl(ctx, params, optFns...)
 	t.req.Store(0)
 	return out, err
 }
@@ -583,29 +626,44 @@ func (c *S3Client) rangeGetAtOnce(ctx context.Context, key string, offset, lengt
 	return body, nil
 }
 
-// HeadObject returns the object's ETag (quotes stripped) and size.
-// Used by backup mode: isNormalETag on the etag decides regular vs
-// multipart, and the size bounds the relay's last part. A failed request
-// is returned as it came: the worker stays on its node for the whole run.
-func (c *S3Client) HeadObject(ctx context.Context, key string) (string, int64, error) {
-	etag, size, err := c.headObjectOnce(ctx, key)
+// HeadObject returns the object's ETag (quotes stripped), its size and the
+// rest of the HEAD answer (see ObjectHead). Used by backup mode:
+// isNormalETag on the etag decides regular vs multipart, and the size
+// bounds the relay's last part. A failed request is returned as it came:
+// the worker stays on its node for the whole run.
+func (c *S3Client) HeadObject(ctx context.Context, key string) (ObjectHead, error) {
+	head, err := c.headObjectOnce(ctx, key)
 	if err != nil {
-		return "", 0, err
+		return ObjectHead{}, err
 	}
-	return trimETagQuotes(etag), size, nil
+	head.ETag = trimETagQuotes(head.ETag)
+	return head, nil
 }
 
 // headObjectOnce carries no timeout of its own: like every read it is
 // bounded by response_header_timeout alone (TestReadsCarryNoTimeoutOfTheirOwn).
-func (c *S3Client) headObjectOnce(ctx context.Context, key string) (string, int64, error) {
+func (c *S3Client) headObjectOnce(ctx context.Context, key string) (ObjectHead, error) {
 	out, err := c.api.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return "", 0, err
+		return ObjectHead{}, err
 	}
-	return aws.ToString(out.ETag), aws.ToInt64(out.ContentLength), nil
+	// Expires stays the raw string: its value need not be an HTTP date.
+	return ObjectHead{
+		ETag:                    aws.ToString(out.ETag),
+		Size:                    aws.ToInt64(out.ContentLength),
+		ContentType:             aws.ToString(out.ContentType),
+		CacheControl:            aws.ToString(out.CacheControl),
+		ContentDisposition:      aws.ToString(out.ContentDisposition),
+		ContentEncoding:         aws.ToString(out.ContentEncoding),
+		ContentLanguage:         aws.ToString(out.ContentLanguage),
+		Expires:                 aws.ToString(out.ExpiresString),
+		WebsiteRedirectLocation: aws.ToString(out.WebsiteRedirectLocation),
+		Metadata:                out.Metadata,
+		TagCount:                out.TagCount,
+	}, nil
 }
 
 // DownloadRange opens a streaming ranged GET of length bytes starting at
@@ -656,6 +714,91 @@ func withUnsignedPayload(o *s3.Options) {
 	o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
 		return v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware(stack)
 	})
+}
+
+// withRawExpires is the per-call option for an upload that carries an
+// Expires header: the given string goes into the header after the serializer
+// ran and before the request is signed, so a value that is not an HTTP date
+// goes out unchanged. The callers pass it whenever Expires is non-empty.
+func withRawExpires(expires string) func(*s3.Options) {
+	return func(o *s3.Options) {
+		o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Serialize.Add(middleware.SerializeMiddlewareFunc(
+				"RawExpires",
+				func(ctx context.Context, in middleware.SerializeInput, next middleware.SerializeHandler) (middleware.SerializeOutput, middleware.Metadata, error) {
+					req, ok := in.Request.(*smithyhttp.Request)
+					if !ok {
+						return middleware.SerializeOutput{}, middleware.Metadata{}, fmt.Errorf("unexpected request type %T", in.Request)
+					}
+					req.Header.Set("Expires", expires)
+					return next.HandleSerialize(ctx, in)
+				},
+			), middleware.After)
+		})
+	}
+}
+
+// bytesReadCloser is a request body the SDK can read, rewind and close.
+type bytesReadCloser struct{ *bytes.Reader }
+
+func (bytesReadCloser) Close() error { return nil }
+
+// withRawRequestBody is the per-call option that replaces the body the SDK
+// serialized with the given bytes. It runs innermost in the Serialize step:
+// after the SDK's serializer built a body, before the request is signed.
+func withRawRequestBody(body []byte) func(*s3.Options) {
+	return func(o *s3.Options) {
+		o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Serialize.Add(middleware.SerializeMiddlewareFunc(
+				"RawRequestBody",
+				func(ctx context.Context, in middleware.SerializeInput, next middleware.SerializeHandler) (middleware.SerializeOutput, middleware.Metadata, error) {
+					req, ok := in.Request.(*smithyhttp.Request)
+					if !ok {
+						return middleware.SerializeOutput{}, middleware.Metadata{}, fmt.Errorf("unexpected request type %T", in.Request)
+					}
+					req, err := req.SetStream(bytesReadCloser{bytes.NewReader(body)})
+					if err != nil {
+						return middleware.SerializeOutput{}, middleware.Metadata{}, err
+					}
+					req.Header.Set("Content-Type", "application/xml")
+					in.Request = req
+					return next.HandleSerialize(ctx, in)
+				},
+			), middleware.After)
+		})
+	}
+}
+
+// withRawResponseBody is the per-call option that keeps an answer's body byte
+// for byte in *raw. It runs innermost in the Deserialize step: right after
+// the round trip, before the SDK's own parser, which gets a fresh reader over
+// the same bytes.
+func withRawResponseBody(raw *[]byte) func(*s3.Options) {
+	return func(o *s3.Options) {
+		o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Deserialize.Add(middleware.DeserializeMiddlewareFunc(
+				"RawResponseBody",
+				func(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (middleware.DeserializeOutput, middleware.Metadata, error) {
+					out, metadata, err := next.HandleDeserialize(ctx, in)
+					if err != nil {
+						return out, metadata, err
+					}
+					resp, ok := out.RawResponse.(*smithyhttp.Response)
+					if !ok || resp.Body == nil {
+						return out, metadata, err
+					}
+					body, readErr := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					if readErr != nil {
+						return out, metadata, readErr
+					}
+					*raw = body
+					resp.Body = io.NopCloser(bytes.NewReader(body))
+					return out, metadata, err
+				},
+			), middleware.After)
+		})
+	}
 }
 
 // putLocalPartSize is the multipart part size (and the single-PUT
@@ -709,7 +852,7 @@ func (c *S3Client) putOnce(ctx context.Context, bucket, key string, f *os.File, 
 // SectionReader (seekable, streamed — never the whole file in memory).
 // Any failure aborts the upload so no partial object lingers.
 func (c *S3Client) putLocalMultipart(ctx context.Context, bucket, key string, f *os.File, size int64) (string, error) {
-	uploadID, err := c.CreateMultipart(ctx, bucket, key)
+	uploadID, err := c.CreateMultipart(ctx, bucket, key, UploadMeta{})
 	if err != nil {
 		return "", err
 	}
@@ -735,6 +878,23 @@ func (c *S3Client) putLocalMultipart(ctx context.Context, bucket, key string, f 
 	return c.CompleteMultipart(ctx, bucket, key, uploadID, parts)
 }
 
+// orNil returns a pointer to s, or nil when s is empty: the value that keeps
+// a request header out of the SDK's input.
+func orNil(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+// orNilMap returns m, or nil when it has no entries.
+func orNilMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
 // PutObjectStream uploads r to bucket/key without buffering it in memory.
 // The caller's reader is a live download stream that cannot be replayed, so
 // any failure — a dead node among them — is returned to the caller as it
@@ -748,13 +908,28 @@ func (c *S3Client) putLocalMultipart(ctx context.Context, bucket, key string, f 
 // legitimately occur; if one somehow did, the server rejects the oversized
 // single PUT at upload time instead of succeeding as multipart and failing
 // ETag verification after the bytes were already transferred.
-func (c *S3Client) PutObjectStream(ctx context.Context, bucket, key string, r io.Reader, size int64) (string, error) {
+//
+// meta is what the request carries besides the bytes (see UploadMeta); an
+// empty field stays off the wire.
+func (c *S3Client) PutObjectStream(ctx context.Context, bucket, key string, r io.Reader, size int64, meta UploadMeta) (string, error) {
+	opts := []func(*s3.Options){withUnsignedPayload}
+	if meta.Expires != "" {
+		opts = append(opts, withRawExpires(meta.Expires))
+	}
 	out, err := c.api.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:        aws.String(bucket),
-		Key:           aws.String(key),
-		Body:          r,
-		ContentLength: aws.Int64(size),
-	}, withUnsignedPayload)
+		Bucket:                  aws.String(bucket),
+		Key:                     aws.String(key),
+		Body:                    r,
+		ContentLength:           aws.Int64(size),
+		ContentType:             orNil(meta.ContentType),
+		CacheControl:            orNil(meta.CacheControl),
+		ContentDisposition:      orNil(meta.ContentDisposition),
+		ContentEncoding:         orNil(meta.ContentEncoding),
+		ContentLanguage:         orNil(meta.ContentLanguage),
+		WebsiteRedirectLocation: orNil(meta.WebsiteRedirectLocation),
+		Metadata:                orNilMap(meta.Metadata),
+		Tagging:                 orNil(meta.Tagging),
+	}, opts...)
 	if err != nil {
 		return "", err
 	}
@@ -762,13 +937,26 @@ func (c *S3Client) PutObjectStream(ctx context.Context, bucket, key string, r io
 }
 
 // CreateMultipart starts a multipart upload in bucket/key and returns the
-// upload ID.
-func (c *S3Client) CreateMultipart(ctx context.Context, bucket, key string) (string, error) {
+// upload ID. meta is what the request carries besides the key (see
+// UploadMeta); an empty field stays off the wire.
+func (c *S3Client) CreateMultipart(ctx context.Context, bucket, key string, meta UploadMeta) (string, error) {
 	input := &s3.CreateMultipartUploadInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
+		Bucket:                  aws.String(bucket),
+		Key:                     aws.String(key),
+		ContentType:             orNil(meta.ContentType),
+		CacheControl:            orNil(meta.CacheControl),
+		ContentDisposition:      orNil(meta.ContentDisposition),
+		ContentEncoding:         orNil(meta.ContentEncoding),
+		ContentLanguage:         orNil(meta.ContentLanguage),
+		WebsiteRedirectLocation: orNil(meta.WebsiteRedirectLocation),
+		Metadata:                orNilMap(meta.Metadata),
+		Tagging:                 orNil(meta.Tagging),
 	}
-	out, err := c.api.CreateMultipartUpload(ctx, input)
+	var opts []func(*s3.Options)
+	if meta.Expires != "" {
+		opts = append(opts, withRawExpires(meta.Expires))
+	}
+	out, err := c.api.CreateMultipartUpload(ctx, input, opts...)
 	if err != nil {
 		return "", err
 	}
@@ -826,6 +1014,51 @@ func (c *S3Client) AbortMultipart(ctx context.Context, bucket, key, uploadID str
 		Key:      aws.String(key),
 		UploadId: aws.String(uploadID),
 	})
+	return err
+}
+
+// GetObjectTagging returns the object's tags in the order the answer lists
+// them. A failed request is returned as it came.
+func (c *S3Client) GetObjectTagging(ctx context.Context, key string) ([]Tag, error) {
+	out, err := c.api.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
+		Bucket: aws.String(c.bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return nil, err
+	}
+	tags := make([]Tag, 0, len(out.TagSet))
+	for _, t := range out.TagSet {
+		tags = append(tags, Tag{Key: aws.ToString(t.Key), Value: aws.ToString(t.Value)})
+	}
+	return tags, nil
+}
+
+// GetObjectACL returns the answer's body of the object's access permissions,
+// byte for byte — what PutObjectACL writes back is what the storage gave. An
+// answer the SDK's own parser rejects is an error and its bytes are not
+// returned.
+func (c *S3Client) GetObjectACL(ctx context.Context, key string) ([]byte, error) {
+	var body []byte
+	_, err := c.api.GetObjectAcl(ctx, &s3.GetObjectAclInput{
+		Bucket: aws.String(c.bucket),
+		Key:    aws.String(key),
+	}, withRawResponseBody(&body))
+	if err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+// PutObjectACL writes acl as the access permissions of bucket/key, unchanged.
+func (c *S3Client) PutObjectACL(ctx context.Context, bucket, key string, acl []byte) error {
+	_, err := c.api.PutObjectAcl(ctx, &s3.PutObjectAclInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+		// Only its presence matters: it makes the SDK serialize a body, which
+		// withRawRequestBody then replaces with acl.
+		AccessControlPolicy: &types.AccessControlPolicy{},
+	}, withRawRequestBody(acl))
 	return err
 }
 

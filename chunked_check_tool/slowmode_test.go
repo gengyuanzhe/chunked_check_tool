@@ -305,9 +305,9 @@ type headRecorder struct {
 	log *callLog
 }
 
-func (r *headRecorder) HeadObject(ctx context.Context, key string) (string, int64, error) {
+func (r *headRecorder) HeadObject(ctx context.Context, key string) (ObjectHead, error) {
 	if err := r.log.arrive(); err != nil {
-		return "", 0, err
+		return ObjectHead{}, err
 	}
 	return r.FakeS3.HeadObject(ctx, key)
 }

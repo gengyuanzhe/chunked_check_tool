@@ -12,12 +12,15 @@ import (
 	"time"
 )
 
-// readFuncs are the S3Client functions that issue a LIST, a HEAD or a GET.
+// readFuncs are the S3Client functions that issue a LIST, a HEAD or a GET,
+// and the three that read an object's tags and access permissions or write
+// the latter.
 var readFuncs = []string{
 	"ListPage", "listPageOnce",
 	"HeadObject", "headObjectOnce",
 	"RangeGet", "RangeGetAt", "rangeGetAtOnce",
 	"DownloadRange", "downloadRangeOnce",
+	"GetObjectTagging", "GetObjectACL", "PutObjectACL",
 }
 
 // TestReadsCarryNoTimeoutOfTheirOwn — LIST, HEAD and GET are bounded by
@@ -86,7 +89,7 @@ func TestHeadAndRangeGetTimeOutOnANodeThatNeverAnswers(t *testing.T) {
 
 	w := onHung()
 	start := time.Now()
-	if _, _, err := w.HeadObject(ctx, "k"); err == nil {
+	if _, err := w.HeadObject(ctx, "k"); err == nil {
 		t.Fatal("the HEAD was answered by a node that never answers: it must be cut off")
 	}
 	if d := time.Since(start); d > 8*time.Second {

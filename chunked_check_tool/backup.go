@@ -54,20 +54,20 @@ func NewBackupChecker(worker S3API, out *Output, stats *Stats, cfg *Config) *Bac
 }
 
 func (c *BackupChecker) Handle(task BackupTask) (nodeVerdict, error) {
-	if headETag, size, err := c.worker.HeadObject(context.Background(), task.Key); err != nil {
+	if head, err := c.worker.HeadObject(context.Background(), task.Key); err != nil {
 		return c.fail(task, "head", err)
-	} else if headETag != task.ETag {
+	} else if head.ETag != task.ETag {
 		// The row names, by its ETag, the object the check judged corrupt.
 		// Another ETag from the HEAD means the object was rewritten since the
 		// row was written: what is there now is not that object, and relaying
 		// it would put something else into the backup bucket under the corrupt
 		// object's name. Its type is the HEAD's, not the row's.
 		c.out.WriteMismatch(task.RawLine)
-		c.out.WriteMismatchLog(task.Key, task.IsMultipart, task.ETag, headETag, size)
+		c.out.WriteMismatchLog(task.Key, task.IsMultipart, task.ETag, head.ETag, head.Size)
 		c.stats.IncrBackupMismatch()
 		return nodeAnswered, nil
 	} else {
-		return c.backup(task, headETag, size)
+		return c.backup(task, head.ETag, head.Size)
 	}
 }
 
@@ -111,7 +111,7 @@ func (c *BackupChecker) relayRegular(key string, size int64) (string, error) {
 		defer rc.Close()
 		r = rc
 	}
-	return c.worker.PutObjectStream(context.Background(), c.cfg.BackupBucket, key, r, size)
+	return c.worker.PutObjectStream(context.Background(), c.cfg.BackupBucket, key, r, size, UploadMeta{})
 }
 
 // relayMultipart re-uploads the object as multipart parts split at the
@@ -121,7 +121,7 @@ func (c *BackupChecker) relayRegular(key string, size int64) (string, error) {
 // aborts the in-progress upload so no partial object lingers.
 func (c *BackupChecker) relayMultipart(task BackupTask, size int64) (string, error) {
 	dst := c.cfg.BackupBucket
-	uploadID, err := c.worker.CreateMultipart(context.Background(), dst, task.Key)
+	uploadID, err := c.worker.CreateMultipart(context.Background(), dst, task.Key, UploadMeta{})
 	if err != nil {
 		return "", err
 	}

@@ -840,7 +840,7 @@ func TestNewWorkerBindsEachWorkerToTheNextNode(t *testing.T) {
 	cfg := &Config{Endpoints: eps, Scheme: "http", AK: "t", SK: "t"}
 	for i := 0; i < 5; i++ {
 		w := newWorker(cfg, i, "bkt", NewStats(), nil, nil, nil)
-		if _, _, err := w.HeadObject(context.Background(), "k"); err == nil {
+		if _, err := w.HeadObject(context.Background(), "k"); err == nil {
 			t.Fatalf("worker %d: a HEAD against a 404-only node must fail", i)
 		}
 	}
