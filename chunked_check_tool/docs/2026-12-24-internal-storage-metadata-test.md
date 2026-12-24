@@ -11,16 +11,77 @@
 ## 要回答的问题
 
 1. 上传时带上的八项内容信息和标签，之后能不能原样读回来。
-2. 访问权限有六种写法，哪几种写完之后真的生效。
+2. 访问权限有六种写法，哪几种写完之后真的生效。其中四种是把访问权限放在请求头（header）里：上传时带（2a、2b），或上传之后用请求头写（2c、2d）。另外两种是把名单放在请求体里（2e、2f）。
 3. 往一个对象写另一个对象的访问权限名单时，名单里的对象主人会不会带来问题。
 4. 几个边界情况：没有标签的对象、含中文的自定义元数据、带空格和符号的标签、带校验值请求头的请求。
+
+## 怎样运行，结果是什么格式
+
+用同目录下的脚本 `2026-12-24-internal-storage-metadata-test.sh`，一条命令跑完全部测试。它把结果写成一份 20 行左右的报告：
+
+```sh
+cd chunked_check_tool/docs
+AK=<访问密钥> SK=<私有密钥> sh 2026-12-24-internal-storage-metadata-test.sh http://地址:端口 meta-src meta-dst > result.txt
+```
+
+- 有第二个账户时，在命令前面再加 `BAK=<第二个账户的访问密钥> BSK=<它的私有密钥>`，3b 才会运行。
+- 地址是 `https` 并且证书是自签名的，在命令前面加 `INSECURE=1`。
+- 两个桶不存在时脚本会创建它们。测试会在两个桶里留下二十来个很小的对象：`p0`、`t1`、`t2`、`t3`、`a1` 到 `a7`、`e1`、`e1b`、`e2`、`e3`，有第二个账户时还有 `b1`。脚本不删除任何东西。
+
+把 `result.txt` 的全部内容带回来就可以，它不含密钥。后面各节的命令是每个测试的具体内容，想单独重做一个测试时可以用。
+
+报告的格式是固定的：
+
+```
+# internal storage metadata test result (format 1)
+env: date=… endpoint=… curl=… src=… dst=… second_account=yes 或 no
+bucket: <桶名> create-or-exists=<状态码>
+account: A id length=<数字>
+<每个测试一行>
+summary: <每个测试的结果>
+```
+
+每个测试占一行，字段之间用 ` | ` 分开，以 `result=` 结尾。
+
+| 字段 | 含义 |
+|---|---|
+| `PUT 200`、`PUT ?acl 501 (NotImplemented)` | 请求的状态码。请求失败时，括号里是存储返回的错误码 |
+| `HEAD same=9/9 missing=[…] changed=[…]` | 九个内容信息请求头里，读回来和写入时相同的有几个；缺的是哪几个；值变了的有哪些，括号里是读回来的值 |
+| `x-amz-tagging-count=2` | HEAD 返回的标签个数，`none` 表示没有返回这个请求头 |
+| `GET ?tagging 200 tags=[env=prod; owner=team-a]` | 读回的标签，值已经解码 |
+| `owner=A grants=[A:FULL_CONTROL ALLUSERS:READ] anon=403` | 读回的访问权限名单，以及不带凭证去读对象的状态码。`A`、`B` 是两个账户，`ALLUSERS` 是所有人，`AUTHENTICATEDUSERS` 是已登录的用户，`ID_EMPTY` 表示存储没有给出被授权者的编号，`id:xxxxxxxx…` 是别的账户 |
+| `result=` | 这个测试的结果，取值见下表 |
+
+`result` 的取值：
+
+| 取值 | 含义 |
+|---|---|
+| `SAME_AS_AWS` | 读回来的和 AWS 相同 |
+| `DIFF` | 读回来了，但和 AWS 不同 |
+| `EFFECTIVE` | 访问权限写上了，并且生效 |
+| `NOT_EFFECTIVE` | 写入的请求成功了，权限却没有变 |
+| `ERROR` | 有请求失败 |
+| `STABLE`、`CHANGED` | 只用于 4a：把读回来的值再写一次，读回来的相同或不同 |
+| `READABLE`、`NOT_READABLE` | 只用于 3b：账户 A 能不能读账户 B 上传的对象的访问权限 |
+| `INFO` | 这一行只记录看到的情况，没有期望的结果 |
+| `SKIPPED` | 没有运行，例如没有给第二个账户时的 3b |
+
+本地 minio 上的报告节选：
+
+```
+1a upload with the 8 content headers and tags (single PUT) | PUT 200 | HEAD same=8/9 missing=[x-amz-website-redirect-location] changed=[] x-amz-tagging-count=2 GET ?tagging 200 tags=[env=prod; owner=team-a] | result=DIFF
+2a ACL by header on the upload (x-amz-acl: public-read) | PUT 200 | GET ?acl 200 owner=- grants=[ID_EMPTY:FULL_CONTROL] anon=403 | result=NOT_EFFECTIVE
+summary: 1a=DIFF 2a=NOT_EFFECTIVE …
+```
+
+脚本运行不了、需要手工做时，按上面的格式每个测试写一行，至少写清请求的状态码、读回来的内容和 `result`。
 
 ## 准备
 
 - 两个可以随便写的测试桶，下文写作 `meta-src` 和 `meta-dst`。
 - 一个账户的访问密钥，下文写作账户 A。能准备第二个账户 B 的话一起准备，第 3 组的 3b 要用。
-- 下面的命令用 curl 发请求，需要 7.75 或更新的版本。用别的客户端发同样的请求也可以，注意 `x-amz-` 开头的请求头都要参与签名。
-- 把下面前四行的值换成实际的。地址是 `https` 并且证书是自签名的，在 `S` 和 `anon` 两个函数里各加一个 `-k`。
+- 需要 curl 7.75 或更新的版本。用别的客户端发同样的请求也可以，注意 `x-amz-` 开头的请求头都要参与签名。
+- 后面各节的命令用到下面四行和两个函数，把值换成实际的。地址是 `https` 并且证书是自签名的，在 `S` 和 `anon` 两个函数里各加一个 `-k`。
 
 ```sh
 E="http://地址:端口"
@@ -35,13 +96,13 @@ S() { curl -s --aws-sigv4 "aws:amz:us-east-1:s3" --user "$AK:$SK" "$@"; }
 anon() { curl -s -o /dev/null -w '%{http_code}\n' "$@"; }
 ```
 
-每个测试请记录三样东西，文末有一张记录表：
+手工做这些测试时，每个测试要记下三样东西：
 
 - 请求的状态码，出错时还有应答的正文。
 - 之后读回来的内容。
 - 第 2 组、第 3 组里，不带凭证去读对象的状态码。200 表示「所有人可读」生效了，403 表示没有生效。
 
-测试对象测完之后可以删除。
+手工测试留下的对象，测完之后可以删除。
 
 ## 第 1 组：内容信息和标签
 
@@ -118,7 +179,7 @@ AWS 上的结果：读标签返回 200，标签集合是空的；HEAD 里没有 
 
 AWS 上的结果：六种写法之后都一样，名单里有两条授权（对象主人拥有全部权限，所有人可以读），不带凭证读取返回 200。
 
-### 2a 上传时带预设的访问权限
+### 2a 上传时用请求头（header）带预设的访问权限
 
 ```sh
 S -o /dev/null -w 'PUT %{http_code}\n' -X PUT "$E/$SRC/a1" -H "x-amz-acl: public-read" --data-binary "hello world"
@@ -126,7 +187,7 @@ S "$E/$SRC/a1?acl"; echo
 anon "$E/$SRC/a1"
 ```
 
-### 2b 上传时带逐条写出的授权
+### 2b 上传时用请求头（header）带逐条写出的授权
 
 ```sh
 S -o /dev/null -w 'PUT %{http_code}\n' -X PUT "$E/$SRC/a2" \
@@ -135,7 +196,7 @@ S "$E/$SRC/a2?acl"; echo
 anon "$E/$SRC/a2"
 ```
 
-### 2c 上传之后，用请求头写预设的访问权限
+### 2c 上传之后，用请求头（header）写预设的访问权限
 
 ```sh
 S -o /dev/null -w 'PUT %{http_code}\n' -X PUT "$E/$SRC/a3" --data-binary "hello world"
@@ -144,7 +205,7 @@ S "$E/$SRC/a3?acl"; echo
 anon "$E/$SRC/a3"
 ```
 
-### 2d 上传之后，用请求头逐条写授权
+### 2d 上传之后，用请求头（header）逐条写授权
 
 ```sh
 S -o /dev/null -w 'PUT %{http_code}\n' -X PUT "$E/$SRC/a4" --data-binary "hello world"
@@ -221,9 +282,12 @@ AWS 文档里，请求体中的 `Owner` 不是必填的。
 ```sh
 S -o /dev/null -w 'PUT %{http_code}\n' -X PUT "$E/$SRC/e1" -H "x-amz-meta-note: 备份批次2026" --data-binary "hello world"
 S -I "$E/$SRC/e1" | grep -i '^x-amz-meta'
+V=$(S -I "$E/$SRC/e1" | tr -d '\r' | awk 'tolower($0) ~ /^x-amz-meta-note:/ {sub(/^[^:]*: */, ""); print; exit}')
+S -o /dev/null -w 'PUT %{http_code}\n' -X PUT "$E/$SRC/e1b" -H "x-amz-meta-note: $V" --data-binary "hello world"
+S -I "$E/$SRC/e1b" | grep -i '^x-amz-meta'
 ```
 
-AWS 返回的是编码后的值，形如 `=?UTF-8?B?…?=`。请记录内部存储返回的是什么。
+AWS 返回的是编码后的值，形如 `=?UTF-8?B?…?=`。备份工具读到什么就原样写回备份对象，所以后面两条命令把读回来的值再写一次：请记录两次读回来的值是不是相同，以及它们长什么样。
 
 ### 4b 自定义元数据的名字含大写字母
 
@@ -257,26 +321,6 @@ S "$E/$DST/a6?acl"; echo
 
 请记录请求是被接受、被拒绝，还是被忽略。
 
-## 结果记录表
-
-| 编号 | 测试 | 请求的状态码 | 读回的内容和 AWS 是否一致 | 不带凭证读取的状态码 | 备注 |
-|---|---|---|---|---|---|
-| 1a | 单次上传，带八项内容信息和标签 | | | | |
-| 1b | 多段上传，带八项内容信息和标签 | | | | |
-| 1c | 读一个没有标签的对象的标签 | | | | |
-| 2a | 上传时带预设的访问权限 | | | | |
-| 2b | 上传时带逐条写出的授权 | | | | |
-| 2c | 上传后，用请求头写预设的访问权限 | | | | |
-| 2d | 上传后，用请求头逐条写授权 | | | | |
-| 2e | 上传后，用请求体写另一个对象的名单 | | | | |
-| 2f | 上传后，用请求体写一份写明了「所有人可读」的名单 | | | | |
-| 3a | 请求体里不写对象主人 | | | | |
-| 3b | 源对象属于另一个账户 | | | | |
-| 4a | 自定义元数据的值含中文 | | | | |
-| 4b | 自定义元数据的名字含大写字母 | | | | |
-| 4c | 标签带空格和符号 | | | | |
-| 4d | 写访问权限的请求带校验值请求头 | | | | |
-
 ## 附 1：备份工具实际发出的请求
 
 工具用的是 aws-sdk-go-v2 v1.114.10。下面是 2026-12-24 在进程内的桩服务器上记下的请求，去掉了签名、日期和长度这些每个请求都有的请求头。
@@ -307,13 +351,13 @@ x-amz-checksum-crc32: wzI60A==
 
 ## 附 2：本地 minio 上的结果
 
-作为参照，上面的命令在本地 minio（RELEASE.2025-09-06）上运行过一遍，只有 3b 没有运行，它需要第二个账户。结果是：
+作为参照，脚本和上面的命令都在本地 minio（RELEASE.2025-09-06）上运行过，机器是 macOS。脚本的 3b 只用同一个账户充当第二个账户跑过，没有在 Linux 上跑过。结果是：
 
 - 1a、1b：十个请求头里，HEAD 返回了九个，没有返回 `x-amz-website-redirect-location`；标签个数和标签内容都正确。
 - 1c：返回 200，标签集合是空的。
 - 第 2 组：六种写法都没有生效。2c 返回 501，2d 返回 400，其余返回成功，但读回的名单都只有默认的一条，不带凭证读取都是 403。
 - 3a：请求返回成功，名单没有变化。
-- 4a：返回编码后的值。4b：返回小写的名字。4c：返回解码后的值。4d：请求被接受。
+- 4a：返回编码后的值，再写一次后读回来的值相同。4b：返回小写的名字。4c：返回解码后的值。4d：请求被接受。
 
 ## 依据
 
