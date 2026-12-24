@@ -95,10 +95,11 @@ acl_check() {
   ab=$(req "$E/$1/$2?acl")
   ACLTEXT="GET ?acl $(st "$ab") owner=$(norm "$(acl_owner "$(rbody "$ab")")") grants=[$(grants "$(rbody "$ab")")] anon=$(anon "$E/$1/$2")"
 }
-# acl_result <status code of the request that wrote the permissions>
+# acl_result <status code of the request that wrote the permissions> [<the grants the request asked for>]
+# The second argument defaults to the two grants of tests 2a to 2f and 3a.
 acl_result() {
   GR=$(printf '%s' "$ACLTEXT" | sed -nE 's/.*grants=\[([^]]*)\].*/\1/p')
-  if [ "$1" = 200 ] && [ "$GR" = "A:FULL_CONTROL ALLUSERS:READ" ] && printf '%s' "$ACLTEXT" | grep -q 'anon=200$'; then echo EFFECTIVE
+  if [ "$1" = 200 ] && [ "$GR" = "${2:-A:FULL_CONTROL ALLUSERS:READ}" ] && printf '%s' "$ACLTEXT" | grep -q 'anon=200$'; then echo EFFECTIVE
   elif [ "$1" = 200 ]; then echo NOT_EFFECTIVE
   else echo ERROR; fi
 }
@@ -184,14 +185,14 @@ XML="Content-Type: application/xml"
 r=$(put "$SRC" a1 -H "x-amz-acl: public-read"); acl_check "$SRC" a1
 out "2a ACL by header on the upload (x-amz-acl: public-read) | PUT $(st "$r") | $ACLTEXT" 2a "$(acl_result "$(code "$r")")"
 
-r=$(put "$SRC" a2 -H "$ALL"); acl_check "$SRC" a2
-out "2b ACL by header on the upload (x-amz-grant-read: all users may read) | PUT $(st "$r") | $ACLTEXT" 2b "$(acl_result "$(code "$r")")"
+r=$(put "$SRC" a2 -H "x-amz-grant-full-control: id=\"$A_ID\"" -H "$ALL"); acl_check "$SRC" a2
+out "2b ACL by header on the upload (x-amz-grant-full-control for the owner, x-amz-grant-read for all users) | PUT $(st "$r") | $ACLTEXT" 2b "$(acl_result "$(code "$r")")"
 
 put "$SRC" a3 >/dev/null; r=$(req -X PUT "$E/$SRC/a3?acl" -H "x-amz-acl: public-read"); acl_check "$SRC" a3
 out "2c ACL by header after the upload (PUT ?acl with x-amz-acl: public-read) | PUT ?acl $(st "$r") | $ACLTEXT" 2c "$(acl_result "$(code "$r")")"
 
-put "$SRC" a4 >/dev/null; r=$(req -X PUT "$E/$SRC/a4?acl" -H "$ALL"); acl_check "$SRC" a4
-out "2d ACL by header after the upload (PUT ?acl with x-amz-grant-read: all users may read) | PUT ?acl $(st "$r") | $ACLTEXT" 2d "$(acl_result "$(code "$r")")"
+put "$SRC" a4 >/dev/null; r=$(req -X PUT "$E/$SRC/a4?acl" -H "x-amz-grant-full-control: id=\"$A_ID\"" -H "$ALL"); acl_check "$SRC" a4
+out "2d ACL by header after the upload (PUT ?acl with x-amz-grant-full-control for the owner and x-amz-grant-read for all users) | PUT ?acl $(st "$r") | $ACLTEXT" 2d "$(acl_result "$(code "$r")")"
 
 put "$DST" a5 >/dev/null
 rbody "$(req "$E/$SRC/a1?acl")" > "$TMP/acl.xml"
@@ -202,6 +203,14 @@ printf '%s' "<AccessControlPolicy xmlns=\"http://s3.amazonaws.com/doc/2006-03-01
 put "$DST" a6 >/dev/null
 r=$(req -X PUT "$E/$DST/a6?acl" -H "$XML" --data-binary @"$TMP/acl-all.xml"); acl_check "$DST" a6
 out "2f ACL in the body after the upload (a written-out list: the owner has full control, all users may read) | PUT ?acl $(st "$r") | $ACLTEXT" 2f "$(acl_result "$(code "$r")")"
+
+# 2g: the same grant header on more than one line. The documentation of
+# Amazon S3 shows several grantees in one header, separated by commas (2d),
+# and says nothing about a repeated header. The request asks for three grants:
+# the owner's full control, and read for the owner and for all users.
+put "$SRC" a8 >/dev/null
+r=$(req -X PUT "$E/$SRC/a8?acl" -H "x-amz-grant-full-control: id=\"$A_ID\"" -H "x-amz-grant-read: id=\"$A_ID\"" -H "$ALL"); acl_check "$SRC" a8
+out "2g ACL by header after the upload, with x-amz-grant-read on two lines | PUT ?acl $(st "$r") | $ACLTEXT" 2g "$(acl_result "$(code "$r")" "A:FULL_CONTROL A:READ ALLUSERS:READ")"
 
 # ---- 3
 sed 's#<Owner>.*</Owner>##' "$TMP/acl-all.xml" > "$TMP/acl-noowner.xml"
