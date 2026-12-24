@@ -1,6 +1,6 @@
 # chunked_check_tool 批量扫描与备份 — 测试指南
 
-本指南给执行测试的 AI 使用。先说明三条命令各自做什么、结果写在哪里，再列出要覆盖的测试用例。每个用例都写明准备、操作、期望；期望只用退出码、`run.log` 和结果文件里能看到的东西。对应代码版本：main `932c269`。
+本指南给执行测试的 AI 使用。先说明三条命令各自做什么、结果写在哪里，再列出要覆盖的测试用例。每个用例都写明准备、操作、期望；期望只用退出码、`run.log` 和结果文件里能看到的东西。对应代码版本：main `714246d`。
 
 工具的用途：检查 S3 桶里因 aws-chunked 上传 BUG 而损坏的对象（对象字节里残留分帧格式、签名头或 trailer 标记），列出损坏对象，并能把它们按字节备份到备份桶。
 
@@ -79,7 +79,7 @@ create_backup_bucket: false      # 备份桶不存在时是否自动创建，默
 
 1. 给每个桶把扫描查出的损坏对象行合并成它自己的清单 `backup_list.txt`。所有桶的清单都合并完，才开始备份第一个桶。之后不再读扫描目录。
 2. 逐个桶备份。每个桶开始之前，把整份清单归档上传到它自己的备份桶的 `.backup_lists/` 前缀下。
-3. 备份一个对象：HEAD 取当前的 ETag，和清单行里的 ETag 比较。不一样就把这一行记进 `mismatch.txt`，不备份。一样就把对象按字节传到备份桶，再比较一次两边的 ETag，一样记 `backup_ok.txt`，不一样记 `backup_failed.txt`。请求出错也记 `backup_failed.txt`。工具不检查内容是否损坏，是否损坏在扫描阶段已经判定。
+3. 备份一个对象：HEAD 取当前的 ETag，和清单行里的 ETag 比较。不一样就把这一行记进 `mismatch.txt`，不备份。一样就读源对象的标签（HEAD 报了标签个数才读）和访问权限，把对象按字节传到备份桶，上传时带上源对象的八项内容信息（内容类型、缓存策略等）和标签，再比较一次两边的 ETag，一样就把访问权限原样写到备份对象上、记 `backup_ok.txt`，不一样记 `backup_failed.txt`。请求出错也记 `backup_failed.txt`，`backup_failed.log` 里的 `stage` 说明是哪一步（head、tags、acl、upload、etag、acl_write）。工具不检查内容是否损坏，是否损坏在扫描阶段已经判定。
 
 结果在哪：`backup_output_dir` 加时间戳，如 `backup_out_20261220_110000/`。每个桶一个子目录，里面有：
 
@@ -163,6 +163,8 @@ printf 'bucket-a\x1fsome/key\x1f<32位小写十六进制的ETag>\x1f_unknown\n' 
 
 - 退出码 0。
 - 备份桶里去掉 `.backup_lists/` 前缀后，恰好是那 1 个损坏对象，它的 ETag 和字节与源对象相同（`mc cat` 两边后用 `cmp` 比较）。
+- 备份对象带着源对象的内容信息和标签：用 `mc stat` 看两边，内容信息（Content-Type、Cache-Control、Content-Disposition、Content-Encoding、Content-Language、Expires、Website-Redirect-Location 和 `x-amz-meta-*`）逐项相同；`Date` 是对象的最后修改时间，备份是一次新的上传，两边一定不同，不要比较它。源对象有标签时，备份对象有相同的标签（`mc tag list`）。想在 A2 里看到标签，可以在扫描之后给源对象加上标签再备份，例如 `mc tag set alias/bucket/key "env=prod"`——加标签不改对象的字节和 ETag，不会让这一行变成 mismatch。
+- 访问权限在本地 minio 上看不出来：这版 `mc`（RELEASE.2025-08-13）没有 `acl` 命令，没法用它看；minio 接受写访问权限的请求但不生效（2026-12-24 实测），所以备份对象的访问权限还是 minio 的默认值。备份照常记 `backup_ok.txt`，这不是工具的失败。
 - 桶目录里 `backup_list.txt`、`backup_ok.txt` 各 1 行，`backup_checkpoint.txt` 的内容是 `1`。
 - 备份桶的 `.backup_lists/` 下有 1 份清单，内容与 `backup_list.txt` 相同。
 - `run.log` 最后一行是 `buckets=N ok=N not_ok=0 scan_unfinished=0`。
@@ -319,3 +321,4 @@ grep -a -v $'^bucket-a\x1f' out_<时间戳>/bucket-a/*/corrupted_*.txt | grep -c
 | 补完不需要设置 `output_dir_timestamp: false` | `f10e32a` | A2、B1、C1（都用默认配置） |
 | 备份桶不存在时可以自动创建，由 `create_backup_bucket` 控制，默认关闭 | `feb17e2` | C9、C10、C11 |
 | 一次执行的第一个桶要求所有节点都正常，之后的桶有一个节点正常就继续 | `9acf806` | C12 |
+| 备份对象带上源对象的八项内容信息、标签和访问权限 | `fae8782` | A2 |

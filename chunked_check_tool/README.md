@@ -34,7 +34,7 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_arm64 .
 # -list-file、-check-file、-backup-file、-resume-list、-resume-check、-resume-backup 这六个参数各处理一个桶，必须带 -bkt，结果直接写在 output_dir（备份是 backup_output_dir）下
 ./chunked_check_tool -c config.yaml -bkt mybucket -list-file <list_failed.txt>  # 把上一轮 list_failed.txt 里失败的页重新列一遍
 ./chunked_check_tool -c config.yaml -bkt mybucket -check-file retry.txt   # 重查失败对象（check_failed/mp_check_failed/mismatch 的统一重试入口）
-./chunked_check_tool -c config.yaml -bkt mybucket -backup-file list.txt  # 损坏对象备份，不校验直接中转（见 ## backup-file 模式）
+./chunked_check_tool -c config.yaml -bkt mybucket -backup-file list.txt  # 损坏对象备份，不探测损坏，中转并带上源对象的元数据（见 ## backup-file 模式）
 # 开始一次备份运行，输入是扫描运行的目录：不带 -bkt 时备份所有桶，带了只备份这一个桶
 ./chunked_check_tool -c config.yaml -backup-dir out_<时间戳>
 ./chunked_check_tool -c config.yaml -bkt mybucket -resume-list <目录>  # 只接着扫这一个桶：<目录> 里有它的 list_checkpoint.txt（见「停止与断点续传」）
@@ -55,7 +55,7 @@ GOOS=linux GOARCH=arm64 go build -o chunked_check_arm64 .
 | `-prefix` | 否 | 列举前缀，默认空（整个桶）                                         |
 | `-list-file` | 否 | 断点续跑文件路径（通常是上一轮的 `list_failed.txt`）；与其他文件 flag 互斥。每行格式 `prefix\x1f<marker>`（第一页失败时为单字段 `prefix`），工具按 `(prefix, marker)` 重新 seed 进 BFS 队列，从失败那一页的 marker 续页，避免重复枚举已成功的前几页 |
 | `-check-file` | 否 | 重查文件路径；mixed 格式（`bkt\x1fkey\x1f<etag>` 普通行 / `bkt\x1fkey\x1f<md5>-<partcnt>\x1foff...` 多段行），即 check_failed.txt + mp_check_failed.txt + mismatch.txt 的统一重试载体；需 `is_check=true`。运行时在结果目录里留下清单副本和 checkpoint，被杀后可用 `-resume-check` 续跑（见 `## check-file 模式`） |
-| `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 之后先比 ETag + 中转 + ETag 终验，**不探测损坏**；`-bkt` 那个桶要在配置的 `backup_buckets` 里有备份桶（见 `## backup-file 模式`） |
+| `-backup-file` | 否 | 备份列表文件路径（mixed 格式）；HEAD 之后先比 ETag + 读标签和访问权限 + 中转 + ETag 终验 + 写访问权限，**不探测损坏**；备份对象带上源对象的元数据；`-bkt` 那个桶要在配置的 `backup_buckets` 里有备份桶（见 `## backup-file 模式`） |
 | `-backup-dir` | 否 | 开始一次备份运行：一次扫描运行的输出目录，每个桶要备份的行从它自己的子目录里来，清单全部合并好之后按配置的顺序逐个桶备份。可以和 `-bkt` 一起用，只备份这一个桶。与其他指定文件或目录的参数互斥，不能和 `-prefix` 一起用（前缀只对扫描有意义）。需配置 `backup_output_dir`（见「多个桶的备份与补完」） |
 | `-resume-list` | 否 | 只接着扫 `-bkt` 指定的这一个桶：目录里有它的 `list_checkpoint.txt`（一次扫描运行里是 `<运行目录>/<桶名>`）。结果写进 `output_dir`，所以要接着写进同一个目录时把 `output_dir` 设成它、`output_dir_timestamp` 设成 false。与其他文件 flag 互斥，`-prefix` 必须为空（快照就是扫描范围）。更常用的做法是对整个运行目录用 `-resume-dir`。工具把那一轮没做完的目录重新放进队列：在途的从游标续列，其余的从头列。见下文「停止与断点续传」 |
 | `-resume-dir` | 否 | 补完一次扫描运行或一次备份运行：那次运行的输出目录。扫描运行是不带这些参数启动的运行，或者之前用这个参数补过的运行：每个没做完的桶会接着扫、重试失败的部分，或者从头扫。备份运行是用 `-backup-dir` 启动的运行：每个没做完的桶从行号接着备份，或者把失败的行重试一轮。工具按目录里 `run.log` 的内容分辨是哪一种运行。结果写回这个目录。与其他指定文件或目录的参数互斥，不能和 `-prefix` 一起用（前缀记在运行目录的 `prefix.txt` 里）。可以和 `-bkt` 一起用，只补这一个桶。重复执行到退出码为 0（见「多个桶的扫描与补完」「多个桶的备份与补完」） |
@@ -227,31 +227,45 @@ owner 字段可以没有（结果文件的行就没有），有则不能为空�
     bkt\x1fkey\x1f<md5>                                          # 普通对象（即上一轮 <ownerID>/corrupted_objects.txt 的行）
     bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset0\x1foffset1\x1f...   # 多段对象（corrupted_mp.txt 的行，自带真实 part 边界）
 
-**本模式不做损坏探测**：输入列表是检查阶段的产物（`corrupted_objects.txt` + `corrupted_mp.txt` 跨轮并集），对象是否损坏已在检查阶段判定，备份的职责只是保字节。普通行与多段行一视同仁直接中转。
+**本模式不做损坏探测**：输入列表是检查阶段的产物（`corrupted_objects.txt` + `corrupted_mp.txt` 跨轮并集），对象是否损坏已在检查阶段判定，备份的职责是原样保存对象。普通行与多段行一视同仁直接中转。
+
+备份对象除了字节，还带着源对象的元数据，分三类：
+
+- **八项内容信息**：内容类型、缓存策略、下载时的文件名、内容编码、语言、缓存过期时间、自定义元数据（`x-amz-meta-*`）、网页跳转地址
+- **标签**：上传时用请求头 `x-amz-tagging` 带上
+- **访问权限**（ACL，一张写明哪个账户或哪类用户能对这个对象做什么的名单）：上传之后用 PutObjectAcl 把读到的名单原样写回
+
+存储类型、对象锁、加密设置不带，备份对象用备份桶的默认设置。源对象的 `Content-Encoding` 里带 `aws-chunked` 这一项时，这一项不带到备份对象上：例，源对象是 `gzip,aws-chunked`，备份对象是 `gzip`；源对象只有 `aws-chunked`，备份对象就不带 `Content-Encoding` 这个头。这个值说明当初那个请求是怎么发的，不是内容的编码方式，而备份上传发的是原始字节。
 
 流程：
 
 1. 把输入列表文件复制成本轮结果目录下的 `backup_list.txt`，再把它**流式**上传到备份桶的 `.backup_lists/<原名>_<YYYYMMDD_HHMMSS>.txt`（磁盘直读、不进内存——损坏清单可能有数 GB）。任一步失败都中止，不处理任何对象
-2. 逐对象 HEAD，取对象现在的 ETag 和 Size
-3. ETag 校验（mismatch）：HEAD 的 ETag 和行里的不一样 → 对象在写这一行之后被改写过，现在的不是检查判为损坏的那个。原始行写入 `mismatch.txt`，`mismatch.log` 记行里的 ETag、HEAD 的 ETag 和原因，不中转这个对象。类型对不上只是其中一种。**mismatch 行可喂 `-check-file` 重查当前状态**。这是对输入列表的校验，与第 5 步 ETag 终验失败（`backup_failed.txt`，stage=etag）是两回事
-4. 中转 = 客户端下载再上传（非服务端 copy）：
+2. 逐对象 HEAD，取对象现在的 ETag 和 Size，同时取八项内容信息，并看应答里有没有标签个数 `x-amz-tagging-count`
+3. ETag 校验（mismatch）：HEAD 的 ETag 和行里的不一样 → 对象在写这一行之后被改写过，现在的不是检查判为损坏的那个。原始行写入 `mismatch.txt`，`mismatch.log` 记行里的 ETag、HEAD 的 ETag 和原因，不中转这个对象。类型对不上只是其中一种。**mismatch 行可喂 `-check-file` 重查当前状态**。这是对输入列表的校验，与第 6 步 ETag 终验失败（`backup_failed.txt`，stage=etag）是两回事
+4. 读源对象的标签和访问权限：只在第 2 步看到 `x-amz-tagging-count` 时才读标签（应答里没有这个头就是没有标签，不读）；访问权限留下应答正文的原始字节，一个字节都不改。读不到标签或访问权限（或者访问权限的正文是空的）→ 原始行写入 `backup_failed.txt`，不上传这个对象
+5. 中转 = 客户端下载再上传（非服务端 copy）：上传请求带着第 2 步读到的八项内容信息和第 4 步读到的标签，不带访问权限
    - 普通对象：整对象流式 GET → 单次 PUT，流式转发不缓冲
-   - 多段对象：按行内 offsets 分段，第 i 段 = `[offset_i, offset_{i+1})`，末段到对象末尾；逐段流式 GET → UploadPart，最后 CompleteMultipartUpload
+   - 多段对象：按行内 offsets 分段，第 i 段 = `[offset_i, offset_{i+1})`，末段到对象末尾；逐段流式 GET → UploadPart，最后 CompleteMultipartUpload；八项内容信息和标签写在创建分段上传的那个请求里
    - 目标 key 与源 key 相同，直接放备份桶根
-5. ETag 终验：中转完成后比对目标 ETag 与 HEAD 源 ETag，不一致 → `backup_failed.txt`（坏副本保留在目标桶留证据）。多段对象按原始段边界重新分段上传，字节保真时目标 ETag 与源完全相同（`MD5(各段MD5)-N`），任一段损坏/截断都会被检出
-6. 运行中每隔 `backup_checkpoint_interval_sec`（默认 60 秒）写一次 checkpoint：先把结果文件写到磁盘，再把「清单里这个行号之前的行都已处理完」记进结果目录下的 `backup_checkpoint.txt`；全部做完后再写最后一次。每写成功一次，`run.log` 里有一行 `backup: checkpoint <结果目录>/backup_checkpoint.txt: row N`，N 是这次写进去的行号。进程被杀后用 `-resume-backup` 从这个行号之后接着备份（见下文「备份被中断后的续跑」）
+6. ETag 终验：中转完成后比对目标 ETag 与 HEAD 源 ETag，不一致 → `backup_failed.txt`（坏副本保留在目标桶留证据）。多段对象按原始段边界重新分段上传，字节保真时目标 ETag 与源完全相同（`MD5(各段MD5)-N`），任一段损坏/截断都会被检出
+7. 写访问权限：往备份对象发一次 PutObjectAcl，请求体是第 4 步留下的原始字节。失败 → 原始行写入 `backup_failed.txt`（字节已经在备份桶里，这个对象的访问权限是默认值）
+8. 运行中每隔 `backup_checkpoint_interval_sec`（默认 60 秒）写一次 checkpoint：先把结果文件写到磁盘，再把「清单里这个行号之前的行都已处理完」记进结果目录下的 `backup_checkpoint.txt`；全部做完后再写最后一次。每写成功一次，`run.log` 里有一行 `backup: checkpoint <结果目录>/backup_checkpoint.txt: row N`，N 是这次写进去的行号。进程被杀后用 `-resume-backup` 从这个行号之后接着备份（见下文「备份被中断后的续跑」）
 
 约束与说明：
 
 - 六个文件 flag（`-list-file`/`-check-file`/`-backup-file`/`-resume-list`/`-resume-check`/`-resume-backup`）互斥；配置必须有 `backup_output_dir`，`-bkt` 那个桶必须在 `backup_buckets` 里有备份桶
 - 三个备份结果文件（`backup_ok.txt`/`backup_failed.txt`/`mismatch.txt`）均写入**原始输入行**（`bkt\x1fkey\x1f<etag>` 或 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset…`），与输入文件同构：`backup_failed.txt` 可直接作为 `-backup-file` 输入重试失败对象（行内自带 offsets）；`.log` 文件保持结构化（key + 错误详情）
-- HEAD/中转失败 → 原始输入行写入 `backup_failed.txt`，`backup_failed.log` 记录失败阶段（head/upload/etag）与错误；多段中转失败会 AbortMultipartUpload 清理未完成分片
+- 备份失败（HEAD、读标签、读访问权限、中转、ETag 终验、写访问权限这六步里任何一步）→ 原始输入行写入 `backup_failed.txt`，`backup_failed.log` 记录失败阶段（`stage`）与错误；多段中转失败会 AbortMultipartUpload 清理未完成分片。六个 `stage`：HEAD 失败是 `head`，读标签失败是 `tags`，读访问权限失败（或者应答正文是空的）是 `acl`，中转失败是 `upload`，ETag 终验失败是 `etag`，写访问权限失败是 `acl_write`。`tags` 和 `acl` 都在上传之前，所以读不了标签或访问权限的对象不会在备份桶里留下只备份了一半的对象
+- **不做读回核对**：上传和写访问权限的请求成功就算成功，工具不把备份对象读回来核对；存储有没有把某项信息存上，工具不会发现
+- **别的账户当主人的对象会在某一步进 `backup_failed.txt`**：实测到的是「名单属于别的账户时，私有存储拒绝把它写进备份对象的访问权限」（设计第 10 节 3b：400 `InvalidArgument`，`Invalid id`）。读不到源对象的访问权限时是 `stage=acl`（不备份字节）；读得到、但名单写不进备份对象时是 `stage=acl_write`（字节已经上传）。**没有测过**的两种情况：备份账户不是主人、却同时有读和读访问权限的授权（设计第 12 节第 2 条）；名单的主人是备份账户自己、只有被授权者里有别的账户的编号（设计第 12 节第 3 条）。后一种决定「备份账户自己是主人的对象能不能完整备份」，所以这句话没有实测依据，文档里不写它
+- 覆盖上传会把对象的访问权限重置成默认值（private），所以每次备份（包括重试和续跑）都要重新写访问权限，不能假设备份桶里已有的访问权限还在
+- 自定义元数据的值含非 ASCII 字符时，私有存储读回来的值是双重编码的；工具原样写回，写回后读回是否相同没有测过（现在也不读回核对）
 - 坏行（格式错误/bkt 不匹配）与文件模式一致：写入 `parse_failed.txt` 并跳过
 - **输入文件读不出来时，进程以退出码 1 结束**：读取中途出错（例如某一行超过 1 MiB）时，已读入的行照常备份、汇总照常打印，然后报错退出，错误信息带行号。文件不存在时更早失败，因为复制清单那一步会先打开它
 - 复用 `check_concurrency` 作为备份 worker 数；每个 worker 绑定一个节点、整轮不换，失败的请求不重试——流式中转一旦开始，中途失败（流不可重放）整对象记为失败
 - S3 多段约束：非末段必须 ≥5MB。输入行语义是原始 part 边界（原上传本来合规）；喂入非末段小于 5MB 的行会被 S3 拒绝（EntityTooSmall）→ `backup_failed`
 - `mp.txt`（mode=0 未验证多段、`-check-file` 时 HEAD 的 ETag 和行里不一样的多段对象，或行里的 offsets 放不进对象大小的多段行）**无 offsets，无法自动中转**（ETag 终验对不上），需人工补 part 边界后走 `-check-file`/`-backup-file`；不补直接喂进去，这些行会进 `parse_failed.txt`。mode=1 ETag 解析失败的对象落到根目录 `list_parse_failed.txt`（同样无 offsets，无法自动中转）
-- 观测指标（无 S3 LIST，不显示 `list_*`）：进度行 `[progress] read=X list_failed=… backup_ok=… backup_failed=… backup_mismatch=… get_calls=… get_avg_ms=… (rate=N/s) backup_active=忙/总 nodes_ok=正常/总 q=obj:N`（每 `progress_interval_sec` 一行，见「进度行」）；汇总 `read: X` + `list_failed` + `get_calls` + `backup_ok: N backup_failed: N backup_mismatch: N`
+- 观测指标（无 S3 LIST，不显示 `list_*`）：进度行 `[progress] read=X list_failed=… backup_ok=… backup_failed=… backup_mismatch=… get_calls=… get_avg_ms=… (rate=N/s) backup_active=忙/总 nodes_ok=正常/总 q=obj:N`（每 `progress_interval_sec` 一行，见「进度行」）；汇总 `read: X` + `list_failed` + `get_calls` + `backup_ok: N backup_failed: N backup_mismatch: N`。`get_calls` 和 `get_avg_ms` 恒为 0：这个模式不发探测用的 RangeGet，读标签、读访问权限的请求也不计入
 - **中断恢复**：进程不拦截信号，Ctrl-C / kill 都是立即退出。被杀之后用 `-resume-backup <这一轮的结果目录>` 接着备份，见下文「备份被中断后的续跑」
 
 ### 备份被中断后的续跑（`-resume-backup`）
@@ -296,7 +310,7 @@ owner 字段可以没有（结果文件的行就没有），有则不能为空�
 ├── list_parse_failed.log       # mode=offset 多段 ETag 解析失败结构化诊断（key/owner/size/原始 ETag，不截断）
 ├── backup_ok.txt               # 备份成功的原始输入行（-backup-file 模式）
 ├── backup_failed.txt           # 备份失败的原始输入行（-backup-file 模式；可自喂重试）
-├── backup_failed.log           # 备份失败结构化错误（stage=head/upload/etag）
+├── backup_failed.log           # 备份失败结构化错误（stage=head/tags/acl/upload/etag/acl_write）
 ├── mismatch.txt                # HEAD 的 ETag 和行里不一样的原始行：对象在写这一行之后被改写过（-backup-file 模式；不中转；可直喂 -check-file 重查）
 ├── mismatch.log                # 上一行的结构化诊断：line_is_multipart/line_etag/head_etag/head_size/reason（-backup-file 模式）
 ├── check_list.txt              # check-file 模式本轮的清单：-check-file 时是输入文件的副本，-resume-check 时是上一轮清单里没做完的部分（check-file 模式）
@@ -324,7 +338,7 @@ owner 字段可以没有（结果文件的行就没有），有则不能为空�
 | `check_failed.txt` | 普通对象 RangeGet 失败（状态未知） | 是 | `-check-file check_failed.txt` 重查；确认损坏后再 `-backup-file` |
 | `mp_check_failed.txt` | 多段对象分段 RangeGet 失败（状态未知） | 是 | `-check-file mp_check_failed.txt` 重查 |
 | `mismatch.txt` | 对象在写这一行之后被改写过（HEAD 的 ETag 和行里不一样），这一行已过期 | 是 | `-check-file mismatch.txt` 重查当前状态 |
-| `backup_failed.txt` | 备份中转失败 | 是 | 一个桶自己的备份用 `-backup-file <目录>/backup_failed.txt` 重试；多个桶的备份运行用 `-resume-dir <备份运行目录>`，把失败的行重试一轮 |
+| `backup_failed.txt` | 备份失败（HEAD、读标签、读访问权限、中转、ETag 终验、写访问权限；`backup_failed.log` 的 `stage` 说明是哪一步） | 是 | 一个桶自己的备份用 `-backup-file <目录>/backup_failed.txt` 重试；多个桶的备份运行用 `-resume-dir <备份运行目录>`，把失败的行重试一轮 |
 | `list_parse_failed.txt` | mode=offset 多段 ETag 解析失败（服务端未返回 `internal-list-mp-offset` 或 ETag 格式不合法） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file`（不补就直接喂 `-check-file`，这些行会进 `parse_failed.txt`：行里没有 offsets） |
 | `mp.txt` | 未验证多段（mode=0、`-check-file` 时 HEAD 的 ETag 和行里不一样的多段对象，或行里的 offsets 放不进对象大小的多段行） | 否 | 人工补 part 边界后走 `-check-file`/`-backup-file` |
 
@@ -493,7 +507,7 @@ backup_20261219_150000/
 1. **合并清单**。对配置里的每个桶，把扫描目录里这个桶的损坏对象行合并成它自己的 `backup_list.txt`：按目录名的顺序读 `<扫描目录>/<桶名>/` 下每个 owner 目录里的 `corrupted_objects.txt` 和 `corrupted_mp.txt`，行原样抄过去，不解析、不排序、不去重。例如 ab 在扫描目录里有三个 owner 目录：`owner_a` 的两个文件是 60 行和 4 行，`owner_b` 只有 40 行的 `corrupted_objects.txt`，`_unknown` 有 2 行，合并出来的清单就是 106 行，`_unknown` 的 2 行排在最前面（下划线排在小写字母前面）。某个文件的最后一行没有换行符，说明它是扫描被杀时写了一半的，这一行不抄，在这个桶自己的 `run.log` 里记一行。扫描恢复后又往这个文件写过行的，半行是单独的一条短行，会抄进清单，备份时进 `parse_failed.txt`，它后面的行照常备份。扫描目录里没有这个桶的目录时，清单是空文件。合并时读取出错（某个文件打不开、读不出）：整次运行停下并报错，这时还没有备份任何对象，用 `-backup-dir` 重新开始。
 2. **逐个桶备份**。清单全部合并完才开始备份第一个桶，一个桶做完才开始下一个。每个桶开始时 `run.log` 里记一行 `bucket=<桶名> start`。从第一行 `bucket=X start` 起，这次备份运行不再读扫描目录，之后被杀也不需要它：补完只看备份目录。
 
-备份一个桶的做法和 `-bkt <桶名> -resume-backup <这个桶的目录>` 相同：检查源桶能不能访问 → 把清单归档到这个桶的备份桶（`.backup_lists/backup_list_<时间戳>.txt`）→ 逐行处理（HEAD、比 ETag、中转、比对 ETag）→ 最后一次行号记录。清单是空的桶不备份，也不发任何请求，结果行里的数字都是 0。
+备份一个桶的做法和 `-bkt <桶名> -resume-backup <这个桶的目录>` 相同：检查源桶能不能访问 → 把清单归档到这个桶的备份桶（`.backup_lists/backup_list_<时间戳>.txt`）→ 逐行处理（HEAD、比 ETag、读标签和访问权限、中转、比对 ETag、写访问权限）→ 最后一次行号记录。清单是空的桶不备份，也不发任何请求，结果行里的数字都是 0。
 
 `scan_dir.txt` 只记这次备份的清单来自哪个扫描目录，工具不用它读任何文件。它用在两处：补完时 `run=resume dir=… scan_dir=…` 那一行里的 `scan_dir=` 是它的内容；清单合并完之前被杀的运行不补完、要重新开始，这时 `-resume-dir` 的报错里用它给出重新开始的命令。
 
