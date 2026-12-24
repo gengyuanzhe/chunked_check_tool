@@ -29,18 +29,25 @@ import (
 // Routing:
 //   - HEAD fails                         → backup_failed (stage=head)
 //   - HEAD ETag != the row's ETag        → mismatch (raw line), no relay
+//   - reading the tags fails             → backup_failed (stage=tags)
+//   - reading the access permissions
+//     fails, or the answer is empty      → backup_failed (stage=acl)
 //   - relay error                        → backup_failed (stage=upload)
 //   - dst ETag != src ETag               → backup_failed (stage=etag);
 //     the bad copy stays in the backup
 //     bucket as evidence
+//   - writing the access permissions
+//     onto the copy fails                → backup_failed (stage=acl_write)
 //
 // Handle returns, with the nodeVerdict, what this task's requests said about
 // the worker's node (runWorker): nodeFailed with the request error only when
-// the HEAD or the relay failed because of the node (no answer, or a 5xx); nodeAnswered — with a
+// the HEAD, the tags, the access permissions, the relay or the permission
+// write failed because of the node (no answer, or a 5xx); nodeAnswered — with a
 // nil error — for everything else: a 4xx (the object is gone or the request was refused: the node
 // answered, and the row still lands in backup_failed.txt), a rewritten object
 // (mismatch), a failed ETag verification (the requests succeeded; the copy
-// is bad), and a passed backup. A backup task always opens with a HEAD, so
+// is bad), an empty access-permissions answer (not a request error at all)
+// and a passed backup. A backup task always opens with a HEAD, so
 // there is no nodeUntested here.
 type BackupChecker struct {
 	worker S3API
@@ -54,9 +61,11 @@ func NewBackupChecker(worker S3API, out *Output, stats *Stats, cfg *Config) *Bac
 }
 
 func (c *BackupChecker) Handle(task BackupTask) (nodeVerdict, error) {
-	if head, err := c.worker.HeadObject(context.Background(), task.Key); err != nil {
+	head, err := c.worker.HeadObject(context.Background(), task.Key)
+	if err != nil {
 		return c.fail(task, "head", err)
-	} else if head.ETag != task.ETag {
+	}
+	if head.ETag != task.ETag {
 		// The row names, by its ETag, the object the check judged corrupt.
 		// Another ETag from the HEAD means the object was rewritten since the
 		// row was written: what is there now is not that object, and relaying
@@ -66,33 +75,56 @@ func (c *BackupChecker) Handle(task BackupTask) (nodeVerdict, error) {
 		c.out.WriteMismatchLog(task.Key, task.IsMultipart, task.ETag, head.ETag, head.Size)
 		c.stats.IncrBackupMismatch()
 		return nodeAnswered, nil
-	} else {
-		return c.backup(task, head.ETag, head.Size)
 	}
+	return c.backup(task, head)
 }
 
-// backup relays the object and verifies the destination ETag. The ETag
-// comparison is meaningful because multipart relays re-upload parts split
-// exactly at the input line's original offsets: a byte-faithful relay
+// backup reads what the backup object must carry besides the bytes — the
+// tags (only when the HEAD answer counted any) and the access permissions —
+// relays the object with the content headers and the tags, verifies the
+// destination ETag and then writes the access permissions onto the copy. The
+// ETag comparison is meaningful because multipart relays re-upload parts
+// split exactly at the input line's original offsets: a byte-faithful relay
 // then reproduces the source's md5-of-part-md5s-N ETag (regular objects:
 // plain MD5).
-func (c *BackupChecker) backup(task BackupTask, srcETag string, size int64) (nodeVerdict, error) {
+func (c *BackupChecker) backup(task BackupTask, head ObjectHead) (nodeVerdict, error) {
+	ctx := context.Background()
+	var tags []Tag
+	if head.TagCount != nil {
+		var err error
+		if tags, err = c.worker.GetObjectTagging(ctx, task.Key); err != nil {
+			return c.fail(task, "tags", err)
+		}
+	}
+	acl, err := c.worker.GetObjectACL(ctx, task.Key)
+	if err != nil {
+		return c.fail(task, "acl", err)
+	}
+	if len(acl) == 0 {
+		// Nothing to write back, and an empty body is not a request error:
+		// the node answered, so the verdict is nodeAnswered.
+		c.fail(task, "acl", fmt.Errorf("the source object's access permissions are empty"))
+		return nodeAnswered, nil
+	}
+	meta := uploadMeta(head, tags)
 	var dstETag string
-	var err error
 	if task.IsMultipart {
-		dstETag, err = c.relayMultipart(task, size)
+		dstETag, err = c.relayMultipart(task, head.Size, meta)
 	} else {
-		dstETag, err = c.relayRegular(task.Key, size)
+		dstETag, err = c.relayRegular(task.Key, head.Size, meta)
 	}
 	if err != nil {
 		return c.fail(task, "upload", err)
 	}
-	if dstETag != srcETag {
+	if dstETag != head.ETag {
 		// Not a request error: the relay succeeded, the copy just does not
 		// reproduce the source ETag. It is recorded like any failure, but the
 		// node answered every request, so the verdict is nodeAnswered.
-		c.fail(task, "etag", fmt.Errorf("backup bucket etag %q != source etag %q", dstETag, srcETag))
+		c.fail(task, "etag", fmt.Errorf("backup bucket etag %q != source etag %q", dstETag, head.ETag))
 		return nodeAnswered, nil
+	}
+	if err := c.worker.PutObjectACL(ctx, c.cfg.BackupBucket, task.Key, acl); err != nil {
+		return c.fail(task, "acl_write", err)
 	}
 	c.out.WriteBackupOk(task.RawLine)
 	c.stats.IncrBackupOk()
@@ -101,7 +133,7 @@ func (c *BackupChecker) backup(task BackupTask, srcETag string, size int64) (nod
 
 // relayRegular streams the whole object through one PUT. size==0 skips the
 // download (empty body).
-func (c *BackupChecker) relayRegular(key string, size int64) (string, error) {
+func (c *BackupChecker) relayRegular(key string, size int64, meta UploadMeta) (string, error) {
 	var r io.Reader = strings.NewReader("")
 	if size > 0 {
 		rc, err := c.worker.DownloadRange(context.Background(), key, 0, size)
@@ -111,7 +143,7 @@ func (c *BackupChecker) relayRegular(key string, size int64) (string, error) {
 		defer rc.Close()
 		r = rc
 	}
-	return c.worker.PutObjectStream(context.Background(), c.cfg.BackupBucket, key, r, size, UploadMeta{})
+	return c.worker.PutObjectStream(context.Background(), c.cfg.BackupBucket, key, r, size, meta)
 }
 
 // relayMultipart re-uploads the object as multipart parts split at the
@@ -119,9 +151,9 @@ func (c *BackupChecker) relayRegular(key string, size int64) (string, error) {
 // part runs to the object end. Parts are streamed (download reader piped
 // straight into the part upload — no per-part buffering). Any failure
 // aborts the in-progress upload so no partial object lingers.
-func (c *BackupChecker) relayMultipart(task BackupTask, size int64) (string, error) {
+func (c *BackupChecker) relayMultipart(task BackupTask, size int64, meta UploadMeta) (string, error) {
 	dst := c.cfg.BackupBucket
-	uploadID, err := c.worker.CreateMultipart(context.Background(), dst, task.Key, UploadMeta{})
+	uploadID, err := c.worker.CreateMultipart(context.Background(), dst, task.Key, meta)
 	if err != nil {
 		return "", err
 	}

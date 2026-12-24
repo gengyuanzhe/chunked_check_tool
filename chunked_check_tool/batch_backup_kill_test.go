@@ -57,6 +57,7 @@ type batchBackupKillS3 struct {
 	mu      sync.Mutex
 	relayed map[string]map[string]string // backup bucket → relayed object → content
 	gets    map[string]int               // "<bucket>/<key>" → GETs of the source object
+	aclPuts map[string]string            // "<bucket>/<key>" → the body of its PUT ?acl
 	held    string                       // the "<bucket>/<key>" whose GET waits; "" holds nothing
 	holding bool
 	unblock chan struct{} // closed by endHold; hold makes a new one
@@ -65,7 +66,8 @@ type batchBackupKillS3 struct {
 func newBatchBackupKillS3(t *testing.T) *batchBackupKillS3 {
 	t.Helper()
 	f := &batchBackupKillS3{
-		objects: map[string]map[string]string{}, relayed: map[string]map[string]string{}, gets: map[string]int{},
+		objects: map[string]map[string]string{}, relayed: map[string]map[string]string{},
+		gets: map[string]int{}, aclPuts: map[string]string{},
 		unblock: make(chan struct{}),
 	}
 	for _, bucket := range []string{"ab", "cd"} {
@@ -96,11 +98,14 @@ func (f *batchBackupKillS3) handle(w http.ResponseWriter, r *http.Request) {
 		body, _ = io.ReadAll(r.Body)
 	}
 	bucket, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	// The access permissions and the tags of an object are not its bytes:
+	// such a request is neither counted as a download nor held.
+	sub := subresourceRequest(r)
 	f.mu.Lock()
-	if r.Method == "GET" {
+	if r.Method == "GET" && !sub {
 		f.gets[bucket+"/"+key]++
 	}
-	held := r.Method == "GET" && f.held == bucket+"/"+key
+	held := r.Method == "GET" && !sub && f.held == bucket+"/"+key
 	unblock := f.unblock
 	if held {
 		f.holding = true
@@ -119,6 +124,17 @@ func (f *batchBackupKillS3) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch {
+	case r.Method == "GET" && sub:
+		// A source object's access permissions or its tags.
+		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Query().Has("acl") {
+			io.WriteString(w, aclXML)
+		} else {
+			io.WriteString(w, `<Tagging><TagSet/></Tagging>`)
+		}
+	case r.Method == "PUT" && r.URL.Query().Has("acl"):
+		f.aclPuts[bucket+"/"+key] = string(body)
+		w.WriteHeader(http.StatusOK)
 	case f.relayed[bucket] != nil && r.Method == "PUT":
 		content := string(decodePutBody(r, body))
 		if !strings.HasPrefix(key, ".backup_lists/") {

@@ -2,14 +2,19 @@
 package main
 
 import (
+	"bytes"
 	"crypto/md5"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
 // corruptBody matches chunkSigRe (64-hex signature + CRLF), like the
@@ -279,6 +284,9 @@ func TestBackupCheckerMismatchLogsHeadETag(t *testing.T) {
 	if len(f.Puts) != 0 {
 		t.Errorf("puts = %+v, want none (mismatch never relays)", f.Puts)
 	}
+	if want := []string{"head", "head"}; !reflect.DeepEqual(f.Seq, want) {
+		t.Errorf("requests = %v, want %v: a mismatch reads neither the tags nor the access permissions", f.Seq, want)
+	}
 }
 
 func TestBackupCheckerHeadErrorFails(t *testing.T) {
@@ -393,5 +401,250 @@ func TestBackupCheckerStatsSnapshot(t *testing.T) {
 	if snap.BackupOk != 2 || snap.BackupMismatch != 1 || snap.BackupFailed != 0 {
 		t.Errorf("backup stats = ok:%d failed:%d mismatch:%d, want 2/0/1",
 			snap.BackupOk, snap.BackupFailed, snap.BackupMismatch)
+	}
+}
+
+// srcACL is the source object's access permissions as a storage writes
+// them: an XML declaration, newlines and a comment.
+var srcACL = []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<!-- the source object's grants -->
+<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Owner><ID>owner-id</ID><DisplayName>owner</DisplayName></Owner>
+  <AccessControlList>
+    <Grant>
+      <Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser"><ID>other-id</ID></Grantee>
+      <Permission>READ</Permission>
+    </Grant>
+  </AccessControlList>
+</AccessControlPolicy>
+`)
+
+// srcTags are the source object's tags.
+var srcTags = []Tag{{Key: "env", Value: "prod"}, {Key: "owner", Value: "team-a"}}
+
+// metaHead is the HEAD answer of an object that carries content
+// information, one user-metadata entry and tagCount tags (nil: the answer
+// has no x-amz-tagging-count).
+func metaHead(etag string, size int64, tagCount *int32) HeadInfo {
+	return HeadInfo{ETag: etag, Size: size, Meta: ObjectHead{
+		ContentType:             "image/jpeg",
+		CacheControl:            "max-age=3600",
+		ContentDisposition:      `attachment; filename="a.jpg"`,
+		ContentEncoding:         "gzip",
+		ContentLanguage:         "zh-CN",
+		Expires:                 "Wed, 21 Oct 2026 07:28:00 GMT",
+		WebsiteRedirectLocation: "/index.html",
+		Metadata:                map[string]string{"batch": "20261220"},
+		TagCount:                tagCount,
+	}}
+}
+
+// metaFake is a FakeS3 whose object k1 has the HEAD answer head, the tags
+// of srcTags and the access permissions of srcACL.
+func metaFake(head HeadInfo, body []byte) *FakeS3 {
+	return &FakeS3{
+		Heads:       map[string]HeadInfo{"k1": head},
+		RelayBodies: map[string][]byte{"k1": body},
+		Tags:        map[string][]Tag{"k1": srcTags},
+		ACLs:        map[string][]byte{"k1": srcACL},
+	}
+}
+
+// TestBackupCheckerCarriesTheMetadataOntoTheBackupObject — a regular object
+// is backed up with the content headers and tags of its HEAD answer and
+// tags, and the source's access permissions are written onto the copy.
+func TestBackupCheckerCarriesTheMetadataOntoTheBackupObject(t *testing.T) {
+	content := []byte("hello backup world")
+	head := metaHead(md5Hex(content), int64(len(content)), aws.Int32(2))
+	f := metaFake(head, content)
+	c, dir, flush := newBackupTestEnv(t, f)
+
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	if want := []string{"head", "tagging", "acl", "put", "putacl"}; !reflect.DeepEqual(f.Seq, want) {
+		t.Errorf("requests = %v, want %v", f.Seq, want)
+	}
+	if want := uploadMeta(head.Meta, srcTags); !reflect.DeepEqual(f.Puts[0].Meta, want) {
+		t.Errorf("the upload carried %+v, want %+v", f.Puts[0].Meta, want)
+	}
+	if len(f.ACLPuts) != 1 {
+		t.Fatalf("acl puts = %+v, want exactly one", f.ACLPuts)
+	}
+	if got := f.ACLPuts[0]; got.Bucket != "dstbucket" || got.Key != "k1" || !bytes.Equal(got.XML, srcACL) {
+		t.Errorf("acl put = %+v, want dstbucket/k1 with the source's bytes %q", got, srcACL)
+	}
+	if got := readBackupFile(t, dir, "backup_ok.txt"); got != "mybucket|k1\n" {
+		t.Errorf("backup_ok.txt = %q, want %q", got, "mybucket|k1\n")
+	}
+}
+
+// TestBackupCheckerMultipartCarriesTheMetadataAndWritesTheACLAfterComplete —
+// a multipart object carries the content headers and tags on the request
+// that creates the upload, and its access permissions are written only once
+// every part is uploaded and the upload is completed.
+func TestBackupCheckerMultipartCarriesTheMetadataAndWritesTheACLAfterComplete(t *testing.T) {
+	srcETag := multipartETag(relayParts())
+	head := metaHead(srcETag, int64(len(relayBody)), aws.Int32(2))
+	f := metaFake(head, relayBody)
+	c, _, flush := newBackupTestEnv(t, f)
+
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1|2|0|5", ETag: srcETag, IsMultipart: true, Offsets: []int64{0, 5}})
+	flush()
+
+	if want := []string{"head", "tagging", "acl", "create", "part", "part", "complete", "putacl"}; !reflect.DeepEqual(f.Seq, want) {
+		t.Errorf("requests = %v, want %v", f.Seq, want)
+	}
+	if want := uploadMeta(head.Meta, srcTags); !reflect.DeepEqual(f.Creates[0].Meta, want) {
+		t.Errorf("the upload carried %+v, want %+v", f.Creates[0].Meta, want)
+	}
+	if len(f.ACLPuts) != 1 {
+		t.Errorf("acl puts = %+v, want exactly one", f.ACLPuts)
+	}
+}
+
+// TestBackupCheckerDoesNotReadTagsWithoutATagCount — a HEAD answer without
+// x-amz-tagging-count means the object has no tags: they are not read.
+func TestBackupCheckerDoesNotReadTagsWithoutATagCount(t *testing.T) {
+	content := []byte("hello backup world")
+	f := metaFake(metaHead(md5Hex(content), int64(len(content)), nil), content)
+	c, _, flush := newBackupTestEnv(t, f)
+
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	if want := []string{"head", "acl", "put", "putacl"}; !reflect.DeepEqual(f.Seq, want) {
+		t.Errorf("requests = %v, want %v", f.Seq, want)
+	}
+}
+
+// TestBackupCheckerReadsTagsWhenTheCountIsZero — a tag count of 0 is still a
+// count: the tags are read, and an empty set leaves x-amz-tagging off.
+func TestBackupCheckerReadsTagsWhenTheCountIsZero(t *testing.T) {
+	content := []byte("hello backup world")
+	f := metaFake(metaHead(md5Hex(content), int64(len(content)), aws.Int32(0)), content)
+	f.Tags = nil
+	c, _, flush := newBackupTestEnv(t, f)
+
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	if !slices.Contains(f.Seq, "tagging") {
+		t.Errorf("requests = %v, want the tags to be read", f.Seq)
+	}
+	if got := f.Puts[0].Meta.Tagging; got != "" {
+		t.Errorf("the upload carried x-amz-tagging %q, want none", got)
+	}
+}
+
+// TestBackupCheckerTaggingFailureFailsBeforeAnyUpload — the tags of an
+// object that cannot be read fail the row before a byte is uploaded.
+func TestBackupCheckerTaggingFailureFailsBeforeAnyUpload(t *testing.T) {
+	content := []byte("hello backup world")
+	f := metaFake(metaHead(md5Hex(content), int64(len(content)), aws.Int32(2)), content)
+	f.TagErr = fakeS3Err(403, "AccessDenied", "", "")
+	c, dir, flush := newBackupTestEnv(t, f)
+
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	if got := readBackupFile(t, dir, "backup_failed.txt"); got != "mybucket|k1\n" {
+		t.Errorf("backup_failed.txt = %q", got)
+	}
+	if logContent := readBackupFile(t, dir, "backup_failed.log"); !strings.Contains(logContent, "stage=tags") {
+		t.Errorf("backup_failed.log missing stage=tags: %q", logContent)
+	}
+	if want := []string{"head", "tagging"}; !reflect.DeepEqual(f.Seq, want) {
+		t.Errorf("requests = %v, want %v", f.Seq, want)
+	}
+}
+
+// TestBackupCheckerACLFailureFailsBeforeAnyUpload — the access permissions
+// of an object that cannot be read fail the row before a byte is uploaded.
+func TestBackupCheckerACLFailureFailsBeforeAnyUpload(t *testing.T) {
+	content := []byte("hello backup world")
+	f := metaFake(metaHead(md5Hex(content), int64(len(content)), nil), content)
+	f.ACLErr = fakeS3Err(403, "AccessDenied", "", "")
+	c, dir, flush := newBackupTestEnv(t, f)
+
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	if logContent := readBackupFile(t, dir, "backup_failed.log"); !strings.Contains(logContent, "stage=acl") {
+		t.Errorf("backup_failed.log missing stage=acl: %q", logContent)
+	}
+	if want := []string{"head", "acl"}; !reflect.DeepEqual(f.Seq, want) {
+		t.Errorf("requests = %v, want %v", f.Seq, want)
+	}
+}
+
+// TestBackupCheckerEmptyACLBodyFailsBeforeAnyUpload — an empty
+// access-permissions answer is not something to write back: the row fails
+// before a byte is uploaded, and the node is not blamed for it.
+func TestBackupCheckerEmptyACLBodyFailsBeforeAnyUpload(t *testing.T) {
+	content := []byte("hello backup world")
+	f := metaFake(metaHead(md5Hex(content), int64(len(content)), nil), content)
+	f.ACLs = map[string][]byte{"k1": {}}
+	c, dir, flush := newBackupTestEnv(t, f)
+
+	verdict, err := c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	if verdict != nodeAnswered || err != nil {
+		t.Errorf("Handle returned %v, %v, want nodeAnswered, nil", verdict, err)
+	}
+	if logContent := readBackupFile(t, dir, "backup_failed.log"); !strings.Contains(logContent, "stage=acl") {
+		t.Errorf("backup_failed.log missing stage=acl: %q", logContent)
+	}
+	if want := []string{"head", "acl"}; !reflect.DeepEqual(f.Seq, want) {
+		t.Errorf("requests = %v, want %v", f.Seq, want)
+	}
+}
+
+// TestBackupCheckerPutACLFailureFailsTheRow — the bytes are in the backup
+// bucket, but writing the access permissions onto them failed: the row is a
+// failure.
+func TestBackupCheckerPutACLFailureFailsTheRow(t *testing.T) {
+	content := []byte("hello backup world")
+	f := metaFake(metaHead(md5Hex(content), int64(len(content)), aws.Int32(2)), content)
+	f.PutACLErr = fakeS3Err(500, "InternalError", "", "")
+	c, dir, flush := newBackupTestEnv(t, f)
+
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	if got := readBackupFile(t, dir, "backup_failed.txt"); got != "mybucket|k1\n" {
+		t.Errorf("backup_failed.txt = %q", got)
+	}
+	if logContent := readBackupFile(t, dir, "backup_failed.log"); !strings.Contains(logContent, "stage=acl_write") {
+		t.Errorf("backup_failed.log missing stage=acl_write: %q", logContent)
+	}
+	if len(f.Seq) == 0 || f.Seq[len(f.Seq)-1] != "putacl" {
+		t.Errorf("requests = %v, want the last one to be putacl", f.Seq)
+	}
+	if len(f.Puts) != 1 {
+		t.Errorf("puts = %d, want 1 (the bytes are already in the backup bucket)", len(f.Puts))
+	}
+}
+
+// TestBackupCheckerETagMismatchWritesNoACL — a copy whose ETag does not
+// reproduce the source's is a failed row: no access permissions are written
+// onto it.
+func TestBackupCheckerETagMismatchWritesNoACL(t *testing.T) {
+	content := []byte("hello backup world")
+	const bogus = "00000000000000000000000000000000"
+	f := metaFake(metaHead(bogus, int64(len(content)), aws.Int32(2)), content)
+	c, dir, flush := newBackupTestEnv(t, f)
+
+	// The row carries the bogus source ETag, so the object is relayed; what
+	// the relay reproduces is then compared against it.
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: bogus})
+	flush()
+
+	if slices.Contains(f.Seq, "putacl") {
+		t.Errorf("requests = %v, want no putacl", f.Seq)
+	}
+	if logContent := readBackupFile(t, dir, "backup_failed.log"); !strings.Contains(logContent, "stage=etag") {
+		t.Errorf("backup_failed.log missing stage=etag: %q", logContent)
 	}
 }

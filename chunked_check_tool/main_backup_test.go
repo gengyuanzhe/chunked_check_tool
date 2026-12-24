@@ -18,6 +18,31 @@ import (
 	"time"
 )
 
+// aclXML is what the fake S3s answer for a source object's GET ?acl: a
+// policy with an XML declaration, newlines and a comment, so a backup that
+// writes the answer's bytes back unchanged can be told apart from one that
+// rebuilds them.
+const aclXML = `<?xml version="1.0" encoding="UTF-8"?>
+<!-- the source object's grants -->
+<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Owner><ID>owner-id</ID><DisplayName>owner</DisplayName></Owner>
+  <AccessControlList>
+    <Grant>
+      <Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser"><ID>other-id</ID></Grantee>
+      <Permission>READ</Permission>
+    </Grant>
+  </AccessControlList>
+</AccessControlPolicy>
+`
+
+// subresourceRequest reports whether the request asks for an object's access
+// permissions or its tags instead of its bytes. Such a request is neither an
+// object download nor something a test holds.
+func subresourceRequest(r *http.Request) bool {
+	q := r.URL.Query()
+	return q.Has("acl") || q.Has("tagging")
+}
+
 // fakeBackupObject is a source object in fakeBackupS3Server's srcbucket.
 type fakeBackupObject struct {
 	ETag    string // quotes stripped
@@ -40,6 +65,7 @@ type fakeBackupS3Server struct {
 	listPuts  []string          // .backup_lists/ archive keys
 	relayed   map[string][]byte // completed dst objects (regular + multipart)
 	relayETag map[string]string
+	aclPuts   map[string]string // dst object → the body of its PUT ?acl
 	aborted   []string
 	// heldKey/unblock: the GET of heldKey, if any, waits for unblock (see
 	// holdGET); isHolding is true while it does.
@@ -66,6 +92,7 @@ func newFakeBackupS3Server(t *testing.T) *fakeBackupS3Server {
 		uploads:      map[string]map[int][]byte{},
 		relayed:      map[string][]byte{},
 		relayETag:    map[string]string{},
+		aclPuts:      map[string]string{},
 		bucketExists: true,
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
@@ -105,7 +132,7 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	// A held GET waits here, outside the lock, until the test releases it.
 	f.mu.Lock()
-	held, unblock := r.Method == "GET" && f.heldKey != "" && r.URL.Path == "/srcbucket/"+f.heldKey, f.unblock
+	held, unblock := r.Method == "GET" && !subresourceRequest(r) && f.heldKey != "" && r.URL.Path == "/srcbucket/"+f.heldKey, f.unblock
 	f.mu.Unlock()
 	if held {
 		f.mu.Lock()
@@ -158,6 +185,19 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"`+obj.ETag+`"`)
 		w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
 		w.Header().Set("Content-Length", strconv.Itoa(len(obj.Content)))
+		w.WriteHeader(200)
+
+	case r.Method == "GET" && strings.HasPrefix(path, "/srcbucket/") && q.Has("acl"):
+		// The source object's access permissions.
+		w.Header().Set("Content-Type", "application/xml")
+		io.WriteString(w, aclXML)
+
+	case r.Method == "GET" && strings.HasPrefix(path, "/srcbucket/") && q.Has("tagging"):
+		w.Header().Set("Content-Type", "application/xml")
+		io.WriteString(w, `<Tagging><TagSet/></Tagging>`)
+
+	case r.Method == "PUT" && strings.HasPrefix(path, "/dstbucket/") && q.Has("acl"):
+		f.aclPuts[strings.TrimPrefix(path, "/dstbucket/")] = string(reqBody)
 		w.WriteHeader(200)
 
 	case r.Method == "GET" && strings.HasPrefix(path, "/srcbucket/"):
@@ -426,6 +466,51 @@ func TestRunBackupFileEndToEnd(t *testing.T) {
 	}
 	if len(f.aborted) != 0 {
 		t.Errorf("aborted = %v, want none on the happy path", f.aborted)
+	}
+}
+
+// TestRunBackupFileWritesTheSourceACLOntoTheBackupObject — a backed-up object
+// carries the source object's access permissions: the body the backup
+// bucket's PUT ?acl receives is the answer the source bucket's GET ?acl gave,
+// byte for byte.
+func TestRunBackupFileWritesTheSourceACLOntoTheBackupObject(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+
+	regContent := []byte("plain regular object body")
+	f.objects["reg1"] = fakeBackupObject{ETag: md5Hex(regContent), Content: regContent}
+
+	host := strings.TrimPrefix(f.srv.URL, "http://")
+	dir := t.TempDir()
+
+	cfgPath := filepath.Join(dir, "cfg.yaml")
+	cfgContent := "endpoints:\n  - " + host + "\n" +
+		"scheme: http\naccounts:\n  - ak: test\n    sk: test\n    buckets: [srcbucket]\n" +
+		"list_concurrency: 2\ncheck_concurrency: 2\n" +
+		"output_dir: " + dir + "\nbackup_output_dir: " + dir + "\n" +
+		"backup_buckets: {srcbucket: dstbucket}\nmax_keys: 1000\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg = cfg.forBucket("srcbucket")
+
+	backupPath := filepath.Join(dir, "list.txt")
+	reg1Row := "srcbucket\x1freg1\x1f" + f.objects["reg1"].ETag
+	if err := os.WriteFile(backupPath, []byte(reg1Row+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := run(cfg, "srcbucket", "", "", "", backupPath, "", &buf); err != nil {
+		t.Fatalf("run returned err: %v", err)
+	}
+
+	assertFileContent(t, cfg.BackupOutputDir, "backup_ok.txt", reg1Row+"\n")
+	if got := f.aclPuts["reg1"]; got != aclXML {
+		t.Errorf("the access permissions put on the backup object = %q; want the source object's answer %q", got, aclXML)
 	}
 }
 

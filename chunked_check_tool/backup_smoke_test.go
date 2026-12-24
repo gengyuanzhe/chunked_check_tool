@@ -3,19 +3,26 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 // TestBackupRelayRealS3 drives the full -backup-file relay against a real
-// S3 endpoint: seeds four object flavors (regular corrupt/clean, multipart
-// corrupt/clean), runs the backup, and verifies the ETag-gated routing
-// plus byte-identical relays in the destination bucket.
+// S3 endpoint: seeds five objects (regular corrupt/clean, multipart
+// corrupt/clean, and one carrying content headers, user metadata and tags),
+// runs the backup, and verifies the ETag-gated routing, byte-identical
+// relays and the carried metadata in the destination bucket.
 //
 // Skipped unless S3_ENDPOINT is set:
 //
@@ -43,9 +50,31 @@ func TestBackupRelayRealS3(t *testing.T) {
 	env.putMultipart(t, srcBkt, "mp-corrupt", mpPart1Corrupt, mpPart2)
 	env.putMultipart(t, srcBkt, "mp-clean", mpPart1Clean, mpPart2)
 
+	// A fifth object carrying content headers, user metadata and tags (one
+	// with a space): what the backup object must carry besides its bytes.
+	metaKey := "reg-meta"
+	_, err := env.client.PutObject(context.Background(), &s3.PutObjectInput{
+		Bucket:                  aws.String(srcBkt),
+		Key:                     aws.String(metaKey),
+		Body:                    bytes.NewReader(regClean),
+		ContentLength:           aws.Int64(int64(len(regClean))),
+		ContentType:             aws.String("image/jpeg"),
+		CacheControl:            aws.String("max-age=3600"),
+		ContentDisposition:      aws.String(`attachment; filename="a.jpg"`),
+		ContentEncoding:         aws.String("x-test"),
+		ContentLanguage:         aws.String("zh-CN"),
+		Expires:                 aws.Time(time.Date(2026, 10, 21, 7, 28, 0, 0, time.UTC)),
+		WebsiteRedirectLocation: aws.String("/index.html"),
+		Metadata:                map[string]string{"batch": "20261220"},
+		Tagging:                 aws.String("env=team%20a&owner=team-a"),
+	})
+	if err != nil {
+		t.Fatalf("put %s/%s: %v", srcBkt, metaKey, err)
+	}
+
 	// Source ETags for the post-run comparison.
 	srcETags := map[string]string{}
-	for _, k := range []string{"reg-corrupt", "reg-clean", "mp-corrupt", "mp-clean"} {
+	for _, k := range []string{"reg-corrupt", "reg-clean", "mp-corrupt", "mp-clean", metaKey} {
 		srcETags[k] = env.headETag(t, srcBkt, k)
 	}
 
@@ -74,6 +103,7 @@ func TestBackupRelayRealS3(t *testing.T) {
 	list := strings.Join([]string{
 		reg("reg-corrupt", srcETags["reg-corrupt"]),
 		reg("reg-clean", srcETags["reg-clean"]),
+		reg(metaKey, srcETags[metaKey]),
 		mp("mp-corrupt", srcETags["mp-corrupt"], 0, partSize),
 		mp("mp-clean", srcETags["mp-clean"], 0, partSize),
 		// a regular row for a multipart object → mismatch
@@ -120,6 +150,7 @@ func TestBackupRelayRealS3(t *testing.T) {
 		}
 	}
 	assertLines("backup_ok.txt", reg("reg-corrupt", srcETags["reg-corrupt"]), reg("reg-clean", srcETags["reg-clean"]),
+		reg(metaKey, srcETags[metaKey]),
 		mp("mp-corrupt", srcETags["mp-corrupt"], 0, partSize), mp("mp-clean", srcETags["mp-clean"], 0, partSize))
 	assertLines("mismatch.txt", reg("mp-clean", srcETags["reg-clean"]))
 	// Malformed input lines route to parse_failed (invariant 4a), not
@@ -130,19 +161,71 @@ func TestBackupRelayRealS3(t *testing.T) {
 		t.Errorf("backup_failed.txt not empty: %s", data)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "backup_ok: 4 backup_failed: 0 backup_mismatch: 1") {
+	if !strings.Contains(out, "backup_ok: 5 backup_failed: 0 backup_mismatch: 1") {
 		dumpResults()
 		t.Errorf("summary line wrong")
 	}
 
 	// Destination objects: ETag equal to source and bytes identical.
-	for _, k := range []string{"reg-corrupt", "reg-clean", "mp-corrupt", "mp-clean"} {
+	for _, k := range []string{"reg-corrupt", "reg-clean", "mp-corrupt", "mp-clean", metaKey} {
 		if got := env.headETag(t, dstBkt, k); got != srcETags[k] {
 			t.Errorf("dst etag %s = %q, src %q", k, got, srcETags[k])
 		}
 		if dst, want := env.getObject(t, dstBkt, k), env.getObject(t, srcBkt, k); !bytes.Equal(dst, want) {
 			t.Errorf("relayed %s differs from source (%d vs %d bytes)", k, len(dst), len(want))
 		}
+	}
+
+	// The backup object carries the source object's content headers, user
+	// metadata and tags, not only its bytes.
+	srcClient := NewS3Client(env.client, srcBkt, nil, &Config{})
+	dstClient := NewS3Client(env.client, dstBkt, nil, &Config{})
+	ctx := context.Background()
+	srcHead, err := srcClient.HeadObject(ctx, metaKey)
+	if err != nil {
+		t.Fatalf("head source %s: %v", metaKey, err)
+	}
+	dstHead, err := dstClient.HeadObject(ctx, metaKey)
+	if err != nil {
+		t.Fatalf("head backup %s: %v", metaKey, err)
+	}
+	for _, f := range []struct {
+		name      string
+		got, want string
+	}{
+		{"ContentType", dstHead.ContentType, srcHead.ContentType},
+		{"CacheControl", dstHead.CacheControl, srcHead.CacheControl},
+		{"ContentDisposition", dstHead.ContentDisposition, srcHead.ContentDisposition},
+		{"ContentEncoding", dstHead.ContentEncoding, srcHead.ContentEncoding},
+		{"ContentLanguage", dstHead.ContentLanguage, srcHead.ContentLanguage},
+		{"Expires", dstHead.Expires, srcHead.Expires},
+		{"WebsiteRedirectLocation", dstHead.WebsiteRedirectLocation, srcHead.WebsiteRedirectLocation},
+	} {
+		if f.got != f.want {
+			t.Errorf("backup %s = %q, source %q", f.name, f.got, f.want)
+		}
+	}
+	if fmt.Sprint(dstHead.Metadata) != fmt.Sprint(srcHead.Metadata) {
+		t.Errorf("backup metadata = %v, source %v", dstHead.Metadata, srcHead.Metadata)
+	}
+	// The seed took: without this, the comparisons above could hold on two
+	// empty answers.
+	if srcHead.ContentType != "image/jpeg" || len(srcHead.Metadata) != 1 || srcHead.Metadata["batch"] != "20261220" {
+		t.Errorf("source content type %q / metadata %v, want image/jpeg / map[batch:20261220]", srcHead.ContentType, srcHead.Metadata)
+	}
+	srcTags, err := srcClient.GetObjectTagging(ctx, metaKey)
+	if err != nil {
+		t.Fatalf("tags of source %s: %v", metaKey, err)
+	}
+	dstTags, err := dstClient.GetObjectTagging(ctx, metaKey)
+	if err != nil {
+		t.Fatalf("tags of backup %s: %v", metaKey, err)
+	}
+	if want := []Tag{{Key: "env", Value: "team a"}, {Key: "owner", Value: "team-a"}}; !slices.Equal(srcTags, want) {
+		t.Errorf("source tags = %v, want %v (the seed did not take)", srcTags, want)
+	}
+	if !slices.Equal(dstTags, srcTags) {
+		t.Errorf("backup tags = %v, source %v", dstTags, srcTags)
 	}
 
 	// The list archive landed under .backup_lists/.

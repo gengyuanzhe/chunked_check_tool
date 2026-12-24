@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,7 +38,7 @@ import (
 
 const (
 	backupKillRows       = 60 // rows in the list
-	backupKillHeldRow    = 31 // its GET is never answered while the run is held
+	backupKillHeldRow    = 31 // while the run is held, its GET (or, in the ACL test, its permission write) is never answered
 	backupKillMissingRow = 29 // not in the source bucket: its row fails with HEAD 404
 )
 
@@ -52,21 +53,25 @@ type backupKillS3 struct {
 	body string
 	etag string
 
-	mu      sync.Mutex
-	hold    bool              // while set, the GET of the held row never answers
-	holding bool              // a GET of the held row is being held right now
-	gets    map[string]int    // source object → GETs so far
-	puts    map[string]string // backup object → content (the list archives are not objects)
+	mu         sync.Mutex
+	hold       bool              // while set, the GET of the held row never answers
+	holding    bool              // a GET of the held row is being held right now
+	holdACL    bool              // while set, the PUT ?acl of the held row never answers
+	aclHolding bool              // the PUT ?acl of the held row is being held right now
+	gets       map[string]int    // source object → GETs so far
+	puts       map[string]string // backup object → content (the list archives are not objects)
+	aclPuts    map[string]string // backup object → the body of its PUT ?acl
 }
 
 func newBackupKillS3(t *testing.T) *backupKillS3 {
 	t.Helper()
 	body := strings.Repeat("backup kill test body ", 32)
 	f := &backupKillS3{
-		body: body,
-		etag: md5Hex([]byte(body)),
-		gets: map[string]int{},
-		puts: map[string]string{},
+		body:    body,
+		etag:    md5Hex([]byte(body)),
+		gets:    map[string]int{},
+		puts:    map[string]string{},
+		aclPuts: map[string]string{},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
@@ -85,6 +90,20 @@ func (f *backupKillS3) isHolding() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.holding
+}
+
+// setHoldACL makes the fake hold the PUT ?acl of the held row, the way
+// setHold holds its GET.
+func (f *backupKillS3) setHoldACL(hold bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.holdACL = hold
+}
+
+func (f *backupKillS3) isHoldingACL() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.aclHolding
 }
 
 // downloads returns how often each source object was downloaded so far.
@@ -109,6 +128,14 @@ func (f *backupKillS3) backups() map[string]string {
 	return objects
 }
 
+// aclPutsOf returns the body of every PUT ?acl the backup bucket received,
+// by object.
+func (f *backupKillS3) aclPutsOf() map[string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return maps.Clone(f.aclPuts)
+}
+
 func (f *backupKillS3) handle(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.RawQuery == "location=":
@@ -127,6 +154,36 @@ func (f *backupKillS3) handle(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"`+f.etag+`"`)
 		w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
 		w.Header().Set("Content-Length", strconv.Itoa(len(f.body)))
+		w.WriteHeader(200)
+
+	case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/srcbucket/") && r.URL.Query().Has("acl"):
+		// The source object's access permissions: not a download, so it is
+		// neither counted nor held.
+		w.Header().Set("Content-Type", "application/xml")
+		io.WriteString(w, aclXML)
+
+	case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/srcbucket/") && r.URL.Query().Has("tagging"):
+		w.Header().Set("Content-Type", "application/xml")
+		io.WriteString(w, `<Tagging><TagSet/></Tagging>`)
+
+	case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/dstbucket/") && r.URL.Query().Has("acl"):
+		reqBody, _ := io.ReadAll(r.Body)
+		key := strings.TrimPrefix(r.URL.Path, "/dstbucket/")
+		f.mu.Lock()
+		hold := f.holdACL && key == backupKillKey(backupKillHeldRow)
+		if hold {
+			f.aclHolding = true
+		}
+		f.mu.Unlock()
+		if hold {
+			// Held until the process that asked for it is killed; nothing is
+			// recorded, the backup bucket never got the permissions.
+			<-r.Context().Done()
+			return
+		}
+		f.mu.Lock()
+		f.aclPuts[key] = string(reqBody)
+		f.mu.Unlock()
 		w.WriteHeader(200)
 
 	case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/srcbucket/"):
@@ -275,6 +332,93 @@ func heldAndCheckpointed(t *testing.T, f *backupKillS3, r *killRound, checkpoint
 		return true
 	}
 	return f.isHolding() && strings.Contains(r.output(), checkpointLine+strconv.Itoa(done)+"\n")
+}
+
+// aclHeldAndCheckpointed is heldAndCheckpointed for a run held on the
+// PUT ?acl of the held row: its bytes are in the backup bucket, its access
+// permissions are not.
+func aclHeldAndCheckpointed(t *testing.T, f *backupKillS3, r *killRound, checkpointLine string, done int) bool {
+	if row := checkpointRowAbove(r.output(), checkpointLine, done); row > 0 {
+		t.Errorf("a checkpoint names row %d while the access permissions of row %d are still being written: a row was reported handled before its result was on disk", row, backupKillHeldRow)
+		return true
+	}
+	return f.isHoldingACL() && strings.Contains(r.output(), checkpointLine+strconv.Itoa(done)+"\n")
+}
+
+// TestBackupRunKilledBeforeTheACLIsWrittenResumesAndWritesIt — the tool runs
+// as a real process: a backup is SIGKILLed while the access permissions of
+// row 31 are being written, after its bytes reached the backup bucket. The
+// killed run's checkpoint names row 30; the resumed run writes those access
+// permissions and records the row.
+func TestBackupRunKilledBeforeTheACLIsWrittenResumesAndWritesIt(t *testing.T) {
+	if testing.Short() {
+		t.Skip("it starts and kills a real process; run without -short")
+	}
+	work := t.TempDir()
+	outDir := filepath.Join(work, "out")
+	f := newBackupKillS3(t)
+	cfgPath := filepath.Join(work, "cfg.yaml")
+	writeBackupKillConfig(t, cfgPath, f.host(), outDir)
+
+	row := func(n int) string { return "srcbucket\x1f" + backupKillKey(n) + "\x1f" + f.etag }
+	var list strings.Builder
+	for n := 1; n <= backupKillRows; n++ {
+		list.WriteString(row(n))
+		list.WriteByte('\n')
+	}
+	input := filepath.Join(work, "list.txt")
+	if err := os.WriteFile(input, []byte(list.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. A fresh backup, killed once its checkpoint has passed row 30 while
+	// the PUT ?acl of row 31 is still held.
+	const done = backupKillHeldRow - 1
+	checkpointLine := "backup: checkpoint " + filepath.Join(outDir, backupCheckpointName) + ": row "
+	f.setHoldACL(true)
+	first := startBackupRound(t, work, "first", "-c", cfgPath, "-bkt", "srcbucket", "-backup-file", input)
+	waitUntil(t, first, "the fake to hold the access permissions of row 31 and the checkpoint line for row 30", func() bool {
+		return aclHeldAndCheckpointed(t, f, first, checkpointLine, done)
+	})
+	if err := first.cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill the first run: %v", err)
+	}
+	<-first.done
+	if ws, ok := first.state.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+		t.Errorf("the first run ended with %s; want death by SIGKILL", first.exitDescription())
+	}
+	if strings.Contains(first.output(), "=== summary ===") {
+		t.Errorf("the first run printed a summary although it was killed:\n%s", first.output())
+	}
+
+	// What the killed run left behind: the bytes of row 31 are in the backup
+	// bucket, its access permissions were never written, and its row is not
+	// recorded as backed up.
+	heldKey := backupKillKey(backupKillHeldRow)
+	if got := f.backups()[heldKey]; got != f.body {
+		t.Errorf("the backup bucket holds %d bytes of %s; want the %d bytes of the source object", len(got), heldKey, len(f.body))
+	}
+	if _, ok := f.aclPutsOf()[heldKey]; ok {
+		t.Errorf("the backup bucket received access permissions for %s, which the killed run never wrote", heldKey)
+	}
+	if fileHasLine(t, filepath.Join(outDir, "backup_ok.txt"), row(backupKillHeldRow)) {
+		t.Errorf("backup_ok.txt has a line for row %d, whose access permissions were never written", backupKillHeldRow)
+	}
+	assertFileContent(t, outDir, backupCheckpointName, "30\n")
+
+	// 2. The resumed run goes on from row 31 and finishes it.
+	f.setHoldACL(false)
+	second := startBackupRound(t, work, "second", "-c", cfgPath, "-bkt", "srcbucket", "-resume-backup", outDir)
+	waitExit(t, second)
+	if second.waitErr != nil {
+		t.Fatalf("the resumed run ended with %s. Its output:\n%s", second.exitDescription(), second.output())
+	}
+	if got := f.aclPutsOf()[heldKey]; got != aclXML {
+		t.Errorf("the access permissions put on %s = %q; want the source object's answer %q", heldKey, got, aclXML)
+	}
+	if !fileHasLine(t, filepath.Join(outDir, "backup_ok.txt"), row(backupKillHeldRow)) {
+		t.Errorf("backup_ok.txt has no line for row %d after the resumed run", backupKillHeldRow)
+	}
 }
 
 // TestBackupRunSurvivesKillAndResumesToEnd — the tool runs as a real

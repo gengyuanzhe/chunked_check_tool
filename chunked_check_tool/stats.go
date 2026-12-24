@@ -219,8 +219,9 @@ func writeSummary(w io.Writer, snap StatsSnapshot, mode RunMode) {
 	case ModeCheckFile, ModeBackup:
 		fmt.Fprintf(w, "read: %d total_sec: %.2f\n", snap.ReadLines, snap.TotalSec)
 		fmt.Fprintf(w, "list_failed: %d\n", snap.ListFailed)
-		// get_calls stays: verification goes through RangeGetAt (and HEAD
-		// for the file check modes).
+		// get_calls counts the probe reads only (RangeGet/RangeGetAt):
+		// backup mode never probes, so it stays 0 there — the relay's
+		// downloads and the tag and access-permission reads are not counted.
 		fmt.Fprintf(w, "get_calls: %d\n", snap.GetCalls)
 		switch mode {
 		case ModeCheckFile:

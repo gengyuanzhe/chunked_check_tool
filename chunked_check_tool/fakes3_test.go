@@ -104,6 +104,11 @@ type FakeS3 struct {
 	ACLErr    error
 	ACLPuts   []FakeACLPut
 	PutACLErr error
+
+	// Seq records, in order, the name of every request the fake answered:
+	// "head", "tagging", "acl", "put", "create", "part", "complete",
+	// "putacl". A request that fails is recorded too.
+	Seq []string
 }
 
 // defaultACL is what FakeS3 answers for a key it has no ACLs entry for: the
@@ -180,6 +185,7 @@ func (f *FakeS3) RangeGetAt(ctx context.Context, key string, offset, length int6
 }
 
 func (f *FakeS3) HeadObject(ctx context.Context, key string) (ObjectHead, error) {
+	f.Seq = append(f.Seq, "head")
 	if f.HeadErr != nil {
 		return ObjectHead{}, f.HeadErr
 	}
@@ -225,6 +231,7 @@ func (f *FakeS3) recordPut(bucket, key string, r io.Reader, meta UploadMeta) (st
 }
 
 func (f *FakeS3) PutObjectStream(ctx context.Context, bucket, key string, r io.Reader, size int64, meta UploadMeta) (string, error) {
+	f.Seq = append(f.Seq, "put")
 	return f.recordPut(bucket, key, r, meta)
 }
 
@@ -240,6 +247,7 @@ func (f *FakeS3) PutObjectLocal(ctx context.Context, bucket, key, path string) (
 }
 
 func (f *FakeS3) CreateMultipart(ctx context.Context, bucket, key string, meta UploadMeta) (string, error) {
+	f.Seq = append(f.Seq, "create")
 	f.Creates = append(f.Creates, FakeCreateCall{Bucket: bucket, Key: key, Meta: meta})
 	if f.CreateErr != nil {
 		return "", f.CreateErr
@@ -254,6 +262,7 @@ func (f *FakeS3) CreateMultipart(ctx context.Context, bucket, key string, meta U
 }
 
 func (f *FakeS3) UploadPart(ctx context.Context, bucket, key, uploadID string, partNum int, r io.Reader, size int64) (string, error) {
+	f.Seq = append(f.Seq, "part")
 	if f.UploadErr != nil {
 		return "", f.UploadErr
 	}
@@ -270,6 +279,7 @@ func (f *FakeS3) UploadPart(ctx context.Context, bucket, key, uploadID string, p
 }
 
 func (f *FakeS3) CompleteMultipart(ctx context.Context, bucket, key, uploadID string, parts []UploadedPart) (string, error) {
+	f.Seq = append(f.Seq, "complete")
 	if f.CompleteErr != nil {
 		return "", f.CompleteErr
 	}
@@ -298,6 +308,7 @@ func (f *FakeS3) AbortMultipart(ctx context.Context, bucket, key, uploadID strin
 }
 
 func (f *FakeS3) GetObjectTagging(ctx context.Context, key string) ([]Tag, error) {
+	f.Seq = append(f.Seq, "tagging")
 	if f.TagErr != nil {
 		return nil, f.TagErr
 	}
@@ -305,6 +316,7 @@ func (f *FakeS3) GetObjectTagging(ctx context.Context, key string) ([]Tag, error
 }
 
 func (f *FakeS3) GetObjectACL(ctx context.Context, key string) ([]byte, error) {
+	f.Seq = append(f.Seq, "acl")
 	if f.ACLErr != nil {
 		return nil, f.ACLErr
 	}
@@ -315,6 +327,7 @@ func (f *FakeS3) GetObjectACL(ctx context.Context, key string) ([]byte, error) {
 }
 
 func (f *FakeS3) PutObjectACL(ctx context.Context, bucket, key string, acl []byte) error {
+	f.Seq = append(f.Seq, "putacl")
 	f.ACLPuts = append(f.ACLPuts, FakeACLPut{Bucket: bucket, Key: key, XML: acl})
 	return f.PutACLErr
 }

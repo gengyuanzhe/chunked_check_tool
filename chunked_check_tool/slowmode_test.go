@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
 // captureLogs routes the log package's output into a buffer for the length
@@ -809,8 +811,9 @@ func TestRunCheckWorkerCountsAFailedMultipartObjectOnce(t *testing.T) {
 
 // TestBackupCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode —
 // the verdict and the error Handle returns are exactly what drives the
-// worker's slow mode: nodeFailed with the request error only when the HEAD
-// or the relay failed because of the node (a 5xx, or no answer). A 4xx — a
+// worker's slow mode: nodeFailed with the request error only when the HEAD,
+// the tags, the access permissions or the relay failed because of the node
+// (a 5xx, or no answer). A 4xx — a
 // 404 or a 403, of the HEAD or of the relay's download — still lands the row
 // in backup_failed.txt but the node answered (nodeAnswered, nil); a rewritten
 // object (mismatch) and a copy
@@ -883,6 +886,99 @@ func TestBackupCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *te
 			// The row carries the bogus source ETag so the relay happens; the
 			// copy's real MD5 then disagrees with it.
 			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: "00000000000000000000000000000000"},
+			wantVerdict: nodeAnswered,
+			file:        "backup_failed.txt",
+		},
+		{
+			name: "tags: no answer",
+			f: &FakeS3{
+				Heads:  map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body)), Meta: ObjectHead{TagCount: aws.Int32(1)}}},
+				TagErr: errors.New("dial tcp: connection refused"),
+			},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
+		},
+		{
+			name: "tags 503 SlowDown",
+			f: &FakeS3{
+				Heads:  map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body)), Meta: ObjectHead{TagCount: aws.Int32(1)}}},
+				TagErr: fakeS3Err(503, "SlowDown", "", ""),
+			},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
+		},
+		{
+			name: "tags 403 AccessDenied",
+			f: &FakeS3{
+				Heads:  map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body)), Meta: ObjectHead{TagCount: aws.Int32(1)}}},
+				TagErr: fakeS3Err(403, "AccessDenied", "", ""),
+			},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeAnswered,
+			file:        "backup_failed.txt",
+		},
+		{
+			name: "acl: no answer",
+			f: &FakeS3{
+				Heads:  map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body))}},
+				ACLErr: errors.New("dial tcp: connection refused"),
+			},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
+		},
+		{
+			name: "acl 503 SlowDown",
+			f: &FakeS3{
+				Heads:  map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body))}},
+				ACLErr: fakeS3Err(503, "SlowDown", "", ""),
+			},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
+		},
+		{
+			name: "acl 403 AccessDenied",
+			f: &FakeS3{
+				Heads:  map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body))}},
+				ACLErr: fakeS3Err(403, "AccessDenied", "", ""),
+			},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeAnswered,
+			file:        "backup_failed.txt",
+		},
+		{
+			name: "acl write: no answer",
+			f: &FakeS3{
+				Heads:       map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body))}},
+				RelayBodies: map[string][]byte{"obj": body},
+				PutACLErr:   errors.New("dial tcp: connection refused"),
+			},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
+		},
+		{
+			name: "acl write 503 SlowDown",
+			f: &FakeS3{
+				Heads:       map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body))}},
+				RelayBodies: map[string][]byte{"obj": body},
+				PutACLErr:   fakeS3Err(503, "SlowDown", "", ""),
+			},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
+		},
+		{
+			name: "acl write 400 InvalidArgument",
+			f: &FakeS3{
+				Heads:       map[string]HeadInfo{"obj": {ETag: md5Hex(body), Size: int64(len(body))}},
+				RelayBodies: map[string][]byte{"obj": body},
+				PutACLErr:   fakeS3Err(400, "InvalidArgument", "", ""),
+			},
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
 			wantVerdict: nodeAnswered,
 			file:        "backup_failed.txt",
 		},

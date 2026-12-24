@@ -252,6 +252,7 @@ type batchBackupS3 struct {
 	relayed      map[string]map[string]string // backup bucket → the objects relayed into it, key → content
 	listPuts     map[string][]string          // backup bucket → the archive keys
 	downloads    map[string]int               // "<bucket>/<key>" → GETs
+	aclPuts      map[string]string            // "<bucket>/<key>" → the body of its PUT ?acl
 	requests     int                          // every request but the ?location= probe
 	// held is the "<bucket>/<key>" whose GET waits for endHold; holding is
 	// true while it does.
@@ -267,6 +268,7 @@ func newBatchBackupS3(t *testing.T, objects map[string]map[string]string, backup
 		refusePut: map[string]bool{}, missing: map[string]bool{}, aks: map[string][]string{},
 		absent: map[string]bool{}, refuseCreate: map[string]bool{},
 		relayed: map[string]map[string]string{}, listPuts: map[string][]string{}, downloads: map[string]int{},
+		aclPuts: map[string]string{},
 		unblock: make(chan struct{}),
 	}
 	for _, b := range backups {
@@ -296,12 +298,15 @@ func (f *batchBackupS3) handle(w http.ResponseWriter, r *http.Request) {
 		body, _ = io.ReadAll(r.Body)
 	}
 	bucket, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	// The access permissions and the tags of an object are not its bytes:
+	// such a request is not a download and is never held.
+	sub := subresourceRequest(r)
 	f.mu.Lock()
 	f.requests++
 	if ak := signedWith(r); ak != "" {
 		f.aks[bucket] = append(f.aks[bucket], ak)
 	}
-	held := r.Method == "GET" && f.held != "" && f.held == bucket+"/"+key
+	held := r.Method == "GET" && !sub && f.held != "" && f.held == bucket+"/"+key
 	if held {
 		f.holding = true
 	}
@@ -316,6 +321,17 @@ func (f *batchBackupS3) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch {
+	case r.Method == "GET" && sub:
+		// A source object's access permissions or its tags.
+		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Query().Has("acl") {
+			io.WriteString(w, aclXML)
+		} else {
+			io.WriteString(w, `<Tagging><TagSet/></Tagging>`)
+		}
+	case r.Method == "PUT" && r.URL.Query().Has("acl"):
+		f.aclPuts[bucket+"/"+key] = string(body)
+		w.WriteHeader(http.StatusOK)
 	case r.Method == "PUT" && key == "":
 		// Creating the bucket.
 		if f.refuseCreate[bucket] {
