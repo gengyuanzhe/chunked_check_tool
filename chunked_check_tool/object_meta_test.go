@@ -84,4 +84,30 @@ func TestUploadMeta(t *testing.T) {
 			t.Errorf("uploadMeta with Content-Encoding %q = %q, want %q", c.in, got, c.want)
 		}
 	}
+
+	// Every other header the upload carries is the HEAD answer's value as it
+	// is, commas and the spaces around them included.
+	const list = "first, second,  third"
+	for _, f := range []struct {
+		name string
+		set  func(*ObjectHead, string)
+		read func(UploadMeta) string
+	}{
+		{"ContentType", func(h *ObjectHead, v string) { h.ContentType = v }, func(m UploadMeta) string { return m.ContentType }},
+		{"CacheControl", func(h *ObjectHead, v string) { h.CacheControl = v }, func(m UploadMeta) string { return m.CacheControl }},
+		{"ContentDisposition", func(h *ObjectHead, v string) { h.ContentDisposition = v }, func(m UploadMeta) string { return m.ContentDisposition }},
+		{"ContentLanguage", func(h *ObjectHead, v string) { h.ContentLanguage = v }, func(m UploadMeta) string { return m.ContentLanguage }},
+		{"Expires", func(h *ObjectHead, v string) { h.Expires = v }, func(m UploadMeta) string { return m.Expires }},
+		{"WebsiteRedirectLocation", func(h *ObjectHead, v string) { h.WebsiteRedirectLocation = v }, func(m UploadMeta) string { return m.WebsiteRedirectLocation }},
+	} {
+		h := ObjectHead{}
+		f.set(&h, list)
+		if got := f.read(uploadMeta(h, nil)); got != list {
+			t.Errorf("%s = %q, want the HEAD answer's value %q", f.name, got, list)
+		}
+	}
+	h := ObjectHead{Metadata: map[string]string{"note": list}}
+	if got := uploadMeta(h, nil).Metadata["note"]; got != list {
+		t.Errorf("user metadata note = %q, want the HEAD answer's value %q", got, list)
+	}
 }

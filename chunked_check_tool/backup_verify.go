@@ -83,24 +83,26 @@ func verifyUserMetadata(want, got map[string]string) error {
 
 // verifyTags compares the tags as name-to-value maps: the order does not
 // matter, a missing, extra or different pair does.
+// verifyTags compares the tags as lists of name-value pairs: the order does
+// not matter, a missing, extra or different pair does. A name that appears
+// twice is compared pair by pair.
 func verifyTags(want, got []Tag) error {
 	if len(want) == len(got) {
-		byName := make(map[string]string, len(want))
-		for _, t := range want {
-			byName[t.Key] = t.Value
-		}
-		same := true
-		for _, t := range got {
-			if v, ok := byName[t.Key]; !ok || v != t.Value {
-				same = false
-				break
-			}
-		}
-		if same {
+		as, bs := slices.Clone(want), slices.Clone(got)
+		slices.SortFunc(as, compareTags)
+		slices.SortFunc(bs, compareTags)
+		if slices.Equal(as, bs) {
 			return nil
 		}
 	}
 	return &verifyMismatch{what: "tags", source: tagList(want), backup: tagList(got)}
+}
+
+func compareTags(a, b Tag) int {
+	if c := strings.Compare(a.Key, b.Key); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Value, b.Value)
 }
 
 func tagList(tags []Tag) string {

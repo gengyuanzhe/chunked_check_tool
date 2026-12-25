@@ -104,6 +104,7 @@ func TestVerifyTagsIgnoresOrder(t *testing.T) {
 	}{
 		{"the same pairs in another order", tags, []Tag{{Key: "owner", Value: "team a"}, {Key: "env", Value: "prod"}}, false},
 		{"none on both sides", nil, nil, false},
+		{"the same name twice, in another order", []Tag{{Key: "k", Value: "a"}, {Key: "k", Value: "b"}}, []Tag{{Key: "k", Value: "b"}, {Key: "k", Value: "a"}}, false},
 		{"a pair the backup object lacks", tags, tags[:1], true},
 		{"a pair the upload did not carry", tags[:1], tags, true},
 		{"a different value", tags, []Tag{{Key: "env", Value: "staging"}, {Key: "owner", Value: "team a"}}, true},
