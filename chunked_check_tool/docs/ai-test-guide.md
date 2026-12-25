@@ -165,6 +165,7 @@ printf 'bucket-a\x1fsome/key\x1f<32位小写十六进制的ETag>\x1f_unknown\n' 
 - 备份桶里去掉 `.backup_lists/` 前缀后，恰好是那 1 个损坏对象，它的 ETag 和字节与源对象相同（`mc cat` 两边后用 `cmp` 比较）。
 - 备份对象带着源对象的内容信息和标签：用 `mc stat` 看两边，内容信息（Content-Type、Cache-Control、Content-Disposition、Content-Encoding、Content-Language、Expires、Website-Redirect-Location 和 `x-amz-meta-*`）逐项相同；`Date` 是对象的最后修改时间，备份是一次新的上传，两边一定不同，不要比较它。源对象有标签时，备份对象有相同的标签（`mc tag list`）。想在 A2 里看到标签，可以在扫描之后给源对象加上标签再备份，例如 `mc tag set alias/bucket/key "env=prod"`——加标签不改对象的字节和 ETag，不会让这一行变成 mismatch。
 - 访问权限在本地 minio 上看不出来：这版 `mc`（RELEASE.2025-08-13）没有 `acl` 命令，没法用它看；minio 接受写访问权限的请求但不生效（2026-12-24 实测），所以备份对象的访问权限还是 minio 的默认值。备份照常记 `backup_ok.txt`，这不是工具的失败。
+- 工具在写完访问权限之后把备份对象的元数据读回来核对（`verify_backup_metadata` 默认开）：内容信息、标签、访问权限都对得上才写 `backup_ok.txt`；对不上的行在 `backup_failed.txt` 里，`backup_failed.log` 里是 `stage=verify`。本地 minio 上访问权限两边都是 minio 的默认值，所以照样通过。这条核对没有在私有存储上跑过：在私有存储上第一次备份时先拿一个小清单试，看 `backup_failed.log` 里有没有 `stage=verify`。
 - 桶目录里 `backup_list.txt`、`backup_ok.txt` 各 1 行，`backup_checkpoint.txt` 的内容是 `1`。
 - 备份桶的 `.backup_lists/` 下有 1 份清单，内容与 `backup_list.txt` 相同。
 - `run.log` 最后一行是 `buckets=N ok=N not_ok=0 scan_unfinished=0`。

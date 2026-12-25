@@ -112,6 +112,7 @@ backup_buckets:                     # 源桶名: 备份桶名，每个源桶配�
   bucket1: bucket1_backup
   bucket2: bucket2_backup
 create_backup_bucket: false            # 备份桶不存在时是否自动创建，默认不创建
+verify_backup_metadata: true         # 备份后是否读回核对备份对象的元数据，默认开
 ```
 
 | 字段 | 默认 | 说明 |
@@ -166,6 +167,7 @@ create_backup_bucket: false            # 备份桶不存在时是否自动创建
 | `output_ch_capacity` | `1024` | output writer channel 容量（每个结果/处理文件一个 channel）；0 走默认 |
 | `backup_buckets` | 空 | 源桶名到备份桶名的映射（`源桶名: 备份桶名`），每个源桶的对象写进它自己的备份桶；备份时必填。备份开始前检查整份映射：`accounts` 里的两个桶不能映射到同一个备份桶，备份桶不能是 `accounts` 里的桶；值为空的条目、源桶不在 `accounts` 里的条目不检查。`-bkt` 的桶在这里没有条目时，`-backup-file`、`-resume-backup` 启动时报用法错误，备份运行里这个桶记 `not_backed_up`（见「多个桶的备份与补完」）。配置里不再读 `backup_bucket` 这个键 |
 | `create_backup_bucket` | `false` | 备份开始前，备份桶不存在时是否自动创建。开启后，每次备份开始之前（单桶的 `-backup-file`、`-resume-backup`，备份运行和它的补完）先检查每个要写入的备份桶：存储回答桶不存在（404）就创建它，用源桶所属账户的密钥，`run.log` 里记一行 `bucket=X backup bucket Y was not there and was created`。存储拒绝时整次备份停下，不写任何文件。`backup_buckets` 里没有备份桶的桶不创建，照旧记 `not_backed_up`。关闭时行为不变 |
+| `verify_backup_metadata` | `true` | 备份一个对象时，写完访问权限之后是否把备份对象的八项内容信息、标签和访问权限读回来、和上传时带过去的值比（见「backup-file 模式」流程第 8 步）。默认开；写 `false` 关掉，这三次读都不发 |
 
 ## check-file 模式
 
@@ -249,17 +251,19 @@ owner 字段可以没有（结果文件的行就没有），有则不能为空�
    - 目标 key 与源 key 相同，直接放备份桶根
 6. ETag 终验：中转完成后比对目标 ETag 与 HEAD 源 ETag，不一致 → `backup_failed.txt`（坏副本保留在目标桶留证据）。多段对象按原始段边界重新分段上传，字节保真时目标 ETag 与源完全相同（`MD5(各段MD5)-N`），任一段损坏/截断都会被检出
 7. 写访问权限：往备份对象发一次 PutObjectAcl，请求体是第 4 步留下的原始字节。失败 → 原始行写入 `backup_failed.txt`（字节已经在备份桶里，这个对象的访问权限是默认值）
-8. 运行中每隔 `backup_checkpoint_interval_sec`（默认 60 秒）写一次 checkpoint：先把结果文件写到磁盘，再把「清单里这个行号之前的行都已处理完」记进结果目录下的 `backup_checkpoint.txt`；全部做完后再写最后一次。每写成功一次，`run.log` 里有一行 `backup: checkpoint <结果目录>/backup_checkpoint.txt: row N`，N 是这次写进去的行号。进程被杀后用 `-resume-backup` 从这个行号之后接着备份（见下文「备份被中断后的续跑」）
+8. 读回核对（`verify_backup_metadata`，默认开）：用绑在备份桶上的客户端把备份对象读回来比——HEAD 一次；第 2 步看到标签个数时 `GET ?tagging` 一次；`GET ?acl` 一次。八项内容信息里上传时非空的七项备份对象上必须相同（上传时为空的项不比，存储补的默认值不算错），内容编码和上传时的值比（去掉 `aws-chunked` 之后的那一份），自定义元数据整张表必须相同；标签按「名字到值」比、不看顺序；访问权限先比原始字节，不同再比解析出来的结构（Owner 的 ID、每条授权的类型、ID、URI、邮箱和权限，不看顺序，不比显示名）。对不上或者读失败 → 原始行写入 `backup_failed.txt`，`backup_failed.log` 的 `stage` 是 `verify`，日志写明哪一项、两边的值；备份对象留在备份桶里。关掉这个开关时这一步不做，每个对象少两到三次请求
+9. 运行中每隔 `backup_checkpoint_interval_sec`（默认 60 秒）写一次 checkpoint：先把结果文件写到磁盘，再把「清单里这个行号之前的行都已处理完」记进结果目录下的 `backup_checkpoint.txt`；全部做完后再写最后一次。每写成功一次，`run.log` 里有一行 `backup: checkpoint <结果目录>/backup_checkpoint.txt: row N`，N 是这次写进去的行号。进程被杀后用 `-resume-backup` 从这个行号之后接着备份（见下文「备份被中断后的续跑」）
 
 约束与说明：
 
 - 六个文件 flag（`-list-file`/`-check-file`/`-backup-file`/`-resume-list`/`-resume-check`/`-resume-backup`）互斥；配置必须有 `backup_output_dir`，`-bkt` 那个桶必须在 `backup_buckets` 里有备份桶
 - 三个备份结果文件（`backup_ok.txt`/`backup_failed.txt`/`mismatch.txt`）均写入**原始输入行**（`bkt\x1fkey\x1f<etag>` 或 `bkt\x1fkey\x1f<md5>-<partcnt>\x1foffset…`），与输入文件同构：`backup_failed.txt` 可直接作为 `-backup-file` 输入重试失败对象（行内自带 offsets）；`.log` 文件保持结构化（key + 错误详情）
-- 备份失败（HEAD、读标签、读访问权限、中转、ETag 终验、写访问权限这六步里任何一步）→ 原始输入行写入 `backup_failed.txt`，`backup_failed.log` 记录失败阶段（`stage`）与错误；多段中转失败会 AbortMultipartUpload 清理未完成分片。六个 `stage`：HEAD 失败是 `head`，读标签失败是 `tags`，读访问权限失败（或者应答正文是空的）是 `acl`，中转失败是 `upload`，ETag 终验失败是 `etag`，写访问权限失败是 `acl_write`。`tags` 和 `acl` 都在上传之前，所以读不了标签或访问权限的对象不会在备份桶里留下只备份了一半的对象
-- **不做读回核对**：上传和写访问权限的请求成功就算成功，工具不把备份对象读回来核对；存储有没有把某项信息存上，工具不会发现
+- 备份失败（HEAD、读标签、读访问权限、中转、ETag 终验、写访问权限、读回核对这七步里任何一步）→ 原始输入行写入 `backup_failed.txt`，`backup_failed.log` 记录失败阶段（`stage`）与错误；多段中转失败会 AbortMultipartUpload 清理未完成分片。七个 `stage`：HEAD 失败是 `head`，读标签失败是 `tags`，读访问权限失败（或者应答正文是空的）是 `acl`，中转失败是 `upload`，ETag 终验失败是 `etag`，写访问权限失败是 `acl_write`，读回核对对不上或读备份对象出错是 `verify`。`tags` 和 `acl` 都在上传之前，所以读不了标签或访问权限的对象不会在备份桶里留下只备份了一半的对象
+- **读回核对默认开**（`verify_backup_metadata`）：见流程第 8 步，存储有没有把某项信息存上，读回来比一次就知道；关掉这个开关时和从前一样，上传和写访问权限的请求成功就算成功
+- **读回核对没有在私有存储上跑过**：第一次在私有存储上备份时先拿一个小清单试，看 `backup_failed.log` 里有没有 `stage=verify`。可能出现的差异：非 ASCII 自定义元数据原样写回再读回不同；存储给备份对象生成的访问权限名单和源对象的那一份写法不同、结构比较也对不上；存储改写了 `Expires` 的格式，或不返回网页跳转地址；存储刚写完就读，读到的是旧值（这类行重试一次会通过）。差异不会悄悄过去：对不上的行不进 `backup_ok.txt`。要临时关掉核对，在配置里写 `verify_backup_metadata: false`
 - **别的账户当主人的对象会在某一步进 `backup_failed.txt`**：实测到的是「名单属于别的账户时，私有存储拒绝把它写进备份对象的访问权限」（设计第 10 节 3b：400 `InvalidArgument`，`Invalid id`）。读不到源对象的访问权限时是 `stage=acl`（不备份字节）；读得到、但名单写不进备份对象时是 `stage=acl_write`（字节已经上传）。**没有测过**的两种情况：备份账户不是主人、却同时有读和读访问权限的授权（设计第 12 节第 2 条）；名单的主人是备份账户自己、只有被授权者里有别的账户的编号（设计第 12 节第 3 条）。后一种决定「备份账户自己是主人的对象能不能完整备份」，所以这句话没有实测依据，文档里不写它
 - 覆盖上传会把对象的访问权限重置成默认值（private），所以每次备份（包括重试和续跑）都要重新写访问权限，不能假设备份桶里已有的访问权限还在
-- 自定义元数据的值含非 ASCII 字符时，私有存储读回来的值是双重编码的；工具原样写回，写回后读回是否相同没有测过（现在也不读回核对）
+- 自定义元数据的值含非 ASCII 字符时，私有存储读回来的值是双重编码的；工具原样写回，写回后读回是否相同没有测过：这类对象第一次在私有存储上备份时可能落进 `backup_failed.txt`（`stage=verify`）
 - 坏行（格式错误/bkt 不匹配）与文件模式一致：写入 `parse_failed.txt` 并跳过
 - **输入文件读不出来时，进程以退出码 1 结束**：读取中途出错（例如某一行超过 1 MiB）时，已读入的行照常备份、汇总照常打印，然后报错退出，错误信息带行号。文件不存在时更早失败，因为复制清单那一步会先打开它
 - 复用 `check_concurrency` 作为备份 worker 数；每个 worker 绑定一个节点、整轮不换，失败的请求不重试——流式中转一旦开始，中途失败（流不可重放）整对象记为失败

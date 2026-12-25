@@ -182,3 +182,8 @@ backup_buckets:
 # backup_buckets 里没有备份桶的桶不创建，照旧记 not_backed_up。
 # 关闭时行为不变：备份桶不存在，第一次往里面写（上传清单）时报错，这个桶记 not_backed_up。
 create_backup_bucket: false
+
+# 备份一个对象时，写完访问权限之后是否把备份对象的八项内容信息、标签和访问权限读回来、
+# 和上传时带过去的值比，默认 true（核对）。对不上的行记 backup_failed.txt，stage=verify。
+# 写 false 关掉核对：和 2026-12-25 之前一样，上传和写访问权限成功就算备份成功。
+verify_backup_metadata: true
