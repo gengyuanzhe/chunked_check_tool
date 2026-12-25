@@ -78,16 +78,19 @@ func uploadMeta(head ObjectHead, tags []Tag) UploadMeta {
 
 // contentEncodingWithoutChunked drops the aws-chunked token from a
 // Content-Encoding value: it says how the original request was sent, not how
-// the content is encoded, and the backup upload sends the bytes raw. The
-// tokens left are joined with commas; nothing left means no header is sent.
+// the content is encoded, and the backup upload sends the bytes raw. A value
+// without that token is returned as it is; otherwise the token and its comma
+// go and the rest keeps its spacing. Nothing left means no header is sent.
 func contentEncodingWithoutChunked(v string) string {
-	kept := make([]string, 0, 2)
-	for _, token := range strings.Split(v, ",") {
-		token = strings.TrimSpace(token)
-		if strings.EqualFold(token, "aws-chunked") {
-			continue
+	parts := strings.Split(v, ",")
+	kept := parts[:0]
+	for _, part := range parts {
+		if !strings.EqualFold(strings.TrimSpace(part), "aws-chunked") {
+			kept = append(kept, part)
 		}
-		kept = append(kept, token)
 	}
-	return strings.Join(kept, ",")
+	if len(kept) == len(parts) {
+		return v
+	}
+	return strings.TrimSpace(strings.Join(kept, ","))
 }

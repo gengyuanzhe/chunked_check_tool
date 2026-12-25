@@ -67,12 +67,17 @@ func TestUploadMeta(t *testing.T) {
 		t.Errorf("uploadMeta(head, tags) = %+v, want %+v", got, want)
 	}
 
-	// The aws-chunked token never reaches the upload; the other tokens do.
+	// The aws-chunked token never reaches the upload; the other tokens do,
+	// with the spacing they had.
 	for _, c := range []struct{ in, want string }{
 		{"aws-chunked", ""},
 		{"gzip,aws-chunked", "gzip"},
 		{"AWS-Chunked", ""},
 		{"x-test", "x-test"},
+		{"zstd, identity, gzip", "zstd, identity, gzip"},
+		{"gzip, aws-chunked", "gzip"},
+		{"gzip,aws-chunked, br", "gzip, br"},
+		{"aws-chunked, gzip", "gzip"},
 	} {
 		head.ContentEncoding = c.in
 		if got := uploadMeta(head, nil).ContentEncoding; got != c.want {
