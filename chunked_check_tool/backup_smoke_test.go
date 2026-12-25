@@ -54,19 +54,20 @@ func TestBackupRelayRealS3(t *testing.T) {
 	// with a space): what the backup object must carry besides its bytes.
 	metaKey := "reg-meta"
 	_, err := env.client.PutObject(context.Background(), &s3.PutObjectInput{
-		Bucket:                  aws.String(srcBkt),
-		Key:                     aws.String(metaKey),
-		Body:                    bytes.NewReader(regClean),
-		ContentLength:           aws.Int64(int64(len(regClean))),
-		ContentType:             aws.String("image/jpeg"),
-		CacheControl:            aws.String("max-age=3600"),
-		ContentDisposition:      aws.String(`attachment; filename="a.jpg"`),
-		ContentEncoding:         aws.String("x-test"),
-		ContentLanguage:         aws.String("zh-CN"),
-		Expires:                 aws.Time(time.Date(2026, 10, 21, 7, 28, 0, 0, time.UTC)),
-		WebsiteRedirectLocation: aws.String("/index.html"),
-		Metadata:                map[string]string{"batch": "20261220"},
-		Tagging:                 aws.String("env=team%20a&owner=team-a"),
+		Bucket:             aws.String(srcBkt),
+		Key:                aws.String(metaKey),
+		Body:               bytes.NewReader(regClean),
+		ContentLength:      aws.Int64(int64(len(regClean))),
+		ContentType:        aws.String("image/jpeg"),
+		CacheControl:       aws.String("max-age=3600"),
+		ContentDisposition: aws.String(`attachment; filename="a.jpg"`),
+		ContentEncoding:    aws.String("x-test"),
+		ContentLanguage:    aws.String("zh-CN"),
+		Expires:            aws.Time(time.Date(2026, 10, 21, 7, 28, 0, 0, time.UTC)),
+		// No website redirect location: minio does not give it back on HEAD,
+		// and the read-back would then report a difference minio cannot avoid.
+		Metadata: map[string]string{"batch": "20261220"},
+		Tagging:  aws.String("env=team%20a&owner=team-a"),
 	})
 	if err != nil {
 		t.Fatalf("put %s/%s: %v", srcBkt, metaKey, err)
@@ -116,6 +117,7 @@ func TestBackupRelayRealS3(t *testing.T) {
 	}
 
 	cfg := env.config()
+	cfg.VerifyBackupMetadata = true
 	cfg.OutputDir, cfg.BackupOutputDir, cfg.BackupBucket = dir, dir, dstBkt
 	var buf bytes.Buffer
 	if err := run(cfg, srcBkt, "", "", "", backupPath, "", &buf); err != nil {

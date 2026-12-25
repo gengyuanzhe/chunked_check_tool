@@ -787,7 +787,8 @@ func TestS3ClientGetObjectTaggingReturnsTheTagsInOrder(t *testing.T) {
 }
 
 // TestS3ClientGetObjectACLReturnsTheAnswerBytes — the access permissions come
-// back as the answer's body, byte for byte.
+// back as the answer's body, byte for byte, next to the policy the SDK parsed
+// from it.
 func TestS3ClientGetObjectACLReturnsTheAnswerBytes(t *testing.T) {
 	var gotMethod, gotPath string
 	var gotACL bool
@@ -796,7 +797,7 @@ func TestS3ClientGetObjectACLReturnsTheAnswerBytes(t *testing.T) {
 		w.Header().Set("Content-Type", "application/xml")
 		fmt.Fprint(w, aclAnswer)
 	})
-	acl, err := c.GetObjectACL(context.Background(), "k1")
+	acl, policy, err := c.GetObjectACL(context.Background(), "k1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -805,6 +806,14 @@ func TestS3ClientGetObjectACLReturnsTheAnswerBytes(t *testing.T) {
 	}
 	if !bytes.Equal(acl, []byte(aclAnswer)) {
 		t.Errorf("acl = %q, want the answer's bytes %q", acl, aclAnswer)
+	}
+	// The parsed policy is what the read-back compares when two answers'
+	// bytes differ.
+	if policy == nil || policy.Owner == nil || aws.ToString(policy.Owner.ID) != "owner-id" {
+		t.Fatalf("parsed owner = %+v, want the answer's owner-id", policy)
+	}
+	if len(policy.Grants) != 1 || policy.Grants[0].Grantee == nil || aws.ToString(policy.Grants[0].Grantee.ID) != "owner-id" || policy.Grants[0].Permission != types.PermissionFullControl {
+		t.Errorf("parsed grants = %+v, want one FULL_CONTROL grant to owner-id", policy.Grants)
 	}
 }
 
@@ -819,7 +828,7 @@ func TestS3ClientGetObjectACLRejectedByTheParserKeepsTheStatus(t *testing.T) {
 		w.WriteHeader(200)
 		fmt.Fprint(w, `<AccessControlPolicy><Owner>`) // never closed
 	})
-	acl, err := c.GetObjectACL(context.Background(), "k1")
+	acl, _, err := c.GetObjectACL(context.Background(), "k1")
 	if err == nil {
 		t.Fatal("an answer the parser rejects must be an error")
 	}

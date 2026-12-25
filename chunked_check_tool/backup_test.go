@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 // corruptBody matches chunkSigRe (64-hex signature + CRLF), like the
@@ -32,14 +33,22 @@ func relayParts() map[int][]byte {
 	return map[int][]byte{1: relayBody[0:5], 2: relayBody[5:]}
 }
 
-// newBackupTestEnv wires a BackupChecker against a FakeS3 and a
-// NewBackupOutput. The returned flush func closes the output (flushing the
+// newBackupTestEnv wires a BackupChecker against a FakeS3 for the source
+// bucket and its twin for the backup bucket, with the read-back of the copy
+// switched on. The returned flush func closes the output (flushing the
 // async writer goroutines) exactly once — call it before reading result
 // files; t.Cleanup also holds a reference so a forgotten call is harmless.
 func newBackupTestEnv(t *testing.T, f *FakeS3) (*BackupChecker, string, func()) {
 	t.Helper()
+	return newBackupTestEnvWith(t, f, newBackupTwin(f), true)
+}
+
+// newBackupTestEnvWith is newBackupTestEnv with the backup bucket's fake and
+// the read-back switch chosen by the caller.
+func newBackupTestEnvWith(t *testing.T, f, b *FakeS3, verify bool) (*BackupChecker, string, func()) {
+	t.Helper()
 	dir := t.TempDir()
-	cfg := &Config{OutputDir: dir, BackupOutputDir: dir, BackupBucket: "dstbucket"}
+	cfg := &Config{OutputDir: dir, BackupOutputDir: dir, BackupBucket: "dstbucket", VerifyBackupMetadata: verify}
 	out, err := NewBackupOutput(cfg, "mybucket")
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +63,7 @@ func newBackupTestEnv(t *testing.T, f *FakeS3) (*BackupChecker, string, func()) 
 	}
 	t.Cleanup(flush)
 	stats := NewStats()
-	return NewBackupChecker(f, out, stats, cfg), dir, flush
+	return NewBackupChecker(f, b, out, stats, cfg), dir, flush
 }
 
 func readBackupFile(t *testing.T, dir, name string) string {
@@ -646,5 +655,173 @@ func TestBackupCheckerETagMismatchWritesNoACL(t *testing.T) {
 	}
 	if logContent := readBackupFile(t, dir, "backup_failed.log"); !strings.Contains(logContent, "stage=etag") {
 		t.Errorf("backup_failed.log missing stage=etag: %q", logContent)
+	}
+}
+
+// verifyEnv is a source fake with content information, tags and access
+// permissions on k1, and the fake that answers for the backup bucket.
+func verifyEnv(tagCount *int32) (*FakeS3, *FakeS3, []byte) {
+	content := []byte("hello backup world")
+	f := metaFake(metaHead(md5Hex(content), int64(len(content)), tagCount), content)
+	return f, newBackupTwin(f), content
+}
+
+// assertVerifiedRowFailed checks what every failed read-back leaves behind:
+// the row in backup_failed.txt, its stage in the log and no ok row.
+func assertVerifiedRowFailed(t *testing.T, dir string, wantInLog ...string) {
+	t.Helper()
+	if got := readBackupFile(t, dir, "backup_failed.txt"); got != "mybucket|k1\n" {
+		t.Errorf("backup_failed.txt = %q, want the raw line", got)
+	}
+	logContent := readBackupFile(t, dir, "backup_failed.log")
+	for _, want := range append([]string{"stage=verify"}, wantInLog...) {
+		if !strings.Contains(logContent, want) {
+			t.Errorf("backup_failed.log missing %q: %s", want, logContent)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "backup_ok.txt")); err == nil && len(data) > 0 {
+		t.Errorf("backup_ok.txt = %q, want nothing", data)
+	}
+}
+
+// TestBackupCheckerVerifiesTheBackupObject — after the access permissions
+// are written, the backup object's content headers, its tags (only when the
+// source's HEAD counted any) and its access permissions are read back; they
+// match what was uploaded, so the row is backed up.
+func TestBackupCheckerVerifiesTheBackupObject(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		tagCount *int32
+		want     []string
+	}{
+		{"with tags", aws.Int32(2), []string{"head", "tagging", "acl"}},
+		{"without tags", nil, []string{"head", "acl"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, b, content := verifyEnv(tc.tagCount)
+			c, dir, flush := newBackupTestEnvWith(t, f, b, true)
+
+			c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+			flush()
+
+			if !reflect.DeepEqual(b.Seq, tc.want) {
+				t.Errorf("requests to the backup bucket = %v, want %v", b.Seq, tc.want)
+			}
+			if got := readBackupFile(t, dir, "backup_ok.txt"); got != "mybucket|k1\n" {
+				t.Errorf("backup_ok.txt = %q, want the raw line", got)
+			}
+		})
+	}
+}
+
+// TestBackupCheckerVerifyFindsADifferentContentHeader — the backup object
+// answers with another content type than the one uploaded: the row fails
+// with stage=verify and both values in the log, and the node answered.
+func TestBackupCheckerVerifyFindsADifferentContentHeader(t *testing.T) {
+	f, b, content := verifyEnv(aws.Int32(2))
+	stored := b.Heads["k1"]
+	stored.Meta.ContentType = "text/plain"
+	b.Heads["k1"] = stored
+	c, dir, flush := newBackupTestEnvWith(t, f, b, true)
+
+	verdict, err := c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	if verdict != nodeAnswered || err != nil {
+		t.Errorf("Handle = %v, %v, want nodeAnswered, nil: a difference is not a node fault", verdict, err)
+	}
+	assertVerifiedRowFailed(t, dir, "content type", "image/jpeg", "text/plain")
+}
+
+// TestBackupCheckerVerifyFindsDifferentTags — the backup object lacks the
+// value the source has for one tag.
+func TestBackupCheckerVerifyFindsDifferentTags(t *testing.T) {
+	f, b, content := verifyEnv(aws.Int32(2))
+	b.Tags["k1"] = []Tag{{Key: "env", Value: "staging"}, {Key: "owner", Value: "team-a"}}
+	c, dir, flush := newBackupTestEnvWith(t, f, b, true)
+
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	assertVerifiedRowFailed(t, dir, "tags", "prod", "staging")
+}
+
+// aclPolicy is what the SDK parses from srcACL with the grant given to
+// granteeID.
+func aclPolicy(granteeID string) *types.AccessControlPolicy {
+	return &types.AccessControlPolicy{
+		Owner: &types.Owner{ID: aws.String("owner-id"), DisplayName: aws.String("owner")},
+		Grants: []types.Grant{{
+			Grantee:    &types.Grantee{Type: types.Type("CanonicalUser"), ID: aws.String(granteeID)},
+			Permission: types.PermissionRead,
+		}},
+	}
+}
+
+// TestBackupCheckerVerifyFindsDifferentAccessPermissions — the backup object
+// answers with other bytes and another grantee than the ones written: the
+// structures differ, so the row fails.
+func TestBackupCheckerVerifyFindsDifferentAccessPermissions(t *testing.T) {
+	f, b, content := verifyEnv(aws.Int32(2))
+	f.ACLPolicies = map[string]*types.AccessControlPolicy{"k1": aclPolicy("other-id")}
+	b.ACLPolicies = map[string]*types.AccessControlPolicy{"k1": aclPolicy("third-id")}
+	b.ACLs["k1"] = bytes.Replace(srcACL, []byte("other-id"), []byte("third-id"), 1)
+	c, dir, flush := newBackupTestEnvWith(t, f, b, true)
+
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	assertVerifiedRowFailed(t, dir, "access permissions", "other-id", "third-id")
+}
+
+// TestBackupCheckerVerifyAcceptsOtherBytesWithTheSamePermissions — the
+// backup object answers with its access permissions in other bytes (another
+// display name) and the same structure: the row is backed up.
+func TestBackupCheckerVerifyAcceptsOtherBytesWithTheSamePermissions(t *testing.T) {
+	f, b, content := verifyEnv(aws.Int32(2))
+	f.ACLPolicies = map[string]*types.AccessControlPolicy{"k1": aclPolicy("other-id")}
+	b.ACLPolicies = map[string]*types.AccessControlPolicy{"k1": aclPolicy("other-id")}
+	b.ACLs["k1"] = bytes.Replace(srcACL, []byte("<DisplayName>owner</DisplayName>"), []byte("<DisplayName>the backup bucket's owner</DisplayName>"), 1)
+	c, dir, flush := newBackupTestEnvWith(t, f, b, true)
+
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	if got := readBackupFile(t, dir, "backup_ok.txt"); got != "mybucket|k1\n" {
+		t.Errorf("backup_ok.txt = %q, want the raw line", got)
+	}
+}
+
+// TestBackupCheckerVerifyReadFailureFailsTheRow — a read of the backup
+// object that fails is a request error: the row fails with stage=verify and
+// the worker counts it as a node failure.
+func TestBackupCheckerVerifyReadFailureFailsTheRow(t *testing.T) {
+	f, b, content := verifyEnv(aws.Int32(2))
+	b.HeadErr = fakeS3Err(503, "SlowDown", "", "")
+	c, dir, flush := newBackupTestEnvWith(t, f, b, true)
+
+	verdict, err := c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	if verdict != nodeFailed || err == nil {
+		t.Errorf("Handle = %v, %v, want nodeFailed with the request's error", verdict, err)
+	}
+	assertVerifiedRowFailed(t, dir)
+}
+
+// TestBackupCheckerWithoutVerifyReadsNothing — with the switch off the
+// backup object is not read back at all.
+func TestBackupCheckerWithoutVerifyReadsNothing(t *testing.T) {
+	f, b, content := verifyEnv(aws.Int32(2))
+	c, dir, flush := newBackupTestEnvWith(t, f, b, false)
+
+	c.Handle(BackupTask{Key: "k1", RawLine: "mybucket|k1", ETag: md5Hex(content)})
+	flush()
+
+	if len(b.Seq) != 0 {
+		t.Errorf("requests to the backup bucket = %v, want none", b.Seq)
+	}
+	if got := readBackupFile(t, dir, "backup_ok.txt"); got != "mybucket|k1\n" {
+		t.Errorf("backup_ok.txt = %q, want the raw line", got)
 	}
 }

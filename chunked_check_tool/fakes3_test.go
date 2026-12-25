@@ -10,12 +10,14 @@ import (
 	"crypto/md5"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
 
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
@@ -96,14 +98,17 @@ type FakeS3 struct {
 
 	// Tags maps key → the tags GetObjectTagging answers; TagErr fails every
 	// call. ACLs maps key → the bytes GetObjectACL answers, a key it does not
-	// hold answers defaultACL; ACLErr fails every call. ACLPuts records the
-	// PutObjectACL calls, PutACLErr fails them.
-	Tags      map[string][]Tag
-	TagErr    error
-	ACLs      map[string][]byte
-	ACLErr    error
-	ACLPuts   []FakeACLPut
-	PutACLErr error
+	// hold answers defaultACL; ACLErr fails every call. ACLPolicies maps key →
+	// the policy GetObjectACL answers next to the bytes; a key it does not
+	// hold answers none. ACLPuts records the PutObjectACL calls, PutACLErr
+	// fails them.
+	Tags        map[string][]Tag
+	TagErr      error
+	ACLs        map[string][]byte
+	ACLPolicies map[string]*types.AccessControlPolicy
+	ACLErr      error
+	ACLPuts     []FakeACLPut
+	PutACLErr   error
 
 	// Seq records, in order, the name of every request the fake answered:
 	// "head", "tagging", "acl", "put", "create", "part", "complete",
@@ -315,15 +320,15 @@ func (f *FakeS3) GetObjectTagging(ctx context.Context, key string) ([]Tag, error
 	return f.Tags[key], nil
 }
 
-func (f *FakeS3) GetObjectACL(ctx context.Context, key string) ([]byte, error) {
+func (f *FakeS3) GetObjectACL(ctx context.Context, key string) ([]byte, *types.AccessControlPolicy, error) {
 	f.Seq = append(f.Seq, "acl")
 	if f.ACLErr != nil {
-		return nil, f.ACLErr
+		return nil, nil, f.ACLErr
 	}
 	if acl, ok := f.ACLs[key]; ok {
-		return acl, nil
+		return acl, f.ACLPolicies[key], nil
 	}
-	return defaultACL, nil
+	return defaultACL, f.ACLPolicies[key], nil
 }
 
 func (f *FakeS3) PutObjectACL(ctx context.Context, bucket, key string, acl []byte) error {
@@ -349,3 +354,16 @@ func multipartETag(parts map[int][]byte) string {
 }
 
 var _ S3API = (*FakeS3)(nil)
+
+// newBackupTwin returns the FakeS3 that stands for the backup bucket next to
+// f: it answers the reads of the backup object with what f answers for the
+// source object. A test that wants the backup bucket to hold something else
+// changes the twin.
+func newBackupTwin(f *FakeS3) *FakeS3 {
+	return &FakeS3{
+		Heads:       maps.Clone(f.Heads),
+		Tags:        maps.Clone(f.Tags),
+		ACLs:        maps.Clone(f.ACLs),
+		ACLPolicies: maps.Clone(f.ACLPolicies),
+	}
+}

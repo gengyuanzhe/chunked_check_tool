@@ -216,6 +216,7 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, listF
 	fmt.Fprintf(w, "    resume_backup: %s\n", orEmpty(resumeBackup))
 	fmt.Fprintf(w, "    backup_bucket: %s\n", orEmpty(cfg.BackupBucket))
 	fmt.Fprintf(w, "    create_backup_bucket: %t\n", cfg.CreateBackupBucket)
+	fmt.Fprintf(w, "    verify_backup_metadata: %t\n", cfg.VerifyBackupMetadata)
 	fmt.Fprintf(w, "    endpoints: %s\n", strings.Join(cfg.Endpoints, ", "))
 	fmt.Fprintf(w, "    scheme: %s\n", cfg.Scheme)
 	fmt.Fprintf(w, "    ak: %s\n", cfg.AK)
@@ -736,13 +737,20 @@ func backupBucket(cfg *Config, bucket, backupFile, resumeBackup string, listInPl
 	for i := 0; i < cfg.CheckConcurrency; i++ {
 		wg.Add(1)
 		workerS3 := newWorker(cfg, i, bucket, stats, backupBusy.slot(i), nil, out.ListLogger())
+		// The read-back of the backup object goes through a second client
+		// bound to the backup bucket: same node, same worker slot. It is only
+		// needed while the read-back is on.
+		var backupS3 S3API
+		if cfg.VerifyBackupMetadata {
+			backupS3 = newWorker(cfg, i, cfg.BackupBucket, stats, backupBusy.slot(i), nil, out.ListLogger())
+		}
 		// The slow mode is built here, in the starting loop, not inside the
 		// goroutine: one per worker, named backup-i and bound to the same
 		// node its client is (i round-robin).
 		slow := newSlowMode(cfg, nodes, i, fmt.Sprintf("backup-%d", i))
-		go func(w S3API, i int, slow *slowMode) {
+		go func(w, b S3API, i int, slow *slowMode) {
 			defer wg.Done()
-			c := NewBackupChecker(w, out, stats, cfg)
+			c := NewBackupChecker(w, b, out, stats, cfg)
 			// runWorker owns the busy marking around each task and feeds
 			// Handle's node verdict into the slow mode. The row is reported
 			// to the checkpoint once Handle has returned: by then the row's
@@ -752,7 +760,7 @@ func backupBucket(cfg *Config, bucket, backupFile, resumeBackup string, listInPl
 				rows.handled(job.row)
 				return verdict, err
 			}, backupBusy, i, slow)
-		}(workerS3, i, slow)
+		}(workerS3, backupS3, i, slow)
 	}
 	checkpoints := newCheckpoints(filepath.Join(dir, backupRunFiles.checkpoint), backupCheckpointInterval(cfg), rows, out, backupRunFiles.who)
 	checkpoints.Start()

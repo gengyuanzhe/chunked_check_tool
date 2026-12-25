@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -38,26 +39,33 @@ import (
 //     bucket as evidence
 //   - writing the access permissions
 //     onto the copy fails                → backup_failed (stage=acl_write)
+//   - the read-back of the copy differs
+//     from what was uploaded, or a read
+//     of the copy fails (verify_backup_
+//     metadata)                         → backup_failed (stage=verify)
 //
 // Handle returns, with the nodeVerdict, what this task's requests said about
 // the worker's node (runWorker): nodeFailed with the request error only when
-// the HEAD, the tags, the access permissions, the relay or the permission
-// write failed because of the node (no answer, or a 5xx); nodeAnswered — with a
+// the HEAD, the tags, the access permissions, the relay, the permission
+// write or a read of the copy failed because of the node (no answer, or a 5xx); nodeAnswered — with a
 // nil error — for everything else: a 4xx (the object is gone or the request was refused: the node
 // answered, and the row still lands in backup_failed.txt), a rewritten object
 // (mismatch), a failed ETag verification (the requests succeeded; the copy
-// is bad), an empty access-permissions answer (not a request error at all)
+// is bad), an empty access-permissions answer (not a request error at all),
+// a copy that does not carry what was uploaded
 // and a passed backup. A backup task always opens with a HEAD, so
 // there is no nodeUntested here.
 type BackupChecker struct {
 	worker S3API
-	out    *Output
-	stats  *Stats
-	cfg    *Config
+	// backupS3 is bound to the backup bucket: it reads the copy back.
+	backupS3 S3API
+	out      *Output
+	stats    *Stats
+	cfg      *Config
 }
 
-func NewBackupChecker(worker S3API, out *Output, stats *Stats, cfg *Config) *BackupChecker {
-	return &BackupChecker{worker: worker, out: out, stats: stats, cfg: cfg}
+func NewBackupChecker(worker, backup S3API, out *Output, stats *Stats, cfg *Config) *BackupChecker {
+	return &BackupChecker{worker: worker, backupS3: backup, out: out, stats: stats, cfg: cfg}
 }
 
 func (c *BackupChecker) Handle(task BackupTask) (nodeVerdict, error) {
@@ -96,7 +104,7 @@ func (c *BackupChecker) backup(task BackupTask, head ObjectHead) (nodeVerdict, e
 			return c.fail(task, "tags", err)
 		}
 	}
-	acl, err := c.worker.GetObjectACL(ctx, task.Key)
+	acl, aclPolicy, err := c.worker.GetObjectACL(ctx, task.Key)
 	if err != nil {
 		return c.fail(task, "acl", err)
 	}
@@ -125,6 +133,18 @@ func (c *BackupChecker) backup(task BackupTask, head ObjectHead) (nodeVerdict, e
 	}
 	if err := c.worker.PutObjectACL(ctx, c.cfg.BackupBucket, task.Key, acl); err != nil {
 		return c.fail(task, "acl_write", err)
+	}
+	if c.cfg.VerifyBackupMetadata {
+		if err := c.verifyBackupObject(ctx, task.Key, meta, tags, head.TagCount != nil, acl, aclPolicy); err != nil {
+			var mismatch *verifyMismatch
+			if errors.As(err, &mismatch) {
+				// Not a request error: the node answered, the copy just does
+				// not carry what was uploaded.
+				c.fail(task, "verify", err)
+				return nodeAnswered, nil
+			}
+			return c.fail(task, "verify", err)
+		}
 	}
 	c.out.WriteBackupOk(task.RawLine)
 	c.stats.IncrBackupOk()

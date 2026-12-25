@@ -132,6 +132,13 @@ type Config struct {
 	// CreateBackupBucket makes a backup create a backup bucket that is not
 	// there before it starts. Off unless the config sets it.
 	CreateBackupBucket bool `yaml:"create_backup_bucket"`
+	// VerifyBackupMetadata makes a backup read the backup object's content
+	// headers, tags and access permissions back after writing them, and
+	// compare them with what it uploaded; a row that differs is recorded in
+	// backup_failed.txt with stage=verify (backup_verify.go). On unless the
+	// config sets it to false (LoadConfig pre-sets true, like is_check). A
+	// Config built without LoadConfig keeps the zero value: no read-back.
+	VerifyBackupMetadata bool `yaml:"verify_backup_metadata"`
 	// MaxKeys is the LIST page size AND the threshold for the
 	// short-response quirk detection (IsTruncated but fewer entries than
 	// requested — a server pagination quirk signal). Defaults to 1000 when
@@ -218,6 +225,10 @@ func LoadConfig(path string) (*Config, error) {
 	// overwrites fields present in the YAML doc, so pre-setting true here
 	// means an absent key yields true while an explicit false still wins.
 	cfg.OutputDirTimestamp = true
+	// Default ON: verify_backup_metadata, the read-back of the backup
+	// object's metadata. Same mechanism: an absent key yields true, an
+	// explicit false wins.
+	cfg.VerifyBackupMetadata = true
 	// Default 30s: response_header_timeout, the bound on every read. It has
 	// to be preset like the two above rather than filled in below, because
 	// below there is no telling an explicit 0 — no timeout at all, the

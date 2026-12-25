@@ -61,6 +61,7 @@ type backupKillS3 struct {
 	gets       map[string]int    // source object → GETs so far
 	puts       map[string]string // backup object → content (the list archives are not objects)
 	aclPuts    map[string]string // backup object → the body of its PUT ?acl
+	stored     storedObjects     // what the uploads into the backup bucket carried; answers their read-back
 }
 
 func newBackupKillS3(t *testing.T) *backupKillS3 {
@@ -72,6 +73,7 @@ func newBackupKillS3(t *testing.T) *backupKillS3 {
 		gets:    map[string]int{},
 		puts:    map[string]string{},
 		aclPuts: map[string]string{},
+		stored:  newStoredObjects(),
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
@@ -146,6 +148,12 @@ func (f *backupKillS3) handle(w http.ResponseWriter, r *http.Request) {
 		// HEAD on the bucket itself (the preflight probe).
 		w.WriteHeader(200)
 
+	case (r.Method == "HEAD" || r.Method == "GET") && strings.HasPrefix(r.URL.Path, "/dstbucket/"):
+		// The read-back of a backup object.
+		f.mu.Lock()
+		f.stored.answer(w, r, strings.TrimPrefix(r.URL.Path, "/dstbucket/"))
+		f.mu.Unlock()
+
 	case r.Method == "HEAD" && strings.HasPrefix(r.URL.Path, "/srcbucket/"):
 		if strings.TrimPrefix(r.URL.Path, "/srcbucket/") == backupKillKey(backupKillMissingRow) {
 			w.WriteHeader(404)
@@ -183,6 +191,7 @@ func (f *backupKillS3) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Lock()
 		f.aclPuts[key] = string(reqBody)
+		f.stored.putACL(key, reqBody)
 		f.mu.Unlock()
 		w.WriteHeader(200)
 
@@ -214,6 +223,7 @@ func (f *backupKillS3) handle(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(key, ".backup_lists/") {
 			f.puts[key] = string(content)
 		}
+		f.stored.upload(key, r.Header)
 		f.mu.Unlock()
 		w.Header().Set("ETag", `"`+md5Hex(content)+`"`)
 		w.WriteHeader(200)

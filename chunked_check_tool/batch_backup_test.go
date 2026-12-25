@@ -253,6 +253,7 @@ type batchBackupS3 struct {
 	listPuts     map[string][]string          // backup bucket → the archive keys
 	downloads    map[string]int               // "<bucket>/<key>" → GETs
 	aclPuts      map[string]string            // "<bucket>/<key>" → the body of its PUT ?acl
+	stored       storedObjects                // what the uploads into the backup buckets carried; answers their read-back
 	requests     int                          // every request but the ?location= probe
 	// held is the "<bucket>/<key>" whose GET waits for endHold; holding is
 	// true while it does.
@@ -269,6 +270,7 @@ func newBatchBackupS3(t *testing.T, objects map[string]map[string]string, backup
 		absent: map[string]bool{}, refuseCreate: map[string]bool{},
 		relayed: map[string]map[string]string{}, listPuts: map[string][]string{}, downloads: map[string]int{},
 		aclPuts: map[string]string{},
+		stored:  newStoredObjects(),
 		unblock: make(chan struct{}),
 	}
 	for _, b := range backups {
@@ -320,6 +322,10 @@ func (f *batchBackupS3) handle(w http.ResponseWriter, r *http.Request) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if key != "" && f.backups[bucket] && f.stored.answer(w, r, bucket+"/"+key) {
+		// The read-back of a backup object.
+		return
+	}
 	switch {
 	case r.Method == "GET" && sub:
 		// A source object's access permissions or its tags.
@@ -331,6 +337,7 @@ func (f *batchBackupS3) handle(w http.ResponseWriter, r *http.Request) {
 		}
 	case r.Method == "PUT" && r.URL.Query().Has("acl"):
 		f.aclPuts[bucket+"/"+key] = string(body)
+		f.stored.putACL(bucket+"/"+key, body)
 		w.WriteHeader(http.StatusOK)
 	case r.Method == "PUT" && key == "":
 		// Creating the bucket.
@@ -365,6 +372,7 @@ func (f *batchBackupS3) handle(w http.ResponseWriter, r *http.Request) {
 			}
 			f.relayed[bucket][key] = content
 		}
+		f.stored.upload(bucket+"/"+key, r.Header)
 		w.Header().Set("ETag", `"`+md5Hex([]byte(content))+`"`)
 		w.WriteHeader(http.StatusOK)
 	case key == "":

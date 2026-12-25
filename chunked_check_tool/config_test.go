@@ -1402,3 +1402,39 @@ func TestConfig_BucketsInConfigOrder(t *testing.T) {
 		t.Errorf("buckets(\"gh\") error = %v, want one naming the bucket", err)
 	}
 }
+
+// TestLoadConfig_VerifyBackupMetadata — the read-back of the backup object's
+// metadata is on unless the config turns it off.
+func TestLoadConfig_VerifyBackupMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, yaml string
+		want       bool
+	}{
+		{"absent", "", true},
+		{"on", "verify_backup_metadata: true\n", true},
+		{"off", "verify_backup_metadata: false\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cfg.yaml")
+			content := "endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [ab, cd, ef]\n" + tc.yaml
+			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if cfg.VerifyBackupMetadata != tc.want {
+				t.Errorf("VerifyBackupMetadata = %t, want %t", cfg.VerifyBackupMetadata, tc.want)
+			}
+		})
+	}
+}
+
+func TestPrintConfigNamesTheVerifyBackupMetadataSwitch(t *testing.T) {
+	var buf bytes.Buffer
+	printConfig(&buf, "cfg.yaml", &Config{VerifyBackupMetadata: true}, "bkt", "", "", "", "", "", "", "", "")
+	if want := "\n    verify_backup_metadata: true\n"; !strings.Contains(buf.String(), want) {
+		t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
+	}
+}

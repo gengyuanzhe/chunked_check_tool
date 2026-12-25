@@ -111,10 +111,10 @@ func trimETagQuotes(s string) string {
 //
 // GetObjectTagging returns the object's tags in the order the answer lists
 // them. GetObjectACL returns the answer's body of the object's access
-// permissions byte for byte and PutObjectACL writes those bytes to
-// bucket/key unchanged: the SDK's parsed ACL loses element order, unknown
-// elements and attributes. An answer the SDK's own parser rejects is an
-// error and its bytes are not returned.
+// permissions byte for byte, next to the policy the SDK parsed from it, and
+// PutObjectACL writes those bytes to bucket/key unchanged: the SDK's parsed
+// ACL loses element order, unknown elements and attributes. An answer the
+// SDK's own parser rejects is an error and its bytes are not returned.
 type S3API interface {
 	ListPage(ctx context.Context, prefix, marker string, delim bool, maxKeys int) ([]ObjectInfo, []string, string, error)
 	RangeGet(ctx context.Context, key string) ([]byte, error)
@@ -128,7 +128,7 @@ type S3API interface {
 	CompleteMultipart(ctx context.Context, bucket, key, uploadID string, parts []UploadedPart) (string, error)
 	AbortMultipart(ctx context.Context, bucket, key, uploadID string) error
 	GetObjectTagging(ctx context.Context, key string) ([]Tag, error)
-	GetObjectACL(ctx context.Context, key string) ([]byte, error)
+	GetObjectACL(ctx context.Context, key string) ([]byte, *types.AccessControlPolicy, error)
 	PutObjectACL(ctx context.Context, bucket, key string, acl []byte) error
 }
 
@@ -1035,19 +1035,20 @@ func (c *S3Client) GetObjectTagging(ctx context.Context, key string) ([]Tag, err
 }
 
 // GetObjectACL returns the answer's body of the object's access permissions,
-// byte for byte — what PutObjectACL writes back is what the storage gave. An
-// answer the SDK's own parser rejects is an error and its bytes are not
-// returned.
-func (c *S3Client) GetObjectACL(ctx context.Context, key string) ([]byte, error) {
+// byte for byte — what PutObjectACL writes back is what the storage gave —
+// and the policy the SDK parsed from it, for comparing two answers whose
+// bytes differ. An answer the SDK's own parser rejects is an error and its
+// bytes are not returned.
+func (c *S3Client) GetObjectACL(ctx context.Context, key string) ([]byte, *types.AccessControlPolicy, error) {
 	var body []byte
-	_, err := c.api.GetObjectAcl(ctx, &s3.GetObjectAclInput{
+	out, err := c.api.GetObjectAcl(ctx, &s3.GetObjectAclInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(key),
 	}, withRawResponseBody(&body))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return body, nil
+	return body, &types.AccessControlPolicy{Owner: out.Owner, Grants: out.Grants}, nil
 }
 
 // PutObjectACL writes acl as the access permissions of bucket/key, unchanged.

@@ -58,6 +58,7 @@ type batchBackupKillS3 struct {
 	relayed map[string]map[string]string // backup bucket → relayed object → content
 	gets    map[string]int               // "<bucket>/<key>" → GETs of the source object
 	aclPuts map[string]string            // "<bucket>/<key>" → the body of its PUT ?acl
+	stored  storedObjects                // what the uploads into the backup buckets carried; answers their read-back
 	held    string                       // the "<bucket>/<key>" whose GET waits; "" holds nothing
 	holding bool
 	unblock chan struct{} // closed by endHold; hold makes a new one
@@ -68,6 +69,7 @@ func newBatchBackupKillS3(t *testing.T) *batchBackupKillS3 {
 	f := &batchBackupKillS3{
 		objects: map[string]map[string]string{}, relayed: map[string]map[string]string{},
 		gets: map[string]int{}, aclPuts: map[string]string{},
+		stored:  newStoredObjects(),
 		unblock: make(chan struct{}),
 	}
 	for _, bucket := range []string{"ab", "cd"} {
@@ -123,6 +125,10 @@ func (f *batchBackupKillS3) handle(w http.ResponseWriter, r *http.Request) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.relayed[bucket] != nil && f.stored.answer(w, r, bucket+"/"+key) {
+		// The read-back of a backup object.
+		return
+	}
 	switch {
 	case r.Method == "GET" && sub:
 		// A source object's access permissions or its tags.
@@ -134,12 +140,14 @@ func (f *batchBackupKillS3) handle(w http.ResponseWriter, r *http.Request) {
 		}
 	case r.Method == "PUT" && r.URL.Query().Has("acl"):
 		f.aclPuts[bucket+"/"+key] = string(body)
+		f.stored.putACL(bucket+"/"+key, body)
 		w.WriteHeader(http.StatusOK)
 	case f.relayed[bucket] != nil && r.Method == "PUT":
 		content := string(decodePutBody(r, body))
 		if !strings.HasPrefix(key, ".backup_lists/") {
 			f.relayed[bucket][key] = content
 		}
+		f.stored.upload(bucket+"/"+key, r.Header)
 		w.Header().Set("ETag", `"`+md5Hex([]byte(content))+`"`)
 		w.WriteHeader(http.StatusOK)
 	case key == "":

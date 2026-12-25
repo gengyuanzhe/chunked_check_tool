@@ -8,9 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,10 +45,154 @@ func subresourceRequest(r *http.Request) bool {
 	return q.Has("acl") || q.Has("tagging")
 }
 
+// defaultACLXML is what the fake S3s answer for the access permissions of a
+// backup object whose PUT ?acl they never received: the storage's default.
+const defaultACLXML = `<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>owner-id</ID><DisplayName>owner</DisplayName></Owner><AccessControlList><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser"><ID>owner-id</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant></AccessControlList></AccessControlPolicy>`
+
+// storedObject is what a fake S3 holds for an object of a backup bucket: the
+// headers its upload carried and the access permissions written onto it.
+type storedObject struct {
+	headers http.Header
+	acl     string
+}
+
+// storedObjects answers the read-back of a backup bucket's objects: the
+// headers an upload carried come back on its HEAD, its x-amz-tagging as the
+// TagSet, and the body PUT ?acl wrote as its access permissions (the
+// storage's default when none was written). A fake keeps one, calls the
+// record methods where it stores an upload, and answer for every request on
+// the backup bucket — all under the fake's own lock. tamper, when set,
+// changes the headers of a HEAD answer.
+type storedObjects struct {
+	objects map[string]*storedObject
+	pending map[string]http.Header // uploadID → the headers of the create request
+	reads   []string               // "<key> <head|tagging|acl>", in order
+	tamper  func(http.Header)
+}
+
+func newStoredObjects() storedObjects {
+	return storedObjects{objects: map[string]*storedObject{}, pending: map[string]http.Header{}}
+}
+
+// upload remembers the headers a single PUT carried.
+func (s *storedObjects) upload(key string, h http.Header) {
+	s.objects[key] = &storedObject{headers: h.Clone()}
+}
+
+// beginMultipart remembers the headers of the request that created the upload.
+func (s *storedObjects) beginMultipart(uploadID string, h http.Header) {
+	s.pending[uploadID] = h.Clone()
+}
+
+// completeMultipart makes the object of a completed upload: it carries what
+// the create request carried.
+func (s *storedObjects) completeMultipart(uploadID, key string) {
+	s.objects[key] = &storedObject{headers: s.pending[uploadID]}
+	delete(s.pending, uploadID)
+}
+
+func (s *storedObjects) putACL(key string, body []byte) {
+	if obj, ok := s.objects[key]; ok {
+		obj.acl = string(body)
+	}
+}
+
+// answer writes the reply to a read of the backup bucket's object key — its
+// HEAD, its tags or its access permissions — and reports whether the request
+// was one of those.
+func (s *storedObjects) answer(w http.ResponseWriter, r *http.Request, key string) bool {
+	obj, ok := s.objects[key]
+	q := r.URL.Query()
+	switch {
+	case r.Method == "HEAD":
+		s.reads = append(s.reads, key+" head")
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return true
+		}
+		for name, values := range obj.headers {
+			if storedHeadHeader(name) {
+				for _, v := range values {
+					w.Header().Add(name, v)
+				}
+			}
+		}
+		if n := tagCount(obj.headers.Get("X-Amz-Tagging")); n > 0 {
+			w.Header().Set("x-amz-tagging-count", strconv.Itoa(n))
+		}
+		if s.tamper != nil {
+			s.tamper(w.Header())
+		}
+		w.WriteHeader(http.StatusOK)
+		return true
+	case r.Method == "GET" && q.Has("tagging"):
+		s.reads = append(s.reads, key+" tagging")
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return true
+		}
+		writeTagSet(w, obj.headers.Get("X-Amz-Tagging"))
+		return true
+	case r.Method == "GET" && q.Has("acl"):
+		s.reads = append(s.reads, key+" acl")
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return true
+		}
+		acl := obj.acl
+		if acl == "" {
+			acl = defaultACLXML
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		io.WriteString(w, acl)
+		return true
+	}
+	return false
+}
+
+// tagCount returns how many tags an x-amz-tagging header value carries.
+func tagCount(tagging string) int {
+	tags, _ := url.ParseQuery(tagging)
+	return len(tags)
+}
+
+// writeTagSet answers with the TagSet of an x-amz-tagging header value.
+func writeTagSet(w http.ResponseWriter, tagging string) {
+	tags, _ := url.ParseQuery(tagging)
+	var b strings.Builder
+	b.WriteString(`<Tagging><TagSet>`)
+	for name, values := range tags {
+		for _, value := range values {
+			b.WriteString(`<Tag><Key>`)
+			xml.EscapeText(&b, []byte(name))
+			b.WriteString(`</Key><Value>`)
+			xml.EscapeText(&b, []byte(value))
+			b.WriteString(`</Value></Tag>`)
+		}
+	}
+	b.WriteString(`</TagSet></Tagging>`)
+	w.Header().Set("Content-Type", "application/xml")
+	io.WriteString(w, b.String())
+}
+
+// storedHeadHeader reports whether a header of the upload request is one the
+// storage keeps with the object and a HEAD gives back.
+func storedHeadHeader(name string) bool {
+	name = http.CanonicalHeaderKey(name)
+	switch name {
+	case "Content-Type", "Cache-Control", "Content-Disposition", "Content-Encoding",
+		"Content-Language", "Expires", "X-Amz-Website-Redirect-Location":
+		return true
+	}
+	return strings.HasPrefix(name, "X-Amz-Meta-")
+}
+
 // fakeBackupObject is a source object in fakeBackupS3Server's srcbucket.
 type fakeBackupObject struct {
 	ETag    string // quotes stripped
 	Content []byte
+	Headers http.Header // what else its HEAD answers with
+	Tags    string      // its x-amz-tagging value; "" for none
 }
 
 // fakeBackupS3Server is an httptest S3 server covering the full backup-mode
@@ -66,6 +212,7 @@ type fakeBackupS3Server struct {
 	relayed   map[string][]byte // completed dst objects (regular + multipart)
 	relayETag map[string]string
 	aclPuts   map[string]string // dst object → the body of its PUT ?acl
+	stored    storedObjects     // what the uploads into dstbucket carried; answers their read-back
 	aborted   []string
 	// heldKey/unblock: the GET of heldKey, if any, waits for unblock (see
 	// holdGET); isHolding is true while it does.
@@ -93,6 +240,7 @@ func newFakeBackupS3Server(t *testing.T) *fakeBackupS3Server {
 		relayed:      map[string][]byte{},
 		relayETag:    map[string]string{},
 		aclPuts:      map[string]string{},
+		stored:       newStoredObjects(),
 		bucketExists: true,
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
@@ -155,6 +303,10 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	path := r.URL.Path
 	q := r.URL.Query()
+	if strings.HasPrefix(path, "/dstbucket/") && f.stored.answer(w, r, strings.TrimPrefix(path, "/dstbucket/")) {
+		// The read-back of a backup object.
+		return
+	}
 	switch {
 	case r.Method == "HEAD" && path == "/dstbucket":
 		// HEAD on the backup bucket: is it there?
@@ -185,6 +337,14 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"`+obj.ETag+`"`)
 		w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
 		w.Header().Set("Content-Length", strconv.Itoa(len(obj.Content)))
+		for name, values := range obj.Headers {
+			for _, v := range values {
+				w.Header().Add(name, v)
+			}
+		}
+		if n := tagCount(obj.Tags); n > 0 {
+			w.Header().Set("x-amz-tagging-count", strconv.Itoa(n))
+		}
 		w.WriteHeader(200)
 
 	case r.Method == "GET" && strings.HasPrefix(path, "/srcbucket/") && q.Has("acl"):
@@ -193,11 +353,11 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, aclXML)
 
 	case r.Method == "GET" && strings.HasPrefix(path, "/srcbucket/") && q.Has("tagging"):
-		w.Header().Set("Content-Type", "application/xml")
-		io.WriteString(w, `<Tagging><TagSet/></Tagging>`)
+		writeTagSet(w, f.objects[strings.TrimPrefix(path, "/srcbucket/")].Tags)
 
 	case r.Method == "PUT" && strings.HasPrefix(path, "/dstbucket/") && q.Has("acl"):
 		f.aclPuts[strings.TrimPrefix(path, "/dstbucket/")] = string(reqBody)
+		f.stored.putACL(strings.TrimPrefix(path, "/dstbucket/"), reqBody)
 		w.WriteHeader(200)
 
 	case r.Method == "GET" && strings.HasPrefix(path, "/srcbucket/"):
@@ -238,6 +398,7 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 		f.nextUp++
 		id := fmt.Sprintf("up-%d", f.nextUp)
 		f.uploads[id] = map[int][]byte{}
+		f.stored.beginMultipart(id, r.Header)
 		w.Header().Set("Content-Type", "application/xml")
 		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>dstbucket</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`,
 			strings.TrimPrefix(path, "/dstbucket/"), id)
@@ -274,6 +435,7 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 		delete(f.uploads, q.Get("uploadId"))
 		f.relayed[key] = assembled
 		f.relayETag[key] = etag
+		f.stored.completeMultipart(q.Get("uploadId"), key)
 		w.Header().Set("Content-Type", "application/xml")
 		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Bucket>dstbucket</Bucket><Key>%s</Key><ETag>"%s"</ETag></CompleteMultipartUploadResult>`, key, etag)
 
@@ -292,6 +454,7 @@ func (f *fakeBackupS3Server) handle(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(path, "/dstbucket/")
 		f.relayed[key] = content
 		f.relayETag[key] = md5Hex(content)
+		f.stored.upload(key, r.Header)
 		if strings.HasPrefix(key, ".backup_lists/") {
 			f.listPuts = append(f.listPuts, key)
 		}
@@ -1038,5 +1201,91 @@ func TestFileSourceReportsAMalformedRowOnlyOnceItsLineIsHandedOver(t *testing.T)
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("the source returned %v", err)
+	}
+}
+
+// storedReads returns the reads of the backup bucket's objects so far.
+func (f *fakeBackupS3Server) storedReads() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.stored.reads)
+}
+
+// TestRunBackupFileVerifiesTheBackupObject — after writing the access
+// permissions, the run reads the backup object's content headers and access
+// permissions back (its tags only when the source's HEAD counted any) and
+// compares them with what it uploaded. A difference puts the row into
+// backup_failed.txt with stage=verify and both values into the log.
+func TestRunBackupFileVerifiesTheBackupObject(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		tamper    func(http.Header)
+		ok        bool
+		wantReads []string
+	}{
+		{"the backup object carries what was uploaded", nil, true, []string{"reg1 head", "reg1 tagging", "reg1 acl"}},
+		// The first difference ends the read-back: the access permissions
+		// are not read.
+		{"the backup object answers with another content type", func(h http.Header) { h.Set("Content-Type", "text/plain") }, false, []string{"reg1 head"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeBackupS3Server(t)
+			f.stored.tamper = tc.tamper
+
+			regContent := []byte("plain regular object body")
+			f.objects["reg1"] = fakeBackupObject{ETag: md5Hex(regContent), Content: regContent, Headers: http.Header{
+				"Content-Type":     {"image/jpeg"},
+				"X-Amz-Meta-Batch": {"20261220"},
+			}, Tags: "env=team%20a"}
+
+			host := strings.TrimPrefix(f.srv.URL, "http://")
+			dir := t.TempDir()
+			cfgPath := filepath.Join(dir, "cfg.yaml")
+			cfgContent := "endpoints:\n  - " + host + "\n" +
+				"scheme: http\naccounts:\n  - ak: test\n    sk: test\n    buckets: [srcbucket]\n" +
+				"list_concurrency: 2\ncheck_concurrency: 2\n" +
+				"output_dir: " + dir + "\nbackup_output_dir: " + dir + "\n" +
+				"backup_buckets: {srcbucket: dstbucket}\nmax_keys: 1000\n"
+			if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg = cfg.forBucket("srcbucket")
+
+			backupPath := filepath.Join(dir, "list.txt")
+			reg1Row := "srcbucket\x1freg1\x1f" + f.objects["reg1"].ETag
+			if err := os.WriteFile(backupPath, []byte(reg1Row+"\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			var buf bytes.Buffer
+			if err := run(cfg, "srcbucket", "", "", "", backupPath, "", &buf); err != nil {
+				t.Fatalf("run returned err: %v", err)
+			}
+
+			if want := tc.wantReads; !slices.Equal(f.storedReads(), want) {
+				t.Errorf("reads of the backup object = %v, want %v", f.storedReads(), want)
+			}
+			if tc.ok {
+				assertFileContent(t, cfg.BackupOutputDir, "backup_ok.txt", reg1Row+"\n")
+				return
+			}
+			assertFileContent(t, cfg.BackupOutputDir, "backup_failed.txt", reg1Row+"\n")
+			logContent, err := os.ReadFile(filepath.Join(cfg.BackupOutputDir, "backup_failed.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"stage=verify", "content type", "image/jpeg", "text/plain"} {
+				if !strings.Contains(string(logContent), want) {
+					t.Errorf("backup_failed.log missing %q: %s", want, logContent)
+				}
+			}
+			if data, err := os.ReadFile(filepath.Join(cfg.BackupOutputDir, "backup_ok.txt")); err == nil && len(data) > 0 {
+				t.Errorf("backup_ok.txt = %q, want nothing", data)
+			}
+		})
 	}
 }

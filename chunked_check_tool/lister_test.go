@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 func TestListerMode2BFSPrefixes(t *testing.T) {
@@ -211,8 +213,8 @@ func (s *scriptedS3) GetObjectTagging(ctx context.Context, key string) ([]Tag, e
 	return nil, nil
 }
 
-func (s *scriptedS3) GetObjectACL(ctx context.Context, key string) ([]byte, error) {
-	return nil, nil
+func (s *scriptedS3) GetObjectACL(ctx context.Context, key string) ([]byte, *types.AccessControlPolicy, error) {
+	return nil, nil, nil
 }
 
 func (s *scriptedS3) PutObjectACL(ctx context.Context, bucket, key string, acl []byte) error {

@@ -395,7 +395,7 @@ func runBackupWorkerOver(t *testing.T, f *FakeS3, errs []error, slow *slowMode, 
 	}
 	s := NewStats()
 	reqs := &callLog{errs: errs}
-	c := NewBackupChecker(&headRecorder{FakeS3: f, log: reqs}, out, s, cfg)
+	c := NewBackupChecker(&headRecorder{FakeS3: f, log: reqs}, newBackupTwin(f), out, s, cfg)
 	ch := make(chan BackupTask, len(tasks))
 	for _, task := range tasks {
 		ch <- task
@@ -822,9 +822,36 @@ func TestRunCheckWorkerCountsAFailedMultipartObjectOnce(t *testing.T) {
 // no row here returns nodeUntested.
 func TestBackupCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *testing.T) {
 	body := []byte("hello backup world")
+	// verifySource is a source fake whose row passes every step up to the
+	// read-back of the copy: one tag when withTags is set.
+	verifySource := func(withTags bool) *FakeS3 {
+		head := HeadInfo{ETag: md5Hex(body), Size: int64(len(body))}
+		f := &FakeS3{
+			Heads:       map[string]HeadInfo{"obj": head},
+			RelayBodies: map[string][]byte{"obj": body},
+		}
+		if withTags {
+			head.Meta.TagCount = aws.Int32(1)
+			f.Heads["obj"] = head
+			f.Tags = map[string][]Tag{"obj": {{Key: "env", Value: "prod"}}}
+		}
+		return f
+	}
+	// verifyBackup is the backup bucket's fake whose read of kind ("head",
+	// "tags", "acl") fails with err.
+	verifyBackup := func(kind string, err error) *FakeS3 {
+		switch kind {
+		case "head":
+			return &FakeS3{HeadErr: err}
+		case "tags":
+			return &FakeS3{TagErr: err}
+		}
+		return &FakeS3{ACLErr: err}
+	}
 	cases := []struct {
 		name        string
 		f           *FakeS3
+		backup      *FakeS3 // the backup bucket's fake; nil: the twin of f
 		task        BackupTask
 		wantVerdict nodeVerdict
 		file        string // the result file that holds the task's raw line
@@ -982,10 +1009,86 @@ func TestBackupCheckerHandleReturnsOnlyTheErrorThatPutsTheWorkerInSlowMode(t *te
 			wantVerdict: nodeAnswered,
 			file:        "backup_failed.txt",
 		},
+		{
+			name:        "verify head: no answer",
+			f:           verifySource(false),
+			backup:      verifyBackup("head", errors.New("dial tcp: connection refused")),
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
+		},
+		{
+			name:        "verify head 503 SlowDown",
+			f:           verifySource(false),
+			backup:      verifyBackup("head", fakeS3Err(503, "SlowDown", "", "")),
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
+		},
+		{
+			name:        "verify head 403 AccessDenied",
+			f:           verifySource(false),
+			backup:      verifyBackup("head", fakeS3Err(403, "AccessDenied", "", "")),
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeAnswered,
+			file:        "backup_failed.txt",
+		},
+		{
+			name:        "verify tags: no answer",
+			f:           verifySource(true),
+			backup:      verifyBackup("tags", errors.New("dial tcp: connection refused")),
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
+		},
+		{
+			name:        "verify tags 503 SlowDown",
+			f:           verifySource(true),
+			backup:      verifyBackup("tags", fakeS3Err(503, "SlowDown", "", "")),
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
+		},
+		{
+			name:        "verify tags 403 AccessDenied",
+			f:           verifySource(true),
+			backup:      verifyBackup("tags", fakeS3Err(403, "AccessDenied", "", "")),
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeAnswered,
+			file:        "backup_failed.txt",
+		},
+		{
+			name:        "verify acl: no answer",
+			f:           verifySource(false),
+			backup:      verifyBackup("acl", errors.New("dial tcp: connection refused")),
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
+		},
+		{
+			name:        "verify acl 503 SlowDown",
+			f:           verifySource(false),
+			backup:      verifyBackup("acl", fakeS3Err(503, "SlowDown", "", "")),
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeFailed,
+			file:        "backup_failed.txt",
+		},
+		{
+			name:        "verify acl 403 AccessDenied",
+			f:           verifySource(false),
+			backup:      verifyBackup("acl", fakeS3Err(403, "AccessDenied", "", "")),
+			task:        BackupTask{Key: "obj", RawLine: "mybucket|obj", ETag: md5Hex(body)},
+			wantVerdict: nodeAnswered,
+			file:        "backup_failed.txt",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c, dir, flush := newBackupTestEnv(t, tc.f)
+			b := tc.backup
+			if b == nil {
+				b = newBackupTwin(tc.f)
+			}
+			c, dir, flush := newBackupTestEnvWith(t, tc.f, b, true)
 			verdict, gotErr := c.Handle(tc.task)
 			flush()
 			if verdict != tc.wantVerdict {
