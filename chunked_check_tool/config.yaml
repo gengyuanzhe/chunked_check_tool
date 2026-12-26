@@ -187,3 +187,8 @@ create_backup_bucket: false
 # 和上传时带过去的值比，默认 true（核对）。对不上的行记 backup_failed.txt，stage=verify。
 # 写 false 关掉核对：和 2026-12-25 之前一样，上传和写访问权限成功就算备份成功。
 verify_backup_metadata: true
+
+# 签名时是否把请求头的值里连续的空格折成一个，默认 true（标准 SigV4，存储的默认也是折叠）。
+# 存储关着验签开关的节点上写 false：工具对带连续空格的值按不折叠重算签名，只改签名，
+# 请求头上的值不变。这一档的规则按存储的说法实现，存储上没有实测。
+sigv4_collapse_spaces: true

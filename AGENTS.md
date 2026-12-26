@@ -14,6 +14,7 @@
 | `Owner.ID` 非空时为 `[a-z0-9]+` | 不做 URL 编解码，原样读写；owner 为空落 `_unknown/` |
 | **普通 LIST（带 delimiter）翻页**：`IsTruncated=true` 的页一定带 `NextMarker`，不会出现「截断了却没有游标」。用户 2026-11-28 告知 | `NextMarker` 为空就是列表结束；不要为「截断却无游标」加报错或重试。`NextMarker` 不带结尾 `/` 不是常态，是服务端 bug 的症状，见 §5 |
 | **trailer 类多段上传报错不落盘**：trailer 类编码（`STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`、`STREAMING-UNSIGNED-PAYLOAD-TRAILER`）作为**多段 part** 上传时报错、对象不落盘；**但单次 PUT 走 trailer 编码仍能成功落盘** | `trailerRe` 只覆盖单次 PUT 场景（普通对象的 whole-object / tail 探测），不覆盖多段（多段 part 不可能是 trailer 上传，故多段探测只跑 `chunkSigRe`）。`trailerRe` 不能删——单次 PUT 的 unsigned-trailer 损坏只能靠它抓。行为约定，机制未深究；服务端若修需重测 |
+| **验签时请求头值里的连续空格**：存储有个开关。打开（默认）时把值里连续的空格折成一个再验签，和标准 SigV4、aws-sdk-go-v2 一致；关闭时只去两端的空格、中间不折叠。用户 2026-12-25 告知；一份 `endpoints` 里的节点开关状态相同 | 用 aws-sdk-go-v2 签名上传时，值里带连续空格（自定义元数据 `a  b`、`Cache-Control` 里逗号后两个空格）在关着开关的存储上会被拒（403 `SignatureDoesNotMatch`）。`chunked_check_tool` 的 `sigv4_collapse_spaces` 与之对应：默认 `true`（折叠），写 `false` 时对这类值按不折叠重算签名（见它自己的 `AGENTS.md` 不变量 21）。标签不受影响：空格编码成 `%20`。minio-go 折叠所有空白，比 SDK 更激进 |
 
 ## 2. 实测过、行为标准
 
@@ -23,6 +24,7 @@
 
 - **`encoding_type_url` 开启后 marker 怎么回传**（V1 翻页）。客户端回传 marker 应该是「解码后的原始 key」（minio 做法）还是「编码值原样回传」（AWS 文档写法），两种服务端实现互斥，选错会漏扫对象。当前各工具按 minio 做法实现。在私有存储上启用之前，先用小 `max_keys` 跑多页实测。
 - **以 `/` 结尾的 key 在 `delimiter=/` 重列时还在不在**。姊妹工具 delete_marker_list_tool 在 `ListObjectVersions` 上实测到偏差：`delimiter=/` 列举时以 `/` 结尾的 key 被归入 `CommonPrefixes`，再用该前缀 + `delimiter=/` 重列时，这个 key 本身**不**返回（标准 S3 会作为一条记录返回）。`ListObjects` 上没测过——启用前同样要实测。
+- **存储的验签开关关闭时**（只去两端的空格、中间不折叠）：`chunked_check_tool` 的 `sigv4_collapse_spaces: false` 按这个说法实现，只在按说法写的验签桩上验证过，私有存储上没有实测。依赖前用一个带两个空格的元数据值在存储上试一次。
 
 ## 4. 工作方法
 

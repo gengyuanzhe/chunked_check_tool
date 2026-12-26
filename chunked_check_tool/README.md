@@ -113,6 +113,7 @@ backup_buckets:                     # 源桶名: 备份桶名，每个源桶配�
   bucket2: bucket2_backup
 create_backup_bucket: false            # 备份桶不存在时是否自动创建，默认不创建
 verify_backup_metadata: true         # 备份后是否读回核对备份对象的元数据，默认开
+sigv4_collapse_spaces: true          # 签名时是否把请求头的值里连续的空格折成一个，默认开（存储关着验签开关时写 false）
 ```
 
 | 字段 | 默认 | 说明 |
@@ -168,6 +169,7 @@ verify_backup_metadata: true         # 备份后是否读回核对备份对象�
 | `backup_buckets` | 空 | 源桶名到备份桶名的映射（`源桶名: 备份桶名`），每个源桶的对象写进它自己的备份桶；备份时必填。备份开始前检查整份映射：`accounts` 里的两个桶不能映射到同一个备份桶，备份桶不能是 `accounts` 里的桶；值为空的条目、源桶不在 `accounts` 里的条目不检查。`-bkt` 的桶在这里没有条目时，`-backup-file`、`-resume-backup` 启动时报用法错误，备份运行里这个桶记 `not_backed_up`（见「多个桶的备份与补完」）。配置里不再读 `backup_bucket` 这个键 |
 | `create_backup_bucket` | `false` | 备份开始前，备份桶不存在时是否自动创建。开启后，每次备份开始之前（单桶的 `-backup-file`、`-resume-backup`，备份运行和它的补完）先检查每个要写入的备份桶：存储回答桶不存在（404）就创建它，用源桶所属账户的密钥，`run.log` 里记一行 `bucket=X backup bucket Y was not there and was created`。存储拒绝时整次备份停下，不写任何文件。`backup_buckets` 里没有备份桶的桶不创建，照旧记 `not_backed_up`。关闭时行为不变 |
 | `verify_backup_metadata` | `true` | 备份一个对象时，写完访问权限之后是否把备份对象的八项内容信息、标签和访问权限读回来、和上传时带过去的值比（见「backup-file 模式」流程第 8 步）。默认开；写 `false` 关掉，这三次读都不发 |
+| `sigv4_collapse_spaces` | `true` | 签名时是否把请求头的值里连续的空格折成一个。标准 S3 和存储的默认都是折叠；存储关着这个开关的节点上写 `false`，工具对带连续空格的值按不折叠重算签名（只改签名，请求头上的值不变）。标签和访问权限不受影响：标签的空格编码成 `%20`，访问权限在请求体里。不折叠的规则按存储的说法实现，只在按这个说法写的验签桩上验证过，存储上没有实测：写 `false` 之前先用一个带两个空格的元数据值在存储上试一次 |
 
 ## check-file 模式
 
