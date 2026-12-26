@@ -51,7 +51,7 @@ func (m *keepSpacesSigner) HandleFinalize(ctx context.Context, in middleware.Fin
 
 // resignWithoutCollapsing replaces the signature of a signed request when the
 // SDK's cleaning of a signed header value would have changed it: the storage
-// computes the signature over the value as it arrived, its edges trimmed. A
+// computes the signature over every value as it arrived, its edges trimmed. A
 // request whose signed values need no cleaning, or whose Authorization header
 // is not a SigV4 one this function can read, is left as it is. It mirrors
 // the SDK's signer (aws/signer/v4, the version in go.mod) apart from the
@@ -62,12 +62,14 @@ func resignWithoutCollapsing(r *http.Request, sk string) {
 	if !ok || len(amzDate) < 8 || payloadHash == "" {
 		return
 	}
-	values := make([]string, len(signedHeaders))
+	values := make([][]string, len(signedHeaders))
 	changed := false
 	for i, name := range signedHeaders {
-		values[i] = signedHeaderValue(r, name)
-		if sdkCleanedValue(values[i]) != values[i] {
-			changed = true
+		values[i] = signedHeaderValues(r, name)
+		for _, v := range values[i] {
+			if sdkCleanedValue(name, v) != v {
+				changed = true
+			}
 		}
 	}
 	if !changed {
@@ -77,7 +79,12 @@ func resignWithoutCollapsing(r *http.Request, sk string) {
 	for i, name := range signedHeaders {
 		canonicalHeaders.WriteString(name)
 		canonicalHeaders.WriteByte(':')
-		canonicalHeaders.WriteString(strings.TrimSpace(values[i]))
+		for j, v := range values[i] {
+			if j > 0 {
+				canonicalHeaders.WriteByte(',')
+			}
+			canonicalHeaders.WriteString(trimmedValue(name, v))
+		}
 		canonicalHeaders.WriteByte('\n')
 	}
 	canonicalRequest := strings.Join([]string{
@@ -128,27 +135,41 @@ func parseSigV4Authorization(auth string) (credential, scope string, signedHeade
 	return credential, scope, strings.Split(signed, ";"), true
 }
 
-// signedHeaderValue returns what the SDK signs for one header name: several
-// values are joined with commas.
-func signedHeaderValue(r *http.Request, name string) string {
+// signedHeaderValues returns the values the SDK signs for one header name, in
+// order: the host and the content length come from the request itself.
+func signedHeaderValues(r *http.Request, name string) []string {
 	switch name {
 	case "host":
 		if r.Host != "" {
-			return r.Host
+			return []string{r.Host}
 		}
-		return r.URL.Host
+		return []string{r.URL.Host}
 	case "content-length":
 		if r.ContentLength > 0 {
-			return strconv.FormatInt(r.ContentLength, 10)
+			return []string{strconv.FormatInt(r.ContentLength, 10)}
 		}
 	}
-	return strings.Join(r.Header.Values(name), ",")
+	return r.Header.Values(name)
 }
 
-// sdkCleanedValue is what the SDK signs for a header value: its edges
-// trimmed, runs of spaces folded into one.
-func sdkCleanedValue(v string) string {
-	return strings.TrimSpace(strings.Join(strings.FieldsFunc(v, func(r rune) bool { return r == ' ' }), " "))
+// sdkCleanedValue is what the SDK signs for one header value: its edges
+// trimmed, runs of spaces folded into one. The host is the one header whose
+// edges the SDK trims of spaces only.
+func sdkCleanedValue(name, v string) string {
+	folded := strings.Join(strings.FieldsFunc(v, func(r rune) bool { return r == ' ' }), " ")
+	if name == "host" {
+		return folded
+	}
+	return strings.TrimSpace(folded)
+}
+
+// trimmedValue is what the tool signs for one header value: the same edges
+// trimmed, the spaces inside kept.
+func trimmedValue(name, v string) string {
+	if name == "host" {
+		return strings.Trim(v, " ")
+	}
+	return strings.TrimSpace(v)
 }
 
 // sigV4Path is the canonical path: the escaped path as sent. S3 signs it as

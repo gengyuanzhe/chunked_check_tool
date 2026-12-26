@@ -16,17 +16,22 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // storageVerifies recomputes the signature of a received request the way the
 // storage does and compares it with the one in the Authorization header:
 // collapse says whether consecutive spaces in a header value are folded
-// into one. It shares no code with sigv4_spaces.go.
+// into one. Every value of a repeated header is cleaned on its own and the
+// values are joined with a comma; the host loses spaces at its edges only.
+// It shares no code with sigv4_spaces.go.
 func storageVerifies(r *http.Request, sk string, collapse bool) bool {
 	rest, ok := strings.CutPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ")
 	if !ok {
@@ -50,17 +55,26 @@ func storageVerifies(r *http.Request, sk string, collapse bool) bool {
 	space := func(r rune) bool { return r == ' ' }
 	var canonicalHeaders strings.Builder
 	for _, name := range strings.Split(signedHeaders, ";") {
-		value := r.Header.Get(name)
+		values := r.Header.Values(name)
 		switch name {
 		case "host":
-			value = r.Host
+			values = []string{r.Host}
 		case "content-length":
-			value = strconv.FormatInt(r.ContentLength, 10)
+			values = []string{strconv.FormatInt(r.ContentLength, 10)}
 		}
-		if collapse {
-			value = strings.Join(strings.FieldsFunc(value, space), " ")
+		cleaned := make([]string, len(values))
+		for i, value := range values {
+			if collapse {
+				value = strings.Join(strings.FieldsFunc(value, space), " ")
+			}
+			if name == "host" {
+				value = strings.Trim(value, " ")
+			} else {
+				value = strings.TrimSpace(value)
+			}
+			cleaned[i] = value
 		}
-		canonicalHeaders.WriteString(name + ":" + strings.TrimSpace(value) + "\n")
+		canonicalHeaders.WriteString(name + ":" + strings.Join(cleaned, ",") + "\n")
 	}
 	encode := func(s string) string { return strings.ReplaceAll(url.QueryEscape(s), "+", "%20") }
 	type pair struct{ k, v string }
@@ -140,18 +154,36 @@ func verifyingServer(t *testing.T, collapse bool, seen *http.Header) *httptest.S
 }
 
 // spacesTestClient builds a client for srv; keep adds the option that signs
-// header values without collapsing their consecutive spaces.
-func spacesTestClient(t *testing.T, srv *httptest.Server, keep bool) *s3.Client {
+// header values without collapsing their consecutive spaces, and extra
+// options are added to the client's own.
+func spacesTestClient(t *testing.T, srv *httptest.Server, keep bool, extra ...func(*middleware.Stack) error) *s3.Client {
 	t.Helper()
 	var opts []func(*middleware.Stack) error
 	if keep {
 		opts = append(opts, withoutSpaceCollapsing("sk"))
 	}
+	opts = append(opts, extra...)
 	c, err := NewAWSClient(strings.TrimPrefix(srv.URL, "http://"), "ak", "sk", false, 0, 0, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return c
+}
+
+// repeatedHeader adds a header that carries each of the given values, as a
+// client middleware can.
+func repeatedHeader(values ...string) func(*middleware.Stack) error {
+	return func(stack *middleware.Stack) error {
+		return stack.Build.Add(middleware.BuildMiddlewareFunc("RepeatedHeader",
+			func(ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler) (middleware.BuildOutput, middleware.Metadata, error) {
+				if req, ok := in.Request.(*smithyhttp.Request); ok {
+					for _, v := range values {
+						req.Header.Add("X-Amz-Meta-Multi", v)
+					}
+				}
+				return next.HandleBuild(ctx, in)
+			}), middleware.After)
+	}
 }
 
 // TestSigV4SpacesLeavesTheSDKSignatureAlone — requests whose signed header
@@ -320,6 +352,88 @@ func TestSigV4SpacesAppliesToTheBackupRelay(t *testing.T) {
 			}
 			if got := seen.Get("X-Amz-Meta-Note"); got != "a  b" {
 				t.Errorf("the header on the wire = %q, want both spaces kept", got)
+			}
+		})
+	}
+}
+
+// TestSigV4SpacesResignsEveryValueOfARepeatedHeader — a header that carries
+// two values: the SDK cleans each value on its own and signs them joined
+// with a comma, and so does the option. A storage that keeps the spaces
+// accepts the option's signature and refuses the SDK's; one that collapses
+// them does the reverse. Both values reach the storage.
+func TestSigV4SpacesResignsEveryValueOfARepeatedHeader(t *testing.T) {
+	put := func(c *s3.Client) error {
+		_, err := c.PutObject(context.Background(), &s3.PutObjectInput{
+			Bucket: aws.String("b"), Key: aws.String("k"), Body: bytes.NewReader([]byte("hello")), ContentLength: aws.Int64(5),
+		})
+		return err
+	}
+	for _, tc := range []struct {
+		name           string
+		collapse, keep bool
+		wantErr        bool
+	}{
+		{"the SDK's signature, a storage that collapses", true, false, false},
+		{"the SDK's signature, a storage that keeps the spaces", false, false, true},
+		{"the re-signed request, a storage that keeps the spaces", false, true, false},
+		{"the re-signed request, a storage that collapses", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seen http.Header
+			srv := verifyingServer(t, tc.collapse, &seen)
+			err := put(spacesTestClient(t, srv, tc.keep, repeatedHeader("a  b ", " c")))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("PutObject error = %v, want an error: %t", err, tc.wantErr)
+			}
+			if got := seen.Values("X-Amz-Meta-Multi"); len(got) != 2 || !strings.Contains(got[0], "a  b") {
+				t.Errorf("the header on the wire = %q, want two values, the first with both spaces", got)
+			}
+		})
+	}
+}
+
+// TestSigV4SpacesCleansEachValueTheWayTheSDKDoes — requests signed by the
+// SDK's own signer: the option re-signs exactly when the SDK's cleaning
+// would change a value, and what it signs verifies against a storage that
+// keeps the spaces. The host is the one header whose edges lose spaces only.
+func TestSigV4SpacesCleansEachValueTheWayTheSDKDoes(t *testing.T) {
+	signer := v4.NewSigner(func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true })
+	creds := aws.Credentials{AccessKeyID: "ak", SecretAccessKey: "sk"}
+	when := time.Date(2026, 12, 25, 10, 11, 12, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		host    string
+		header  http.Header
+		resigns bool
+	}{
+		{"two values that only lose their edge spaces, beside a value with two spaces", "", http.Header{"X-Amz-Meta-Multi": {"a ", " b"}, "X-Amz-Meta-Note": {"x  y"}}, true},
+		{"two values, one with two spaces inside", "", http.Header{"X-Amz-Meta-Multi": {"a  b ", " c"}}, true},
+		{"a value with tabs at its edges", "", http.Header{"X-Amz-Meta-Note": {"\ta  b\t"}}, true},
+		{"a host with a tab at its edge", "127.0.0.1:9000\t", http.Header{"X-Amz-Meta-Note": {"a  b"}}, true},
+		{"values the SDK leaves alone", "", http.Header{"X-Amz-Meta-Note": {"team a", "a\t\tb"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := http.NewRequest("PUT", "http://127.0.0.1:9000/b/k", strings.NewReader("x"))
+			r.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+			for name, values := range tc.header {
+				for _, v := range values {
+					r.Header.Add(name, v)
+				}
+			}
+			if tc.host != "" {
+				r.Host = tc.host
+			}
+			if err := signer.SignHTTP(context.Background(), creds, r, "UNSIGNED-PAYLOAD", "s3", "us-east-1", when); err != nil {
+				t.Fatal(err)
+			}
+			before := r.Header.Get("Authorization")
+			resignWithoutCollapsing(r, "sk")
+			if resigned := r.Header.Get("Authorization") != before; resigned != tc.resigns {
+				t.Fatalf("re-signed = %t, want %t", resigned, tc.resigns)
+			}
+			if !storageVerifies(r, "sk", false) {
+				t.Errorf("the signature does not verify against a storage that keeps the spaces")
 			}
 		})
 	}
