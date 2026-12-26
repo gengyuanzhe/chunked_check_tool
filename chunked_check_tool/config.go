@@ -139,6 +139,13 @@ type Config struct {
 	// config sets it to false (LoadConfig pre-sets true, like is_check). A
 	// Config built without LoadConfig keeps the zero value: no read-back.
 	VerifyBackupMetadata bool `yaml:"verify_backup_metadata"`
+	// SigV4CollapseSpaces says whether the signature folds the consecutive
+	// spaces of a header value into one (the SigV4 rule, and the storage's
+	// default). false signs over the value as it is sent, its edges trimmed,
+	// for a storage whose switch is off (sigv4_spaces.go). On unless the
+	// config sets it to false (LoadConfig pre-sets true). A Config built
+	// without LoadConfig keeps the zero value: no folding.
+	SigV4CollapseSpaces bool `yaml:"sigv4_collapse_spaces"`
 	// MaxKeys is the LIST page size AND the threshold for the
 	// short-response quirk detection (IsTruncated but fewer entries than
 	// requested — a server pagination quirk signal). Defaults to 1000 when
@@ -229,6 +236,10 @@ func LoadConfig(path string) (*Config, error) {
 	// object's metadata. Same mechanism: an absent key yields true, an
 	// explicit false wins.
 	cfg.VerifyBackupMetadata = true
+	// Default ON: sigv4_collapse_spaces, the SigV4 rule the storage's own
+	// switch defaults to. Same mechanism: an absent key yields true, an
+	// explicit false wins.
+	cfg.SigV4CollapseSpaces = true
 	// Default 30s: response_header_timeout, the bound on every read. It has
 	// to be preset like the two above rather than filled in below, because
 	// below there is no telling an explicit 0 — no timeout at all, the

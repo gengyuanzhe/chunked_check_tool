@@ -217,6 +217,7 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, listF
 	fmt.Fprintf(w, "    backup_bucket: %s\n", orEmpty(cfg.BackupBucket))
 	fmt.Fprintf(w, "    create_backup_bucket: %t\n", cfg.CreateBackupBucket)
 	fmt.Fprintf(w, "    verify_backup_metadata: %t\n", cfg.VerifyBackupMetadata)
+	fmt.Fprintf(w, "    sigv4_collapse_spaces: %t\n", cfg.SigV4CollapseSpaces)
 	fmt.Fprintf(w, "    endpoints: %s\n", strings.Join(cfg.Endpoints, ", "))
 	fmt.Fprintf(w, "    scheme: %s\n", cfg.Scheme)
 	fmt.Fprintf(w, "    ak: %s\n", cfg.AK)
@@ -616,7 +617,8 @@ func scanBucket(cfg *Config, bucket, prefix, listFile, resumeList string, stdout
 func newWorker(cfg *Config, workerIdx int, bucket string, stats *Stats, act *workerSlot, debugLogger, listLogger *slog.Logger) S3API {
 	node := cfg.Endpoints[workerIdx%len(cfg.Endpoints)]
 	client, err := NewAWSClient(node, cfg.AK, cfg.SK, cfg.Scheme == "https",
-		time.Duration(cfg.DialTimeout)*time.Second, time.Duration(cfg.ResponseHeaderTimeout)*time.Second)
+		time.Duration(cfg.DialTimeout)*time.Second, time.Duration(cfg.ResponseHeaderTimeout)*time.Second,
+		sigV4Options(cfg.SigV4CollapseSpaces, cfg.SK)...)
 	if err != nil {
 		log.Fatalf("s3 client (worker %d, node %s): %v", workerIdx, node, err)
 	}

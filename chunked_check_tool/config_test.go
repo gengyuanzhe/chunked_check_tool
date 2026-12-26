@@ -1438,3 +1438,39 @@ func TestPrintConfigNamesTheVerifyBackupMetadataSwitch(t *testing.T) {
 		t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
 	}
 }
+
+// TestLoadConfig_SigV4CollapseSpaces — the signature collapses the
+// consecutive spaces of a header value unless the config turns it off.
+func TestLoadConfig_SigV4CollapseSpaces(t *testing.T) {
+	for _, tc := range []struct {
+		name, yaml string
+		want       bool
+	}{
+		{"absent", "", true},
+		{"on", "sigv4_collapse_spaces: true\n", true},
+		{"off", "sigv4_collapse_spaces: false\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cfg.yaml")
+			content := "endpoints:\n  - 10.0.0.1:9000\naccounts:\n  - ak: x\n    sk: y\n    buckets: [ab, cd, ef]\n" + tc.yaml
+			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if cfg.SigV4CollapseSpaces != tc.want {
+				t.Errorf("SigV4CollapseSpaces = %t, want %t", cfg.SigV4CollapseSpaces, tc.want)
+			}
+		})
+	}
+}
+
+func TestPrintConfigNamesTheSigV4CollapseSpacesSwitch(t *testing.T) {
+	var buf bytes.Buffer
+	printConfig(&buf, "cfg.yaml", &Config{SigV4CollapseSpaces: true}, "bkt", "", "", "", "", "", "", "", "")
+	if want := "\n    sigv4_collapse_spaces: true\n"; !strings.Contains(buf.String(), want) {
+		t.Errorf("config snapshot missing %q\nfull:\n%s", want, buf.String())
+	}
+}

@@ -173,7 +173,7 @@ const tlsHandshakeTimeout = 10 * time.Second
 // WhenSupported: a non-seekable relay stream would then fail over plain
 // HTTP ("request stream is not seekable") and go out aws-chunked with a
 // trailer over HTTPS — the framing this tool exists to back up.
-func NewAWSClient(endpoint, ak, sk string, secure bool, dialTimeout, headerTimeout time.Duration) (*s3.Client, error) {
+func NewAWSClient(endpoint, ak, sk string, secure bool, dialTimeout, headerTimeout time.Duration, apiOptions ...func(*middleware.Stack) error) (*s3.Client, error) {
 	// endpoint must be host:port, no scheme — the scheme is a separate
 	// config field and the single source for it.
 	if strings.Contains(endpoint, "://") {
@@ -209,6 +209,7 @@ func NewAWSClient(endpoint, ak, sk string, secure bool, dialTimeout, headerTimeo
 		UsePathStyle: true,
 		Credentials:  credentials.NewStaticCredentialsProvider(ak, sk, ""),
 		HTTPClient:   &http.Client{Transport: tr},
+		APIOptions:   apiOptions,
 	}), nil
 }
 
