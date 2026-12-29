@@ -258,7 +258,7 @@ func newOpsTestClient(t *testing.T, h http.HandlerFunc) *S3Client {
 	if err != nil {
 		t.Fatalf("NewAWSClient: %v", err)
 	}
-	return NewS3Client(client, "srcbucket", NewStats(), &Config{})
+	return NewS3Client(client, "srcbucket", NewStats(), &Config{SigV4SignContentHeaders: true})
 }
 
 func TestS3ClientHeadObject(t *testing.T) {
@@ -660,6 +660,16 @@ func testUploadMeta() UploadMeta {
 // trailer, aws-chunked framing.
 func requireContentHeaders(t *testing.T, got http.Header) {
 	t.Helper()
+	requireContentHeaderValues(t, got)
+	if !signedHeader(got.Get("Authorization"), "expires") {
+		t.Error("expires is not among the signed headers: it must be on the request before the request is signed")
+	}
+}
+
+// requireContentHeaderValues is requireContentHeaders without the look at
+// the signature.
+func requireContentHeaderValues(t *testing.T, got http.Header) {
+	t.Helper()
 	for name, want := range map[string]string{
 		"Content-Type":                    "image/jpeg",
 		"Cache-Control":                   "max-age=3600",
@@ -686,9 +696,6 @@ func requireContentHeaders(t *testing.T, got http.Header) {
 	}
 	if got.Get("Content-Encoding") == "aws-chunked" {
 		t.Error("the request is aws-chunked framed")
-	}
-	if !signedHeader(got.Get("Authorization"), "expires") {
-		t.Error("expires is not among the signed headers: it must be on the request before the request is signed")
 	}
 }
 

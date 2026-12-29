@@ -146,6 +146,11 @@ type Config struct {
 	// config sets it to false (LoadConfig pre-sets true). A Config built
 	// without LoadConfig keeps the zero value: no folding.
 	SigV4CollapseSpaces bool `yaml:"sigv4_collapse_spaces"`
+	// SigV4SignContentHeaders says whether the six standard content headers
+	// of a backup upload take part in the signature. On unless the config
+	// sets it to false (LoadConfig pre-sets true). A Config built without
+	// LoadConfig keeps the zero value: they do not.
+	SigV4SignContentHeaders bool `yaml:"sigv4_sign_content_headers"`
 	// MaxKeys is the LIST page size AND the threshold for the
 	// short-response quirk detection (IsTruncated but fewer entries than
 	// requested — a server pagination quirk signal). Defaults to 1000 when
@@ -240,6 +245,9 @@ func LoadConfig(path string) (*Config, error) {
 	// switch defaults to. Same mechanism: an absent key yields true, an
 	// explicit false wins.
 	cfg.SigV4CollapseSpaces = true
+	// Default ON: sigv4_sign_content_headers, the SigV4 default of signing
+	// every header. Same mechanism.
+	cfg.SigV4SignContentHeaders = true
 	// Default 30s: response_header_timeout, the bound on every read. It has
 	// to be preset like the two above rather than filled in below, because
 	// below there is no telling an explicit 0 — no timeout at all, the

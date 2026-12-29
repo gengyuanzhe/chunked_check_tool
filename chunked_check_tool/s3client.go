@@ -739,6 +739,53 @@ func withRawExpires(expires string) func(*s3.Options) {
 	}
 }
 
+// withUnsignedContentHeaders is the per-call option for an upload whose six
+// standard content headers go on the wire after the request was signed, so
+// that they are not part of the signature. The SDK's default Content-Type
+// is dropped before signing; a header the source object has no value for is
+// not sent.
+func withUnsignedContentHeaders(meta UploadMeta) func(*s3.Options) {
+	return func(o *s3.Options) {
+		o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+			if err := stack.Serialize.Add(middleware.SerializeMiddlewareFunc(
+				"DropDefaultContentType",
+				func(ctx context.Context, in middleware.SerializeInput, next middleware.SerializeHandler) (middleware.SerializeOutput, middleware.Metadata, error) {
+					req, ok := in.Request.(*smithyhttp.Request)
+					if !ok {
+						return middleware.SerializeOutput{}, middleware.Metadata{}, fmt.Errorf("unexpected request type %T", in.Request)
+					}
+					req.Header.Del("Content-Type")
+					return next.HandleSerialize(ctx, in)
+				},
+			), middleware.After); err != nil {
+				return err
+			}
+			return stack.Finalize.Insert(middleware.FinalizeMiddlewareFunc(
+				"UnsignedContentHeaders",
+				func(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
+					req, ok := in.Request.(*smithyhttp.Request)
+					if !ok {
+						return middleware.FinalizeOutput{}, middleware.Metadata{}, fmt.Errorf("unexpected request type %T", in.Request)
+					}
+					for name, value := range map[string]string{
+						"Content-Type":        meta.ContentType,
+						"Cache-Control":       meta.CacheControl,
+						"Content-Disposition": meta.ContentDisposition,
+						"Content-Encoding":    meta.ContentEncoding,
+						"Content-Language":    meta.ContentLanguage,
+						"Expires":             meta.Expires,
+					} {
+						if value != "" {
+							req.Header.Set(name, value)
+						}
+					}
+					return next.HandleFinalize(ctx, in)
+				},
+			), "Signing", middleware.After)
+		})
+	}
+}
+
 // bytesReadCloser is a request body the SDK can read, rewind and close.
 type bytesReadCloser struct{ *bytes.Reader }
 
@@ -896,6 +943,12 @@ func orNilMap(m map[string]string) map[string]string {
 	return m
 }
 
+// signsContentHeaders reports whether an upload's six standard content
+// headers take part in the signature (sigv4_sign_content_headers).
+func (c *S3Client) signsContentHeaders() bool {
+	return c.cfg != nil && c.cfg.SigV4SignContentHeaders
+}
+
 // PutObjectStream uploads r to bucket/key without buffering it in memory.
 // The caller's reader is a live download stream that cannot be replayed, so
 // any failure — a dead node among them — is returned to the caller as it
@@ -914,23 +967,28 @@ func orNilMap(m map[string]string) map[string]string {
 // empty field stays off the wire.
 func (c *S3Client) PutObjectStream(ctx context.Context, bucket, key string, r io.Reader, size int64, meta UploadMeta) (string, error) {
 	opts := []func(*s3.Options){withUnsignedPayload}
-	if meta.Expires != "" {
-		opts = append(opts, withRawExpires(meta.Expires))
-	}
-	out, err := c.api.PutObject(ctx, &s3.PutObjectInput{
+	input := &s3.PutObjectInput{
 		Bucket:                  aws.String(bucket),
 		Key:                     aws.String(key),
 		Body:                    r,
 		ContentLength:           aws.Int64(size),
-		ContentType:             orNil(meta.ContentType),
-		CacheControl:            orNil(meta.CacheControl),
-		ContentDisposition:      orNil(meta.ContentDisposition),
-		ContentEncoding:         orNil(meta.ContentEncoding),
-		ContentLanguage:         orNil(meta.ContentLanguage),
 		WebsiteRedirectLocation: orNil(meta.WebsiteRedirectLocation),
 		Metadata:                orNilMap(meta.Metadata),
 		Tagging:                 orNil(meta.Tagging),
-	}, opts...)
+	}
+	if c.signsContentHeaders() {
+		input.ContentType = orNil(meta.ContentType)
+		input.CacheControl = orNil(meta.CacheControl)
+		input.ContentDisposition = orNil(meta.ContentDisposition)
+		input.ContentEncoding = orNil(meta.ContentEncoding)
+		input.ContentLanguage = orNil(meta.ContentLanguage)
+		if meta.Expires != "" {
+			opts = append(opts, withRawExpires(meta.Expires))
+		}
+	} else {
+		opts = append(opts, withUnsignedContentHeaders(meta))
+	}
+	out, err := c.api.PutObject(ctx, input, opts...)
 	if err != nil {
 		return "", err
 	}
@@ -944,18 +1002,22 @@ func (c *S3Client) CreateMultipart(ctx context.Context, bucket, key string, meta
 	input := &s3.CreateMultipartUploadInput{
 		Bucket:                  aws.String(bucket),
 		Key:                     aws.String(key),
-		ContentType:             orNil(meta.ContentType),
-		CacheControl:            orNil(meta.CacheControl),
-		ContentDisposition:      orNil(meta.ContentDisposition),
-		ContentEncoding:         orNil(meta.ContentEncoding),
-		ContentLanguage:         orNil(meta.ContentLanguage),
 		WebsiteRedirectLocation: orNil(meta.WebsiteRedirectLocation),
 		Metadata:                orNilMap(meta.Metadata),
 		Tagging:                 orNil(meta.Tagging),
 	}
 	var opts []func(*s3.Options)
-	if meta.Expires != "" {
-		opts = append(opts, withRawExpires(meta.Expires))
+	if c.signsContentHeaders() {
+		input.ContentType = orNil(meta.ContentType)
+		input.CacheControl = orNil(meta.CacheControl)
+		input.ContentDisposition = orNil(meta.ContentDisposition)
+		input.ContentEncoding = orNil(meta.ContentEncoding)
+		input.ContentLanguage = orNil(meta.ContentLanguage)
+		if meta.Expires != "" {
+			opts = append(opts, withRawExpires(meta.Expires))
+		}
+	} else {
+		opts = append(opts, withUnsignedContentHeaders(meta))
 	}
 	out, err := c.api.CreateMultipartUpload(ctx, input, opts...)
 	if err != nil {

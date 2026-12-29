@@ -1289,3 +1289,83 @@ func TestRunBackupFileVerifiesTheBackupObject(t *testing.T) {
 		})
 	}
 }
+
+// TestRunBackupFileLeavesTheContentHeadersOutOfTheSignature — the switch
+// reaches the uploads of a run: with sigv4_sign_content_headers off in the
+// config file, the requests that upload a regular and a multipart object
+// carry the six content headers without signing them, and the backup objects
+// keep the source's values.
+func TestRunBackupFileLeavesTheContentHeadersOutOfTheSignature(t *testing.T) {
+	f := newFakeBackupS3Server(t)
+	contentHeaders := http.Header{
+		"Content-Type":        {"image/jpeg"},
+		"Cache-Control":       {"max-age=3600, must-revalidate"},
+		"Content-Disposition": {`attachment; filename="a.jpg"`},
+		"Content-Encoding":    {"gzip"},
+		"Content-Language":    {"zh-CN"},
+		"Expires":             {"Thu, 01 Dec 2094 16:00:00 GMT"},
+		"X-Amz-Meta-Batch":    {"20261220"},
+	}
+	regContent := []byte("plain regular object body")
+	mpContent := []byte("multipart content, in two parts")
+	f.objects["reg1"] = fakeBackupObject{ETag: md5Hex(regContent), Content: regContent, Headers: contentHeaders}
+	f.objects["mp1"] = fakeBackupObject{
+		ETag:    multipartETag(map[int][]byte{1: mpContent[:10], 2: mpContent[10:]}),
+		Content: mpContent, Headers: contentHeaders,
+	}
+
+	host := strings.TrimPrefix(f.srv.URL, "http://")
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "cfg.yaml")
+	cfgContent := "endpoints:\n  - " + host + "\n" +
+		"scheme: http\naccounts:\n  - ak: test\n    sk: test\n    buckets: [srcbucket]\n" +
+		"list_concurrency: 2\ncheck_concurrency: 2\n" +
+		"output_dir: " + dir + "\nbackup_output_dir: " + dir + "\n" +
+		"backup_buckets: {srcbucket: dstbucket}\nmax_keys: 1000\n" +
+		"sigv4_sign_content_headers: false\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg = cfg.forBucket("srcbucket")
+
+	backupPath := filepath.Join(dir, "list.txt")
+	reg1Row := "srcbucket\x1freg1\x1f" + f.objects["reg1"].ETag
+	mp1Row := fmt.Sprintf("srcbucket\x1fmp1\x1f%s\x1f0\x1f%d", f.objects["mp1"].ETag, 10)
+	if err := os.WriteFile(backupPath, []byte(reg1Row+"\n"+mp1Row+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := run(cfg, "srcbucket", "", "", "", backupPath, "", &buf); err != nil {
+		t.Fatalf("run returned err: %v", err)
+	}
+	assertFileContentUnordered(t, cfg.OutputDir, "backup_ok.txt", reg1Row+"\n"+mp1Row+"\n")
+
+	for _, key := range []string{"reg1", "mp1"} {
+		uploaded := f.stored.objects[key]
+		if uploaded == nil {
+			t.Fatalf("%s was not uploaded into the backup bucket", key)
+		}
+		auth := uploaded.headers.Get("Authorization")
+		for name, values := range contentHeaders {
+			if got := uploaded.headers.Get(name); got != values[0] {
+				t.Errorf("%s of %s on the wire = %q, want %q", name, key, got, values[0])
+			}
+			if name == "X-Amz-Meta-Batch" {
+				continue
+			}
+			if signedHeader(auth, strings.ToLower(name)) {
+				t.Errorf("%s of %s is among the signed headers", name, key)
+			}
+		}
+		for _, name := range []string{"host", "x-amz-date", "x-amz-content-sha256", "x-amz-meta-batch"} {
+			if !signedHeader(auth, name) {
+				t.Errorf("%s of %s is not among the signed headers", name, key)
+			}
+		}
+	}
+}

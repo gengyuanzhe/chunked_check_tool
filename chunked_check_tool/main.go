@@ -220,6 +220,7 @@ func printConfig(w io.Writer, cfgPath string, cfg *Config, bucket, prefix, listF
 	fmt.Fprintf(w, "    create_backup_bucket: %t\n", cfg.CreateBackupBucket)
 	fmt.Fprintf(w, "    verify_backup_metadata: %t\n", cfg.VerifyBackupMetadata)
 	fmt.Fprintf(w, "    sigv4_collapse_spaces: %t\n", cfg.SigV4CollapseSpaces)
+	fmt.Fprintf(w, "    sigv4_sign_content_headers: %t\n", cfg.SigV4SignContentHeaders)
 	fmt.Fprintf(w, "    endpoints: %s\n", strings.Join(cfg.Endpoints, ", "))
 	fmt.Fprintf(w, "    scheme: %s\n", cfg.Scheme)
 	fmt.Fprintf(w, "    ak: %s\n", cfg.AK)

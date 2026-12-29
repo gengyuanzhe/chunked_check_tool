@@ -50,7 +50,10 @@ func realS3OrSkip(t *testing.T) realS3 {
 
 // config is a Config for run() against this endpoint. The caller sets what
 // its mode needs: OutputDir, and BackupOutputDir and BackupBucket for
-// -backup-file.
+// -backup-file. Built by hand, it leaves the six standard content headers
+// of an upload out of the signature (the zero value of
+// sigv4_sign_content_headers), so the backup runs here relay with them
+// unsigned.
 func (e realS3) config() *Config {
 	return &Config{
 		Endpoints:        []string{e.endpoint},
