@@ -12,53 +12,64 @@ import (
 	"time"
 )
 
-// readFuncs are the S3Client functions that issue a LIST, a HEAD or a GET,
-// and the three that read an object's tags and access permissions or write
-// the latter.
-var readFuncs = []string{
-	"ListPage", "listPageOnce",
-	"HeadObject", "headObjectOnce",
-	"RangeGet", "RangeGetAt", "rangeGetAtOnce",
-	"DownloadRange", "downloadRangeOnce",
-	"GetObjectTagging", "GetObjectACL", "PutObjectACL",
+// readsWithoutATimeoutOfTheirOwn lists, file by file, the functions that
+// issue a LIST, a HEAD or a GET, the three that read an object's tags and
+// access permissions or write the latter, and the HEAD bucket of the check
+// before a bucket.
+var readsWithoutATimeoutOfTheirOwn = []struct {
+	file  string
+	funcs []string
+}{
+	{"s3client.go", []string{
+		"ListPage", "listPageOnce",
+		"HeadObject", "headObjectOnce",
+		"RangeGet", "RangeGetAt", "rangeGetAtOnce",
+		"DownloadRange", "downloadRangeOnce",
+		"GetObjectTagging", "GetObjectACL", "PutObjectACL",
+	}},
+	{"main.go", []string{"preflightProbeEndpoint"}},
 }
 
 // TestReadsCarryNoTimeoutOfTheirOwn — LIST, HEAD and GET are bounded by
 // response_header_timeout alone, the one setting the operator controls. A
 // read that grew a timeout of its own would not honor it: a hard-coded 30s
 // used to cut HEAD and GET at 30s although 12s were configured (three
-// attempts of 12s come to 36s). The reads' source is inspected, because
+// attempts of 12s come to 36s), and a hard-coded 10s cut the HEAD bucket of
+// the check before a bucket at 10s although dial_timeout was set higher for
+// a name lookup that takes longer. The reads' source is inspected, because
 // showing it by waiting would take half a minute per read.
 func TestReadsCarryNoTimeoutOfTheirOwn(t *testing.T) {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "s3client.go", nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]bool{}
-	for _, n := range readFuncs {
-		want[n] = true
-	}
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil || !want[fn.Name.Name] {
-			continue
+	for _, group := range readsWithoutATimeoutOfTheirOwn {
+		file, err := parser.ParseFile(fset, group.file, nil, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
-		delete(want, fn.Name.Name)
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
+		want := map[string]bool{}
+		for _, n := range group.funcs {
+			want[n] = true
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil || !want[fn.Name.Name] {
+				continue
+			}
+			delete(want, fn.Name.Name)
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "WithTimeout" || sel.Sel.Name == "WithDeadline") {
+					t.Errorf("%s sets a timeout of its own (%s at %s): reads are bounded by response_header_timeout alone",
+						fn.Name.Name, sel.Sel.Name, fset.Position(sel.Pos()))
+				}
 				return true
-			}
-			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "WithTimeout" || sel.Sel.Name == "WithDeadline") {
-				t.Errorf("%s sets a timeout of its own (%s at %s): reads are bounded by response_header_timeout alone",
-					fn.Name.Name, sel.Sel.Name, fset.Position(sel.Pos()))
-			}
-			return true
-		})
-	}
-	for name := range want {
-		t.Errorf("s3client.go no longer has a function named %s; update readFuncs in this test", name)
+			})
+		}
+		for name := range want {
+			t.Errorf("%s no longer has a function named %s; update readsWithoutATimeoutOfTheirOwn in this test", group.file, name)
+		}
 	}
 }
 

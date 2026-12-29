@@ -2,12 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // makeHeadBucketServer returns an httptest.Server that responds to the S3
@@ -148,5 +152,147 @@ func TestPreflightProbeConnectionRefused(t *testing.T) {
 	err := preflightProbeEndpoint(cfg, "testbucket", "127.0.0.1:1")
 	if err == nil {
 		t.Error("expected error for connection refused, got nil")
+	}
+}
+
+// netTimeout is an error the way the net package reports a timeout.
+type netTimeout struct{ msg string }
+
+func (e netTimeout) Error() string   { return e.msg }
+func (e netTimeout) Timeout() bool   { return true }
+func (e netTimeout) Temporary() bool { return true }
+
+// TestPreflightProbeIsNotCutOffAfterTenSeconds — the check before a bucket
+// has no limit of its own: a node that answers within response_header_timeout
+// passes it, even when it takes longer than ten seconds.
+func TestPreflightProbeIsNotCutOffAfterTenSeconds(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits eleven seconds")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery == "location=" {
+			w.Header().Set("Content-Type", "application/xml")
+			w.Write([]byte(`<LocationConstraint>us-east-1</LocationConstraint>`))
+			return
+		}
+		select {
+		case <-time.After(11 * time.Second):
+		case <-r.Context().Done():
+			return
+		}
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(srv.Close)
+	host := addressOf(srv)
+	cfg := &Config{Endpoints: []string{host}, Scheme: "http", AK: "testak", SK: "testsk", DialTimeout: 2, ResponseHeaderTimeout: 20}
+	if err := preflightProbeEndpoint(cfg, "testbucket", host); err != nil {
+		t.Errorf("a node that answers after eleven seconds failed the check: %v", err)
+	}
+}
+
+// TestPreflightProbeSaysTheAnswerDidNotCome — a node that accepts the
+// request and never answers fails the check once response_header_timeout has
+// passed; the error says which step timed out, in front of the error as it
+// came.
+func TestPreflightProbeSaysTheAnswerDidNotCome(t *testing.T) {
+	hung := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done() // never answer; return once the client gives up
+	}))
+	t.Cleanup(hung.Close)
+	cfg := &Config{Scheme: "http", AK: "testak", SK: "testsk", DialTimeout: 2, ResponseHeaderTimeout: 1}
+	err := preflightProbeEndpoint(cfg, "testbucket", addressOf(hung))
+	if err == nil {
+		t.Fatal("a node that never answers passed the check")
+	}
+	for _, want := range []string{
+		"endpoint " + addressOf(hung) + " failed",
+		"it accepted the request and did not answer within response_header_timeout (1s)",
+		"timeout awaiting response headers",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error does not say %q:\n%s", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "canceled, context deadline exceeded") {
+		t.Errorf("the error hides what timed out behind the canceled request:\n%s", err)
+	}
+}
+
+// TestProbeTimeoutStepNamesTheStep — each kind of timeout the check can end
+// with is matched with the step that used up its limit; an error that is not
+// a timeout gets none.
+func TestProbeTimeoutStepNamesTheStep(t *testing.T) {
+	cfg := &Config{DialTimeout: 10, ResponseHeaderTimeout: 30}
+	for _, tc := range []struct {
+		name, want string
+		err        error
+	}{
+		{"name lookup",
+			"its name lookup timed out (dial_timeout 10s covers the name lookup and the TCP connection)",
+			&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "i/o timeout", Name: "obs.example.com", IsTimeout: true}}},
+		{"connecting",
+			"connecting to it timed out (dial_timeout 10s)",
+			&net.OpError{Op: "dial", Net: "tcp", Err: netTimeout{"i/o timeout"}}},
+		{"TLS handshake",
+			"the TLS handshake timed out (its limit is fixed at 10s)",
+			netTimeout{"net/http: TLS handshake timeout"}},
+		{"the answer",
+			"it accepted the request and did not answer within response_header_timeout (30s)",
+			netTimeout{"net/http: timeout awaiting response headers"}},
+		{"a refused connection",
+			"",
+			&net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}},
+		{"a name that does not exist",
+			"",
+			&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "obs.example.com", IsNotFound: true}}},
+		{"another error",
+			"",
+			errors.New("x")},
+	} {
+		if got := probeTimeoutStep(tc.err, cfg); got != tc.want {
+			t.Errorf("%s: probeTimeoutStep = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestPreflightProbeSaysTheNameLookupTimedOut — an endpoint given as a
+// domain name whose lookup does not finish within dial_timeout fails the
+// check; the error says that the name lookup is what timed out, in front of
+// the error as it came.
+func TestPreflightProbeSaysTheNameLookupTimedOut(t *testing.T) {
+	// A name server that never answers stands in for a slow one: the
+	// resolver's queries all go to it.
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { silent.Close() })
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			if _, _, err := silent.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	previous := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "udp", silent.LocalAddr().String())
+	}}
+	t.Cleanup(func() { net.DefaultResolver = previous })
+
+	cfg := &Config{Scheme: "http", AK: "testak", SK: "testsk", DialTimeout: 1, ResponseHeaderTimeout: 5}
+	err = preflightProbeEndpoint(cfg, "testbucket", "slow.example.test:80")
+	if err == nil {
+		t.Fatal("a name whose lookup never finishes passed the check")
+	}
+	for _, want := range []string{
+		"endpoint slow.example.test:80 failed",
+		"its name lookup timed out (dial_timeout 1s covers the name lookup and the TCP connection)",
+		"lookup slow.example.test",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error does not say %q:\n%s", want, err)
+		}
 	}
 }

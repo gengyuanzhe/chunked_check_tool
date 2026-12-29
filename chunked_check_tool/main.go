@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -315,21 +317,47 @@ func preflightCheck(cfg *Config, bucket string) error {
 }
 
 // preflightProbeEndpoint issues a HEAD bucket to one endpoint and returns an
-// error describing why it failed, or nil on success. Separated from
-// preflightCheck so tests can exercise the logic without os.Exit.
+// error describing why it failed, or nil on success. Like every read, the
+// request has no limit of its own: dial_timeout bounds the name lookup and
+// the connection, response_header_timeout bounds the answer, and the SDK
+// sends the request at most three times. Separated from preflightCheck so
+// tests can exercise the logic without os.Exit.
 func preflightProbeEndpoint(cfg *Config, bucket, ep string) error {
 	client, err := NewAWSClient(ep, cfg.AK, cfg.SK, cfg.Scheme == "https",
 		time.Duration(cfg.DialTimeout)*time.Second, time.Duration(cfg.ResponseHeaderTimeout)*time.Second)
 	if err != nil {
 		return fmt.Errorf("endpoint %s: cannot build client: %w", ep, err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_, err = client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)})
+	_, err = client.HeadBucket(context.Background(), &s3.HeadBucketInput{Bucket: aws.String(bucket)})
 	if err != nil {
+		if step := probeTimeoutStep(err, cfg); step != "" {
+			return fmt.Errorf("endpoint %s failed: %s; %w", ep, step, err)
+		}
 		return fmt.Errorf("endpoint %s failed: %w", ep, err)
 	}
 	return nil
+}
+
+// probeTimeoutStep says which step of a probe request timed out, or "" when
+// the error is not a timeout.
+func probeTimeoutStep(err error, cfg *Config) string {
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		return ""
+	}
+	dial := fmt.Sprintf("dial_timeout %ds", cfg.DialTimeout)
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return fmt.Sprintf("its name lookup timed out (%s covers the name lookup and the TCP connection)", dial)
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return fmt.Sprintf("connecting to it timed out (%s)", dial)
+	}
+	if strings.Contains(err.Error(), "net/http: TLS handshake timeout") {
+		return "the TLS handshake timed out (its limit is fixed at 10s)"
+	}
+	return fmt.Sprintf("it accepted the request and did not answer within response_header_timeout (%ds)", cfg.ResponseHeaderTimeout)
 }
 
 // run scans one bucket, or hands the bucket to the recheck or the backup
